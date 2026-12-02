@@ -7161,6 +7161,61 @@ impl BlockWorld {
         )
     }
 
+    /// Exact no-tool loot path used when water destroys a modeled AGE block.
+    /// Unknown block families and incomplete loot evaluation are errors so a
+    /// fluid tick can leave the block in place rather than consume it silently.
+    fn water_wash_drops_at(&mut self, pos: Pos, block_id: u32) -> Result<Vec<BlockDrop>, String> {
+        if !self.fluid_replacement_target_is_supported(pos, block_id) {
+            return Err(format!("water wash of {} has no modeled drop path", block_name_of(block_id)));
+        }
+        let state_id = self.state_at(pos);
+        let block_entity = self.loot_block_entity_components(pos)?;
+        if block_entity.is_some()
+            || self.block_entities.containers.contains_key(&pos)
+            || self.furnaces.keys().any(|key| key.pos == pos)
+            || self.brewing_stands.keys().any(|key| key.pos == pos)
+        {
+            return Err(format!("water wash refuses block entity at {pos:?}"));
+        }
+        let name = block_name_of(block_id);
+        let above = block_probe(self, (pos.0, pos.1 + 1, pos.2));
+        let below = block_probe(self, (pos.0, pos.1 - 1, pos.2));
+        let rng = self.block_loot_random(name);
+        block_drops_with_neighbors_checked(name, state_id, above, below, block_entity, rng)
+    }
+
+    fn fluid_replacement_target_is_supported(&self, pos: Pos, block_id: u32) -> bool {
+        if !crate::crop_growth::native_age_block(block_id)
+            || crate::state_props::block_props(block_id)
+                .is_some_and(|props| props.props.iter().any(|(name, _)| *name == "waterlogged"))
+        {
+            return false;
+        }
+        let chunk_has_block_entity = self.chunks.get(&(pos.0 >> 4, pos.2 >> 4))
+            .is_some_and(|chunk| chunk.block_entities.iter()
+                .any(|block_entity| (block_entity.x, block_entity.y, block_entity.z) == pos));
+        !chunk_has_block_entity
+            && !self.block_entities.containers.contains_key(&pos)
+            && !self.furnaces.keys().any(|key| key.pos == pos)
+            && !self.brewing_stands.keys().any(|key| key.pos == pos)
+    }
+
+    fn spawn_fluid_wash_drops(&mut self, pos: Pos, drops: Vec<(u32, BlockDrop)>) {
+        let stack_pos = (pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5);
+        for (item_id, drop) in drops {
+            let entity_id = self.take_entity_id();
+            self.dropped_items.insert(
+                entity_id,
+                crate::inventory::DroppedItem::from_stack(
+                    entity_id,
+                    stack_pos,
+                    crate::inventory::Stack::with_patch(item_id, drop.count, drop.components),
+                ),
+            );
+            self.pending_item_spawns.push(entity_id);
+        }
+    }
+
     pub fn with_storage(seed: u64, dir: impl AsRef<std::path::Path>) -> Self {
         Self::with_storage_context(seed,dir,std::sync::Arc::new(component_core::registry_context::RegistryContext::default()))
     }
@@ -7546,6 +7601,7 @@ impl BlockWorld {
     fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: WorldChunk, dirty_on_insert: bool) {
         self.chunks.insert((cx, cz), chunk);
         self.mark_sky_dirty_neighborhood(cx, cz);
+        self.register_native_crop_states(cx, cz);
         // E82: restore chest/hopper contents from the block-entity `Items` list.
         let restored=match Self::container_items_from_chunk_with_context(&self.chunks[&(cx,cz)],self.component_context.as_ref()){
             Ok(restored)=>restored,Err(error)=>{eprintln!("component storage chunk ({cx},{cz}): {error}");self.component_storage_error=Some(error);return;}
@@ -7566,6 +7622,43 @@ impl BlockWorld {
         }
         self.import_native_chunk_ticks(cx, cz);
         self.postprocess_chunk_fluid_markers(cx,cz);
+    }
+
+    /// Seed the random-tick runtime from exact Native palette states. Modeled
+    /// AGE blocks and supported saplings read AGE/STAGE from BlockState, so
+    /// loading them at zero would regress mature plants or staged saplings.
+    fn register_native_crop_states(&mut self, cx: i32, cz: i32) {
+        let (Some(base_x), Some(base_z)) = (cx.checked_mul(16), cz.checked_mul(16)) else {
+            return;
+        };
+        let mut loaded_ages = Vec::new();
+        if let Some(chunk) = self.chunks.get(&(cx, cz)) {
+            for section in &chunk.sections {
+                for (index, (&block_id, &native_state)) in section.blocks.iter()
+                    .zip(&section.state_ids).enumerate()
+                {
+                    if !crate::crop_growth::native_age_block(block_id)
+                        && !crate::crop_growth::native_sapling_random_tick_block(block_id)
+                    {
+                        continue;
+                    }
+                    let pos = (
+                        base_x + (index & 15) as i32,
+                        section.y as i32 * 16 + ((index >> 8) & 15) as i32,
+                        base_z + ((index >> 4) & 15) as i32,
+                    );
+                    let state = self.states.get(&pos).copied()
+                        .filter(|state| crate::block_states::block_of_state(*state) == Some(block_id))
+                        .unwrap_or(native_state);
+                    if let Some(stage) = crate::crop_growth::native_random_tick_stage(block_id, state) {
+                        loaded_ages.push((pos, stage));
+                    }
+                }
+            }
+        }
+        for (pos, age) in loaded_ages {
+            self.crops.register_native_age(pos, age);
+        }
     }
 
     fn native_block_tick_behavior_is_supported(block_id: u32) -> bool {
@@ -7910,11 +8003,32 @@ impl BlockWorld {
         storage.level.thunder_time = self.weather.thunder_time.max(0);
         storage.level.difficulty = self.difficulty.id();
         storage.level.natural_regen = self.natural_regen;
-        let overrides: Vec<(i32, i32, i32, u32)> = self
-            .states
-            .iter()
-            .map(|(p, s)| (p.0, p.1, p.2, *s))
-            .collect();
+        // A raw mutation may have left an override from an earlier runtime
+        // version (or an unloaded chunk) behind. Keep overlays for unloaded
+        // chunks because their block palette is not available yet; for loaded
+        // chunks only persist state IDs that still belong to the current block.
+        let mut stale_state_overrides = Vec::new();
+        let overrides: Vec<(i32, i32, i32, u32)> = self.states.iter().filter_map(|(pos, state)| {
+            let Some(chunk) = self.chunks.get(&(pos.0 >> 4, pos.2 >> 4)) else {
+                return Some((pos.0, pos.1, pos.2, *state));
+            };
+            let yi = pos.1 - chunk.min_y();
+            if yi < 0 || yi >= (chunk.sections.len() as i32 * 16) {
+                stale_state_overrides.push(*pos);
+                return None;
+            }
+            let current_block = chunk.sections[(yi / 16) as usize]
+                .get((pos.0 & 15) as usize, (yi & 15) as usize, (pos.2 & 15) as usize);
+            if crate::block_states::block_of_state(*state) == Some(current_block) {
+                Some((pos.0, pos.1, pos.2, *state))
+            } else {
+                stale_state_overrides.push(*pos);
+                None
+            }
+        }).collect();
+        for pos in stale_state_overrides {
+            self.states.remove(&pos);
+        }
         storage.save_state_overrides(&overrides)?;
         storage.save_furnaces(&furnace_entries)?;
         self.furnaces_dirty = false;
@@ -8199,12 +8313,15 @@ impl BlockWorld {
         if !(self.min_y()..self.max_y()).contains(&y) {
             return false;
         }
-        // Clear a stale property override before the raw write updates this
-        // column, matching the successful setter's historical postcondition.
-        self.states.remove(&pos);
         if !self.set_block_raw(pos, id) {
             return false;
         }
+        // `set_block` is the plain/default-state API. `set_block_raw` preserves
+        // a same-ID Native palette state; explicitly restore the Native default
+        // here so commands/placements that request a plain block still reset
+        // its properties, even when its block ID did not change.
+        self.states.remove(&pos);
+        self.set_chunk_state_exact(pos, crate::block_states::state_of(id));
         self.notify_block_change(pos);
         // E95: a block change schedules a `canSurvive` check for this cell and
         // the cell above next tick (vanilla `neighborChanged` ->
@@ -8231,7 +8348,7 @@ impl BlockWorld {
             self.crops.remove(pos);
             // E106: age-less random-tick blocks still activate their section.
             if matches!(block_name, "grass_block" | "snow")
-                || (block_name.ends_with("_sapling") && block_name != "bamboo_sapling")
+                || crate::crop_growth::native_sapling_random_tick_block(id)
             {
                 self.crops.activate(pos);
             }
@@ -8266,8 +8383,17 @@ impl BlockWorld {
             return false;
         }
         let default = crate::block_states::state_of(block_id);
-        let state = crate::state_props::state_id_or_default(block_id, props);
-        if state != default {
+        // Resolve through the checked property table. The current API retains
+        // its default-state fallback for malformed input, but runtime stages
+        // are derived only from the state that was actually committed.
+        let state = crate::state_props::state_id(block_id, props).unwrap_or(default);
+        if let Some(stage) = crate::crop_growth::native_random_tick_stage(block_id, state) {
+            if !self.set_chunk_state_exact(pos, state) {
+                return false;
+            }
+            self.states.remove(&pos);
+            self.crops.register_native_age(pos, stage);
+        } else if state != default {
             self.states.insert(pos, state);
         }
         self.refresh_heightmap_column(pos.0, pos.2);
@@ -8797,15 +8923,69 @@ impl BlockWorld {
 
     /// otherwise the default state plus the out-of-band crop `age` (E96).
     pub fn state_at(&self, pos: Pos) -> u32 {
-        if let Some(&state) = self.states.get(&pos) {
-            return state;
-        }
         let Some(id) = self.block(pos) else { return 0 };
+        // The world-level sidecar stores explicit runtime overrides (for
+        // interactive edits); prefer it only while it still names this block.
+        // Native chunk palettes are the authoritative baseline for imported
+        // chunks and retain states that have no sidecar entry.
+        if let Some(&state) = self.states.get(&pos) {
+            if crate::block_states::block_of_state(state) == Some(id) {
+                return state;
+            }
+        }
         let base = crate::block_states::state_of(id);
         if let Some(age) = self.crops.age_at(pos) {
-            return base + age as u32;
+            if let Some(state) = crate::crop_growth::state_for_native_random_tick_stage(id, age) {
+                return state;
+            }
+        }
+        let (x, y, z) = pos;
+        if let Some(chunk) = self.chunks.get(&(x >> 4, z >> 4)) {
+            let yi = y - chunk.min_y();
+            if yi >= 0 && yi < (chunk.sections.len() as i32 * 16) {
+                let section = &chunk.sections[(yi / 16) as usize];
+                let state = section.get_state((x & 15) as usize, (yi & 15) as usize, (z & 15) as usize);
+                if crate::block_states::block_of_state(state) == Some(id) {
+                    return state;
+                }
+            }
         }
         base
+    }
+
+    /// Store an exact block-state update in the chunk palette. This keeps the
+    /// state used by `state_at`, chunk packets, light invalidation, and Native
+    /// chunk persistence on the same value. Returns false for an unloaded or
+    /// mismatched position instead of manufacturing a block state.
+    fn set_chunk_state_exact(&mut self, pos: Pos, state_id: u32) -> bool {
+        let Some(block_id) = crate::block_states::block_of_state(state_id) else {
+            return false;
+        };
+        if self.block(pos) != Some(block_id) {
+            return false;
+        }
+        let (x, y, z) = pos;
+        let chunk_key = (x >> 4, z >> 4);
+        let old_state = {
+            let Some(chunk) = self.chunks.get_mut(&chunk_key) else { return false };
+            let yi = y - chunk.min_y();
+            if yi < 0 || yi >= chunk.sections.len() as i32 * 16 {
+                return false;
+            }
+            let old_state = chunk.sections[(yi / 16) as usize]
+                .get_state((x & 15) as usize, (yi & 15) as usize, (z & 15) as usize);
+            if old_state != state_id
+                && chunk.set_state_in_section((x & 15) as usize, y, (z & 15) as usize, state_id).is_err()
+            {
+                return false;
+            }
+            old_state
+        };
+        if old_state != state_id {
+            self.dirty_chunks.insert(chunk_key);
+            self.note_light_state_change(pos, old_state, state_id);
+        }
+        true
     }
 
     fn note_light_state_change(&mut self, pos: Pos, old_state: u32, new_state: u32) {
@@ -8941,8 +9121,19 @@ impl BlockWorld {
                 }
                 let new_age = age + 1;
                 self.crops.set_age(pos, new_age);
-                let state = crate::block_states::state_of(id) + new_age as u32;
+                let state = crate::crop_growth::state_for_native_age(id, new_age)
+                    .expect("pinned CropBlock AGE state");
                 out.push((pos, state));
+            }
+        }
+        // `CropRuntime` owns random-tick selection, but the Native chunk state
+        // is the durable/wire representation. Publish every resulting state to
+        // that palette before the connection emits the existing CB_BLOCK_UPDATE.
+        for &(pos, state_id) in &out {
+            if self.set_chunk_state_exact(pos, state_id) {
+                // The exact value is now in the Native palette, so an older
+                // same-block project overlay must no longer mask it.
+                self.states.remove(&pos);
             }
         }
         out
@@ -9021,13 +9212,16 @@ impl BlockWorld {
                     }
                     self.crops.set_age(pos, 0);
                     return vec![
-                        (above, crate::block_states::state_of(cane)),
-                        (pos, crate::block_states::state_of(id)),
+                        (above, crate::crop_growth::state_for_native_age(cane, 0)
+                            .expect("pinned sugar-cane AGE state")),
+                        (pos, crate::crop_growth::state_for_native_age(id, 0)
+                            .expect("pinned sugar-cane AGE state")),
                     ];
                 }
                 let new_age = age + 1;
                 self.crops.set_age(pos, new_age);
-                vec![(pos, crate::block_states::state_of(id) + new_age as u32)]
+                vec![(pos, crate::crop_growth::state_for_native_age(id, new_age)
+                    .expect("pinned sugar-cane AGE state"))]
             }
             "cactus" => {
                 let above = (x, y + 1, z);
@@ -9063,8 +9257,10 @@ impl BlockWorld {
                     }
                     self.crops.set_age(pos, 0);
                     return vec![
-                        (above, crate::block_states::state_of(cactus)),
-                        (pos, crate::block_states::state_of(id)),
+                        (above, crate::crop_growth::state_for_native_age(cactus, 0)
+                            .expect("pinned cactus AGE state")),
+                        (pos, crate::crop_growth::state_for_native_age(id, 0)
+                            .expect("pinned cactus AGE state")),
                     ];
                 }
 
@@ -9073,7 +9269,8 @@ impl BlockWorld {
                 if age < 15 {
                     let new_age = age + 1;
                     self.crops.set_age(pos, new_age);
-                    return vec![(pos, crate::block_states::state_of(id) + new_age as u32)];
+                    return vec![(pos, crate::crop_growth::state_for_native_age(id, new_age)
+                        .expect("pinned cactus AGE state"))];
                 }
                 Vec::new()
             }
@@ -9088,7 +9285,7 @@ impl BlockWorld {
                     Vec::new()
                 }
             }
-            name if name.ends_with("_sapling") && name != "bamboo_sapling" => {
+            name if crate::crop_growth::native_sapling_random_tick_block(id) => {
                 let above = (x, y + 1, z);
                 if self.raw_brightness(above) < 9 || self.crops.next_u32() % 7 != 0 {
                     return Vec::new();
@@ -9342,7 +9539,11 @@ impl BlockWorld {
             "hopper" => Some((crate::block_entities::ContainerKind::Hopper, "minecraft:hopper")),
             _ => None,
         };
-        {
+        // Preserve same-block Native/runtime state (for example a fluid level
+        // update), but invalidate block-specific overlays and crop ages when
+        // the actual block type changes. Read the previous ID from the same
+        // loaded section that is about to be written.
+        let previous_id = {
             let chunk = match self.try_get_or_generate(cx, cz) {
                 Ok(chunk) => chunk,
                 Err(_) => return false,
@@ -9350,7 +9551,14 @@ impl BlockWorld {
             let lx = (x & 15) as usize;
             let lz = (z & 15) as usize;
             let yi = (y - chunk.min_y()) as usize;
-            chunk.sections[yi / 16].set(lx, yi % 16, lz, id);
+            let previous = chunk.sections[yi / 16].get(lx, yi % 16, lz);
+            // A same-ID raw update (for example a scheduled block callback)
+            // does not imply a transition to that block's default state. Keep
+            // the Native palette value; `set_block` is the explicit API that
+            // requests a plain/default state.
+            if previous != id {
+                chunk.sections[yi / 16].set(lx, yi % 16, lz, id);
+            }
             // Register persistent containers at placement, independently of menu
             // opening. Generated/loaded records and their contents stay intact.
             if let Some((kind, entity_id)) = persistent_container {
@@ -9360,6 +9568,11 @@ impl BlockWorld {
                     });
                 }
             }
+            previous
+        };
+        if previous_id != id {
+            self.states.remove(&pos);
+            self.crops.remove(pos);
         }
         if let Some((kind, _)) = persistent_container {
             self.block_entities.ensure_container(pos, kind);
@@ -9589,11 +9802,59 @@ impl BlockWorld {
     /// Write a fluid
 /// state (block id + LEVEL/FALLING) without notifications.
     pub fn set_fluid_raw(&mut self, pos: Pos, state: crate::fluid_dynamics::FluidState) -> bool {
+        let before = self.block(pos);
+        let is_air_or_fluid = before.is_none_or(|id| matches!(id,
+            crate::worldgen::AIR | crate::worldgen::WATER | crate::worldgen::LAVA));
+        let mut drops_to_spawn = Vec::new();
+        match state.kind {
+            crate::fluids::FluidKind::Empty if !is_air_or_fluid => {
+                eprintln!("empty-fluid update retained {} at {pos:?}",
+                    before.map(block_name_of).unwrap_or("unknown"));
+                return false;
+            }
+            crate::fluids::FluidKind::Water if !is_air_or_fluid => {
+                let block_id = before.expect("non-air-or-fluid target has a block ID");
+                if !self.fluid_replacement_target_is_supported(pos, block_id) {
+                    eprintln!("water fluid replacement retained {} at {pos:?}: target behavior is not modeled",
+                        block_name_of(block_id));
+                    return false;
+                }
+                let drops = match self.water_wash_drops_at(pos, block_id) {
+                    Ok(drops) => drops,
+                    Err(error) => {
+                        eprintln!("water fluid replacement retained {} at {pos:?}: {error}",
+                            block_name_of(block_id));
+                        return false;
+                    }
+                };
+                for drop in drops {
+                    let Some(item_id) = item_id_of(drop.item) else {
+                        eprintln!("water fluid replacement retained {} at {pos:?}: loot item {} is not registered",
+                            block_name_of(block_id), drop.item);
+                        return false;
+                    };
+                    drops_to_spawn.push((item_id as u32, drop));
+                }
+            }
+            crate::fluids::FluidKind::Lava if !is_air_or_fluid => {
+                let block_id = before.expect("non-air-or-fluid target has a block ID");
+                if !self.fluid_replacement_target_is_supported(pos, block_id) {
+                    eprintln!("lava fluid replacement retained {} at {pos:?}: target behavior is not modeled",
+                        block_name_of(block_id));
+                    return false;
+                }
+                // Native LavaFluid fizz does not use the water block-drop path.
+            }
+            _ => {}
+        }
         if !self.set_block_raw(pos, state.block_id()) {
             return false;
         }
         if !state.source {
             self.fluid_levels.insert(pos, state);
+        }
+        if !drops_to_spawn.is_empty() {
+            self.spawn_fluid_wash_drops(pos, drops_to_spawn);
         }
         true
     }
@@ -10886,6 +11147,63 @@ fn block_drops_with_neighbors(
     Some(out)
 }
 
+/// Checked Native loot evaluation for destructive fluid replacement. The
+/// ordinary interaction helper keeps its historical empty-on-incomplete
+/// behavior; fluid ticks must instead retain the target block unless every
+/// condition, function, component and item was modeled.
+fn block_drops_with_neighbors_checked(
+    block_name: &'static str,
+    state_id: u32,
+    above: Option<crate::loot_tables::BlockProbe>,
+    below: Option<crate::loot_tables::BlockProbe>,
+    block_entity: Option<crate::loot_tables::BlockEntityComponents>,
+    rng: &mut dyn crate::loot_tables::LootRandom,
+) -> Result<Vec<BlockDrop>, String> {
+    let json = crate::loot_tables_data::table_for(block_name)
+        .ok_or_else(|| format!("no pinned block loot table for {block_name}"))?;
+    let properties = crate::state_props::state_values(state_id)
+        .map(|(_, values)| values)
+        .unwrap_or_default();
+    let context = crate::loot_tables::LootContext {
+        seed: 0,
+        luck: 0,
+        silk_touch: false,
+        fortune: 0,
+        tool_present: false,
+        tool_name: None,
+        can_shear: false,
+        can_harvest: true,
+        explosion_radius: None,
+        block_name: Some(block_name),
+        block_properties: properties,
+        has_this_entity: false,
+        above,
+        below,
+        block_entity,
+    };
+    let evaluation = crate::loot_tables::evaluate_with_random_status(json, &context, rng);
+    if !evaluation.complete {
+        return Err(format!("incomplete pinned loot evaluation for {block_name}"));
+    }
+    if evaluation.drops.len() != evaluation.component_patches.len() {
+        return Err(format!("loot/component result lengths disagree for {block_name}"));
+    }
+    let mut drops = Vec::new();
+    for ((item, count), components) in evaluation.drops.into_iter()
+        .zip(evaluation.component_patches)
+    {
+        if count == 0 {
+            continue;
+        }
+        let name = crate::items_data::ITEM_DATA.iter()
+            .find(|(name, _, _, _)| *name == item)
+            .map(|(name, _, _, _)| *name)
+            .ok_or_else(|| format!("loot item {item} is not registered"))?;
+        drops.push(BlockDrop { item: name, count, components });
+    }
+    Ok(drops)
+}
+
 fn block_probe(world: &BlockWorld, pos: Pos) -> Option<crate::loot_tables::BlockProbe> {
     let id = world.block(pos)?;
     let name = block_name_of(id);
@@ -12041,6 +12359,7 @@ mod tests {
         let mut chunk=crate::worldgen::generate_chunk(0,0,42);
         for section in &mut chunk.sections {
             section.blocks.fill(crate::worldgen::AIR);
+            section.state_ids.fill(crate::block_states::state_of(crate::worldgen::AIR));
             section.block_light.data.fill(0);
             section.sky_light.data.fill(-1);
         }
@@ -12075,6 +12394,7 @@ mod tests {
         let chunk=world.get_or_generate(0,0);
         for section in &mut chunk.sections {
             section.blocks.fill(crate::worldgen::AIR);
+            section.state_ids.fill(crate::block_states::state_of(crate::worldgen::AIR));
             section.block_light.data.fill(0);
             section.sky_light.data.fill(0);
         }
@@ -20478,6 +20798,453 @@ mod e71_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn state_at_reads_native_chunk_palette_before_default_and_sidecar_overrides_it() {
+        let dir = std::env::temp_dir().join(format!("mc_native_states_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stairs = block_registry().id_of("oak_stairs").expect("oak_stairs") as u32;
+        let pos = (8, 70, 8);
+        let east = crate::state_props::state_id(stairs, &[
+            ("facing", "east"), ("half", "top"), ("shape", "straight"), ("waterlogged", "false"),
+        ]).expect("valid native east stair state");
+        let west = crate::state_props::state_id(stairs, &[
+            ("facing", "west"), ("half", "top"), ("shape", "straight"), ("waterlogged", "false"),
+        ]).expect("valid sidecar west stair state");
+
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            let chunk = world.get_or_generate(0, 0);
+            chunk.set_state_in_section(8, 70, 8, east).expect("set exact section state");
+            world.save_world().expect("persist the Native chunk palette");
+        }
+
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0); // exercise the checked Anvil load path
+            assert_eq!(world.block(pos), Some(stairs));
+            assert_eq!(world.state_at(pos), east,
+                "an imported Native palette property must win over block default");
+
+            // The project sidecar is an explicit runtime overlay and remains
+            // higher priority than the immutable Native palette value.
+            world.states.insert(pos, west);
+            world.save_world().expect("persist explicit state override");
+        }
+
+        let mut reopened = BlockWorld::with_storage(42, &dir);
+        let chunk = reopened.get_or_generate(0, 0);
+        assert_eq!(chunk.sections[((70 - chunk.min_y()) / 16) as usize]
+            .get_state(8, ((70 - chunk.min_y()) & 15) as usize, 8), east,
+            "sidecar overlay must not rewrite the stored Native palette state");
+        assert_eq!(reopened.state_at(pos), west,
+            "explicit valid sidecar override must take precedence on cold reopen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_crop_ages_drive_random_ticks_packet_palette_and_cold_reopen() {
+        fn encoded_state_at(chunk: &crate::worldgen::WorldChunk, pos: Pos) -> u32 {
+            let bytes = chunk.chunk_data_buffer();
+            let target_section_y = pos.1.div_euclid(16);
+            let mut off = 0;
+            for section in &chunk.sections {
+                let (_, _, blocks, _) = crate::chunk_packet::read_section(&bytes, &mut off);
+                if section.y as i32 == target_section_y {
+                    let index = (((pos.1.rem_euclid(16) as usize) << 4
+                        | (pos.2 & 15) as usize) << 4) | (pos.0 & 15) as usize;
+                    return blocks.entry_ids[blocks.values[index] as usize];
+                }
+            }
+            panic!("wire section for {pos:?} is missing");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_native_crop_age_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let wheat = crate::worldgen::block_id("wheat").expect("wheat registry ID");
+        let wheat_age_5 = crate::state_props::state_id(wheat, &[("age", "5")])
+            .expect("Native wheat age 5 state");
+        let cactus = crate::worldgen::block_id("cactus").expect("cactus registry ID");
+        let cactus_age_11 = crate::state_props::state_id(cactus, &[("age", "11")])
+            .expect("Native cactus age 11 state");
+        let sugar_cane = crate::worldgen::block_id("sugar_cane").expect("sugar cane registry ID");
+        let cane_age_9 = crate::state_props::state_id(sugar_cane, &[("age", "9")])
+            .expect("Native sugar cane age 9 state");
+        let cactus_pos: Pos = (1, 64, 1);
+        let cane_pos: Pos = (2, 64, 2);
+
+        // Build a chunk through the real Native chunk writer, with non-default
+        // palette states for all six age-bearing block types. A full crop
+        // section makes the random-tick fixture deterministic and CPU-bounded.
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            let chunk = world.get_or_generate(0, 0);
+            let section = chunk.sections.iter_mut().find(|section| section.y == 4)
+                .expect("section at block Y=64");
+            section.blocks.fill(wheat);
+            section.state_ids.fill(wheat_age_5);
+            for (pos, id, state) in [
+                (cactus_pos, cactus, cactus_age_11),
+                (cane_pos, sugar_cane, cane_age_9),
+            ] {
+                let index = (((pos.1.rem_euclid(16) as usize) << 4 | (pos.2 & 15) as usize) << 4)
+                    | (pos.0 & 15) as usize;
+                section.blocks[index] = id;
+                section.state_ids[index] = state;
+            }
+            chunk.heightmaps = crate::worldgen::compute_heightmaps(&chunk.sections);
+            world.save_world().expect("write Native crop palette to region");
+        }
+
+        let (updated_pos, updated_state) = {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0); // Native region load and crop registration
+            assert_eq!(world.crops.age_at((0, 64, 0)), Some(5));
+            assert_eq!(world.crops.age_at(cactus_pos), Some(11), "AGE_15 cactus state");
+            assert_eq!(world.crops.age_at(cane_pos), Some(9), "AGE_15 sugar-cane state");
+
+            // Find a position whose first successful growth roll occurs in
+            // this fixed 4096-sample pass. set_block_with_props must commit
+            // Native AGE=5 to both the state view and CropRuntime before that
+            // random tick consumes it.
+            let mut preview = world.crops.clone();
+            let target = (0..4096).find_map(|_| {
+                let pos = (
+                    (preview.next_u32() % 16) as i32,
+                    64 + (preview.next_u32() % 16) as i32,
+                    (preview.next_u32() % 16) as i32,
+                );
+                if world.block(pos) == Some(wheat) && preview.next_u32() % 26 == 0 {
+                    Some(pos)
+                } else {
+                    None
+                }
+            }).expect("deterministic section sample has a successful wheat growth roll");
+            assert!(world.set_block_with_props(target, wheat, &[("age", "5")]));
+            assert_eq!(world.crops.age_at(target), Some(5),
+                "checked AGE state is committed to the runtime stage");
+            let age_5 = crate::state_props::state_id(wheat, &[("age", "5")]).unwrap();
+            assert_eq!(world.state_at(target), age_5,
+                "the committed state view agrees with the exact requested AGE");
+            world.crops.random_tick_speed = 4096;
+
+            let updates = world.tick_random_ticks();
+            let same_pos_updates: Vec<u32> = updates.iter()
+                .filter_map(|&(updated_pos, state)| (updated_pos == target).then_some(state))
+                .collect();
+            assert!(!same_pos_updates.is_empty(),
+                "the previewed successful random tick is exercised by production sampling");
+            assert_eq!(crate::state_props::state_value(same_pos_updates[0], "age"), Some("6"),
+                "the age-5 crop advances one step instead of restarting at age 0");
+            assert!(same_pos_updates.iter().all(|state|
+                crate::state_props::state_value(*state, "age").and_then(|age| age.parse::<u8>().ok())
+                    .is_some_and(|age| age >= 6)),
+                "repeated same-tick samples never roll the crop below its committed age");
+            let state = *same_pos_updates.last().expect("selected position has updates");
+            assert_eq!(world.state_at(target), state,
+                "runtime state follows the last returned CB update for this position");
+            let chunk = world.chunk(0, 0).expect("loaded chunk");
+            let yi = (target.1 - chunk.min_y()) as usize;
+            assert_eq!(chunk.sections[yi / 16].get_state(
+                (target.0 & 15) as usize, yi % 16, (target.2 & 15) as usize,
+            ), state, "random tick writes the exact age to the durable Native palette");
+            assert_eq!(encoded_state_at(chunk, target), state,
+                "the production section packet encodes the final age after ordered same-position updates");
+            assert!(world.dirty_chunks.contains(&(0, 0)),
+                "changed crop state is scheduled for chunk persistence");
+            world.save_world().expect("persist random-tick state");
+            (target, state)
+        };
+
+        let mut reopened = BlockWorld::with_storage(42, &dir);
+        reopened.get_or_generate(0, 0);
+        let expected_age = crate::state_props::state_value(updated_state, "age")
+            .expect("returned crop age").parse::<u8>().expect("numeric AGE");
+        assert_eq!(reopened.state_at(updated_pos), updated_state,
+            "cold reopen must not roll the crop back to its pre-tick state");
+        assert_eq!(reopened.crops.age_at(updated_pos), Some(expected_age),
+            "Native palette age is re-registered exactly after reopen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_loaded_sapling_stage_is_registered_and_survives_random_tick_packet_reopen() {
+        fn encoded_state_at(chunk: &crate::worldgen::WorldChunk, pos: Pos) -> u32 {
+            let bytes = chunk.chunk_data_buffer();
+            let target_section_y = pos.1.div_euclid(16);
+            let mut offset = 0;
+            for section in &chunk.sections {
+                let (_, _, blocks, _) = crate::chunk_packet::read_section(&bytes, &mut offset);
+                if section.y as i32 == target_section_y {
+                    let index = (((pos.1.rem_euclid(16) as usize) << 4
+                        | (pos.2 & 15) as usize) << 4) | (pos.0 & 15) as usize;
+                    return blocks.entry_ids[blocks.values[index] as usize];
+                }
+            }
+            panic!("wire section for {pos:?} is missing");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_native_sapling_stage_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let oak = crate::worldgen::block_id("oak_sapling").expect("oak sapling");
+        let stage_one = crate::state_props::state_id(oak, &[("stage", "1")])
+            .expect("Native oak sapling stage 1");
+        // Find a unique section sample whose following native-handler roll is
+        // the 1/7 sapling growth path. All earlier sampled cells are AIR, so
+        // they consume only the three position draws just as the production
+        // pass will before it reaches this sapling.
+        let mut preview = crate::crop_growth::CropRuntime::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let pos = loop {
+            let sample = (
+                (preview.next_u32() % 16) as i32,
+                64 + (preview.next_u32() % 16) as i32,
+                (preview.next_u32() % 16) as i32,
+            );
+            let mut handler_roll = preview.clone();
+            if sample.0 <= 14 && sample.1 <= 77
+                && !seen.contains(&sample) && handler_roll.next_u32() % 7 == 0
+            {
+                break sample;
+            }
+            seen.insert(sample);
+        };
+        let blocker = (pos.0 + 1, pos.1 + 2, pos.2);
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            let chunk = world.get_or_generate(0, 0);
+            let section = chunk.sections.iter_mut().find(|section| section.y == 4)
+                .expect("section containing selected sample");
+            section.blocks.fill(crate::worldgen::AIR);
+            section.state_ids.fill(crate::block_states::state_of(crate::worldgen::AIR));
+            chunk.generated_fluid_postprocess.clear();
+            section.set((blocker.0 & 15) as usize, (blocker.1 - 64) as usize,
+                (blocker.2 & 15) as usize, crate::worldgen::STONE);
+            section.set_state((blocker.0 & 15) as usize, (blocker.1 - 64) as usize,
+                (blocker.2 & 15) as usize, crate::block_states::state_of(crate::worldgen::STONE));
+            let dirt = crate::worldgen::block_id("dirt").expect("sapling support");
+            chunk.set_state_in_section(
+                (pos.0 & 15) as usize, pos.1 - 1, (pos.2 & 15) as usize,
+                crate::block_states::state_of(dirt),
+            ).expect("install dirt sapling support");
+            chunk.set_state_in_section(
+                (pos.0 & 15) as usize, pos.1, (pos.2 & 15) as usize, stage_one,
+            ).expect("install exact Native sapling stage");
+            chunk.heightmaps = crate::worldgen::compute_heightmaps(&chunk.sections);
+            world.save_world().expect("persist Native sapling fixture");
+        }
+
+        let mut world = BlockWorld::with_storage(42, &dir);
+        world.try_get_or_generate(0, 0).expect("cold load Native sapling chunk");
+        assert_eq!(world.crops.age_at(pos), Some(1),
+            "loaded STAGE=1 is registered instead of defaulting to zero");
+        assert!(world.crops.sections.contains(&(0, 4, 0)),
+            "a loaded supported sapling activates its section for random ticks");
+        assert_eq!(world.state_at(pos), stage_one);
+        world.take_light_updates();
+        assert!(world.raw_brightness((pos.0, pos.1 + 1, pos.2)) >= 9,
+            "fixture exercises the sapling random-tick growth predicate");
+        world.crops.random_tick_speed = 4096;
+        let updates = world.tick_random_ticks();
+        assert!(updates.iter().all(|&(updated, state)| updated != pos || state == stage_one),
+            "the deterministic stage-1 growth attempt is obstructed and cannot reset the sapling");
+        assert_eq!(world.state_at(pos), stage_one,
+            "an obstructed loaded sapling keeps its exact palette state after a real random-tick pass");
+        let chunk = world.chunk(0, 0).expect("loaded chunk");
+        assert_eq!(chunk.sections[(pos.1 - chunk.min_y()) as usize / 16]
+            .get_state((pos.0 & 15) as usize, (pos.1 - chunk.min_y()) as usize % 16,
+                (pos.2 & 15) as usize), stage_one);
+        assert_eq!(encoded_state_at(chunk, pos), stage_one,
+            "the section packet keeps the Native sapling stage");
+        world.save_world().expect("save after loaded sapling random tick");
+        drop(world);
+
+        let mut reopened = BlockWorld::with_storage(42, &dir);
+        reopened.try_get_or_generate(0, 0).expect("cold reopen Native sapling chunk");
+        assert_eq!(reopened.state_at(pos), stage_one,
+            "Native sapling stage survives packet-compatible save and cold reopen");
+        assert_eq!(reopened.crops.age_at(pos), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_id_raw_write_preserves_native_palette_but_plain_set_resets_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_same_id_raw_state_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("stairs");
+        let pos = (8, 70, 8);
+        let east = crate::state_props::state_id(stairs, &[
+            ("facing", "east"), ("half", "top"), ("shape", "straight"), ("waterlogged", "false"),
+        ]).expect("Native east stair state");
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0).set_state_in_section(8, 70, 8, east)
+                .expect("install Native palette state");
+            world.save_world().expect("write Native stair palette");
+        }
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+            assert_eq!(world.state_at(pos), east);
+            assert!(world.set_block_raw(pos, stairs));
+            assert_eq!(world.state_at(pos), east,
+                "same-ID raw mutation retains a Native non-default state");
+            world.save_world().expect("persist same-ID raw mutation");
+        }
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+            assert_eq!(world.state_at(pos), east, "same-ID raw state survives cold reopen");
+            assert!(world.set_block(pos, stairs), "plain set is the explicit default-state operation");
+            assert_eq!(world.state_at(pos), crate::block_states::state_of(stairs));
+            world.save_world().expect("persist explicit default state");
+        }
+        let mut reopened = BlockWorld::with_storage(42, &dir);
+        reopened.get_or_generate(0, 0);
+        assert_eq!(reopened.state_at(pos), crate::block_states::state_of(stairs),
+            "explicit plain set resets the Native state durably");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_block_type_changes_clear_stale_state_and_crop_runtime_across_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_raw_state_cleanup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let fire = crate::worldgen::block_id("fire").expect("fire");
+        let fire_state = crate::state_props::state_id(fire, &[
+            ("age", "3"), ("north", "false"), ("east", "false"),
+            ("south", "false"), ("west", "false"), ("up", "false"),
+        ]).expect("valid fire property state");
+        let wheat = crate::worldgen::block_id("wheat").expect("wheat");
+        let stone = crate::worldgen::STONE;
+        let fire_pos = (8, 180, 8);
+        let crop_pos = (9, 180, 8);
+
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+
+            assert!(world.set_block_raw(fire_pos, fire));
+            world.states.insert(fire_pos, fire_state);
+            assert!(world.set_block_raw(fire_pos, crate::worldgen::AIR));
+            assert!(!world.states.contains_key(&fire_pos),
+                "changing a fire block to AIR removes its fire-specific state");
+
+            // Simulate an old sidecar written before raw-write cleanup existed.
+            // Save must prune it while this chunk is available for validation.
+            world.states.insert(fire_pos, fire_state);
+
+            assert!(world.set_block(crop_pos, wheat));
+            world.crops.set_age(crop_pos, 5);
+            assert!(world.set_block_raw(crop_pos, stone));
+            assert_eq!(world.crops.age_at(crop_pos), None,
+                "changing crop block type clears its runtime age");
+            assert_eq!(world.state_at(crop_pos), crate::block_states::state_of(stone),
+                "a stale crop age never changes a non-crop state ID");
+
+            // Exercise the defensive state_at guard against historical in-memory
+            // residue as well as the normal raw-write cleanup above.
+            world.crops.set_age(crop_pos, 4);
+            assert_eq!(world.state_at(crop_pos), crate::block_states::state_of(stone));
+            world.save_world().expect("save cleaned state sidecar");
+            assert!(!world.states.contains_key(&fire_pos),
+                "save removes historical stale overlays for loaded blocks");
+        }
+
+        {
+            let mut reopened = BlockWorld::with_storage(42, &dir);
+            reopened.get_or_generate(0, 0);
+            assert_eq!(reopened.block(fire_pos), Some(crate::worldgen::AIR));
+            assert_eq!(reopened.state_at(fire_pos), crate::block_states::state_of(crate::worldgen::AIR));
+            assert_eq!(reopened.block(crop_pos), Some(stone));
+            assert_eq!(reopened.state_at(crop_pos), crate::block_states::state_of(stone));
+
+            assert!(reopened.set_block_raw(fire_pos, fire));
+            assert_eq!(reopened.state_at(fire_pos), crate::block_states::state_of(fire),
+                "returning to the old block type cannot resurrect its old fire state");
+            assert!(reopened.set_block_raw(crop_pos, wheat));
+            assert_eq!(reopened.state_at(crop_pos), crate::block_states::state_of(wheat),
+                "returning to the old crop type cannot resurrect its old age");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fluid_runtime_replacing_a_crop_clears_its_age_but_same_block_raw_write_preserves_state() {
+        let mut world = BlockWorld::new(4315);
+        world.get_or_generate(0, 0);
+        let source = (8, 180, 8);
+        let crop = (9, 180, 8);
+        for x in 7..=10 {
+            for z in 7..=9 {
+                assert!(world.set_block_raw((x, source.1 - 1, z), crate::worldgen::STONE));
+            }
+        }
+        let wheat = crate::worldgen::block_id("wheat").expect("wheat");
+        assert!(world.set_block(crop, wheat));
+        world.crops.set_age(crop, 5);
+        assert!(world.set_block_raw(source, crate::worldgen::WATER));
+        world.fluid.advance(40);
+        assert!(world.fluid.schedule_ordered_at(
+            source, crate::fluids::FluidKind::Water, 40, 0, 0,
+        ));
+        let updates = world.tick_fluids();
+        assert!(updates.contains(&(crop, crate::worldgen::WATER)),
+            "the real fluid scheduler replaces the crop cell: {updates:?}");
+        assert_eq!(world.block(crop), Some(crate::worldgen::WATER));
+        assert_eq!(world.crops.age_at(crop), None);
+        assert_eq!(crate::block_states::block_of_state(world.state_at(crop)), Some(crate::worldgen::WATER));
+
+        let fire = crate::worldgen::block_id("fire").expect("fire");
+        let fire_state = crate::state_props::state_id(fire, &[
+            ("age", "2"), ("north", "false"), ("east", "false"),
+            ("south", "false"), ("west", "false"), ("up", "false"),
+        ]).expect("valid fire property state");
+        assert!(world.set_block_raw((10, 180, 8), fire));
+        world.states.insert((10, 180, 8), fire_state);
+        assert!(world.set_block_raw((10, 180, 8), fire));
+        assert_eq!(world.state_at((10, 180, 8)), fire_state,
+            "same-block raw updates retain a valid property state");
+    }
+
+    #[test]
+    fn save_keeps_state_overlays_for_chunks_that_are_not_loaded() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_unloaded_state_overlay_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+        let state = crate::state_props::state_id(stairs, &[
+            ("facing", "east"), ("half", "top"), ("shape", "straight"), ("waterlogged", "false"),
+        ]).expect("valid Native stair state");
+        let pos = (5 * 16 + 3, 180, 7);
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.states.insert(pos, state);
+            assert!(!world.chunks.contains_key(&(pos.0 >> 4, pos.2 >> 4)));
+            world.save_world().expect("save preserves state for unloaded chunk");
+        }
+        assert_eq!(
+            crate::storage::WorldStorage::load_state_overrides(&dir),
+            vec![(pos.0, pos.1, pos.2, state)],
+            "without a loaded palette the save path must retain the opaque sidecar entry",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// E135: villagers.dat keeps the profession / level / xp / offer counters
     /// across a restart (mobs themselves are level-global, so the entity is
     /// re-created from the sidecar with a fresh entity id).
@@ -21808,12 +22575,18 @@ mod broadcast_tests {
         let mut w = BlockWorld::new(164);
         w.get_or_generate(0, 0);
         let oak = crate::worldgen::block_id("oak_sapling").unwrap();
+        let potted_oak = crate::worldgen::block_id("potted_oak_sapling").unwrap();
         let log = crate::worldgen::block_id("oak_log").unwrap();
         let leaves = crate::worldgen::block_id("oak_leaves").unwrap();
         let pos = (8, 120, 8);
+        let potted_pos = (9, 120, 8);
         w.set_block((8, 119, 8), crate::worldgen::DIRT);
+        w.set_block((9, 119, 8), crate::worldgen::DIRT);
         assert!(w.set_block(pos, oak));
+        assert!(w.set_block(potted_pos, potted_oak));
         assert!(w.raw_brightness((8, 121, 8)) >= 9);
+        assert_eq!(pos.1.div_euclid(16), potted_pos.1.div_euclid(16), "positive and negative samples share a section");
+        assert!(!crate::crop_growth::native_sapling_random_tick_block(potted_oak));
 
         // Exercise the vanilla 1/7 chance until the first successful random tick.
         for _ in 0..64 {
@@ -21824,6 +22597,14 @@ mod broadcast_tests {
         }
         assert_eq!(w.crops.age_at(pos), Some(1), "first growth tick advances STAGE");
         assert_eq!(w.state_at(pos), crate::block_states::state_of(oak) + 1);
+
+        // FlowerPotBlock only random-ticks its open-eyeblossom state; potted
+        // saplings in the same active section must never acquire a fake stage.
+        for _ in 0..256 {
+            assert!(w.random_tick_other(potted_pos, potted_oak).is_empty());
+        }
+        assert_eq!(w.crops.age_at(potted_pos), None);
+        assert_eq!(w.state_at(potted_pos), crate::block_states::state_of(potted_oak));
 
         // A later successful tick grows the tree and replaces the sapling with a log.
         for _ in 0..64 {
@@ -22213,6 +22994,250 @@ mod player_session_admission_tests {
         (primary, backup)
     }
 
+    fn player_save_test_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "re_minecraft_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ))
+    }
+
+    fn block_player_save_parent(root: &std::path::Path, parent: &str) {
+        let path = root.join(parent);
+        if path.is_dir() { std::fs::remove_dir_all(&path).unwrap(); }
+        else if path.exists() { std::fs::remove_file(&path).unwrap(); }
+        std::fs::write(path, b"injected directory blocker").unwrap();
+    }
+
+    fn remove_player_save_parent_blocker(root: &std::path::Path, parent: &str) {
+        let path = root.join(parent);
+        if path.is_file() { std::fs::remove_file(path).unwrap(); }
+    }
+
+    fn committed_test_player(
+        world: &mut BlockWorld,
+        root: &std::path::Path,
+        key: u64,
+        token: u64,
+        uuid: [u8; 16],
+        name: &str,
+    ) {
+        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
+        world.commit_player_session_state(key, token, name, uuid, prepared).unwrap();
+        world.join_player_entity(key);
+        world.set_player_pos(key, (8.5, 71.0, -3.5));
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(stone, 9));
+        world.crafting.entry(key).or_default().carried = crate::inventory::Stack::of(stone, 5);
+        world.player_stats.get_mut(&key).unwrap().increment_item_used("minecraft:apple");
+        world.recipe_unlock_advancement_progress.entry(key).or_default()
+            .insert("minecraft:recipes/building_blocks/stone".into(), 1_700_000_000_000);
+        assert!(root.exists());
+    }
+
+    #[test]
+    fn failed_disconnect_save_detaches_and_retries_complete_uuid_snapshot_before_reopen() {
+        for (index, failing_parent) in ["playerdata", "stats", "advancements"].into_iter().enumerate() {
+            let dir = player_save_test_dir(&format!("uuid_retry_{index}"));
+            let uuid = [0xA0 + index as u8; 16];
+            let key = 0xD15C_0000 + index as u64;
+            let token = 500 + index as u64;
+            let name = format!("RetryPlayer{index}");
+            let mut world = BlockWorld::with_storage(42, &dir);
+            committed_test_player(&mut world, &dir, key, token, uuid, &name);
+            block_player_save_parent(&dir, failing_parent);
+
+            let cleanup = world.leave_player_session(key, token, true).expect("owning token cleans up");
+            assert!(cleanup.save_error.is_some(), "{failing_parent} failure is reported");
+            assert!(!world.player_entity_ids.contains_key(&key), "failed save must not leave a ghost entity");
+            assert!(!world.player_session_tokens.contains_key(&key));
+            assert!(!world.inventories.contains_key(&key));
+            assert_eq!(world.pending_uuid_player_saves.len(), 1, "detached immutable snapshot remains retryable");
+            let pending = &world.pending_uuid_player_saves[&uuid];
+            assert_eq!(pending.source_token, token);
+            assert_eq!(pending.stored.inventory.total_items(), 14,
+                "player-menu cursor was returned before snapshot capture");
+            assert_eq!(pending.stats.value("minecraft:used", "minecraft:apple"), 1);
+            assert_eq!(pending.recipe_unlock_advancement_progress.len(), 1);
+            assert!(world.save_world().is_err(), "explicit/shutdown save reports pending component failure");
+            assert_eq!(world.pending_uuid_player_saves.len(), 1,
+                "failed shutdown save does not discard the detached snapshot");
+
+            assert!(world.prepare_player_session_state(uuid, &name).is_err(),
+                "same UUID admission fails closed while its snapshot cannot drain");
+            assert_eq!(world.pending_uuid_player_saves.len(), 1);
+            remove_player_save_parent_blocker(&dir, failing_parent);
+            let prepared = world.prepare_player_session_state(uuid, &name)
+                .expect("admission drains the detached snapshot before loading");
+            assert!(world.pending_uuid_player_saves.is_empty());
+            assert_eq!(prepared.stored.inventory.total_items(), 14);
+            assert_eq!(prepared.stats.value("minecraft:used", "minecraft:apple"), 1);
+            let replacement_token = token + 100;
+            world.commit_player_session_state(key, replacement_token, &name, uuid, prepared).unwrap();
+            world.join_player_entity(key);
+            world.set_player_pos(key, (12.5, 73.0, 4.5));
+            let dirt = crate::items::item_registry().id_of("dirt").unwrap() as u32;
+            world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(dirt, 3));
+            world.player_stats.get_mut(&key).unwrap().increment_item_used("minecraft:apple");
+            assert!(world.leave_player_session(key, token, true).is_none(),
+                "old disconnect token cannot save over a newly admitted session");
+            assert!(world.player_entity_ids.contains_key(&key));
+            assert_eq!(world.inventories[&key].slot(0).count, 3);
+            assert_eq!(world.player_stats[&key].value("minecraft:used", "minecraft:apple"), 2);
+            let replacement_cleanup = world.leave_player_session(key, replacement_token, true).unwrap();
+            assert!(replacement_cleanup.save_error.is_none());
+            drop(world);
+
+            let mut cold_storage = crate::storage::WorldStorage::open(&dir);
+            let stored = cold_storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
+            assert_eq!(stored.inventory.total_items(), 3);
+            assert_eq!(stored.pos, Some((12.5, 73.0, 4.5)));
+            let stats = cold_storage.load_player_stats_uuid_checked(&uuid).unwrap();
+            assert_eq!(stats.value("minecraft:used", "minecraft:apple"), 2);
+            assert_eq!(cold_storage.load_recipe_advancement_progress(&uuid)
+                .get("minecraft:recipes/building_blocks/stone"), Some(&1_700_000_000_000));
+            drop(cold_storage);
+            let resolved = std::fs::canonicalize(&dir).unwrap();
+            assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+            std::fs::remove_dir_all(resolved).unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_recipe_advancement_source_rejects_uuid_and_legacy_load_without_writes() {
+        for legacy in [false, true] {
+            let dir = player_save_test_dir(if legacy { "bad_adv_legacy" } else { "bad_adv_uuid" });
+            std::fs::create_dir_all(&dir).unwrap();
+            let name = "BadAdvSource";
+            let uuid = if legacy { crate::crypt::offline_player_uuid(name) } else { [0xC7; 16] };
+            let mut storage = crate::storage::WorldStorage::open(&dir);
+            if legacy {
+                storage.save_player(name, &crate::storage::StoredPlayer::default()).unwrap();
+            } else {
+                storage.save_player_uuid(&uuid, &crate::storage::StoredPlayer::default()).unwrap();
+            }
+            storage.save_player_stats_uuid(&uuid, &crate::player_stats::PlayerStats::default()).unwrap();
+
+            let uuid_hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+            let uuid_text = format!("{}-{}-{}-{}-{}", &uuid_hex[0..8], &uuid_hex[8..12],
+                &uuid_hex[12..16], &uuid_hex[16..20], &uuid_hex[20..32]);
+            let advancement_path = dir.join("advancements").join(format!("{uuid_text}.json"));
+            std::fs::create_dir_all(advancement_path.parent().unwrap()).unwrap();
+            let malformed_advancements = b"{ malformed advancement json";
+            std::fs::write(&advancement_path, malformed_advancements).unwrap();
+
+            let player_path = if legacy {
+                dir.join("playerdata").join(format!("{name}.dat"))
+            } else {
+                dir.join("playerdata").join(format!("{uuid_text}.dat"))
+            };
+            let stats_path = dir.join("stats").join(format!("{uuid_text}.json"));
+            let player_bytes = std::fs::read(&player_path).unwrap();
+            let stats_bytes = std::fs::read(&stats_path).unwrap();
+            let advancement_bytes = std::fs::read(&advancement_path).unwrap();
+
+            let mut world = BlockWorld::with_storage(42, &dir);
+            let result = if legacy {
+                world.prepare_player_storage(77, name)
+            } else {
+                world.prepare_player_session_state(uuid, name).map(|_| ())
+            };
+            let error = result.expect_err("malformed advancement source must fail closed before admission");
+            assert!(error.contains("advancement"), "unexpected checked-loader error: {error}");
+            assert_eq!(std::fs::read(&player_path).unwrap(), player_bytes,
+                "rejected load must preserve the player primary bytes");
+            assert_eq!(std::fs::read(&stats_path).unwrap(), stats_bytes,
+                "rejected load must preserve statistics bytes");
+            assert_eq!(std::fs::read(&advancement_path).unwrap(), advancement_bytes,
+                "rejected load must preserve malformed advancement source bytes");
+            assert!(!world.inventories.contains_key(&77), "failed legacy prepare must not join a partial player");
+            if legacy {
+                assert!(!world.player_names.contains_key(&77), "failed legacy prepare restores the prior identity map");
+            }
+
+            drop(world);
+            drop(storage);
+            let resolved = std::fs::canonicalize(&dir).unwrap();
+            assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+            std::fs::remove_dir_all(resolved).unwrap();
+        }
+    }
+
+    #[test]
+    fn pending_player_save_retries_on_autosave_with_existing_failure_backoff() {
+        let dir = player_save_test_dir("uuid_retry_autosave");
+        let uuid = [0xB6; 16];
+        let key = 0xA070_5A; let token = 601; let name = "RetryAutosave";
+        let mut world = BlockWorld::with_storage(42, &dir);
+        committed_test_player(&mut world, &dir, key, token, uuid, name);
+        block_player_save_parent(&dir, "advancements");
+        let cleanup = world.leave_player_session(key, token, true).unwrap();
+        assert!(cleanup.save_error.is_some());
+        let attempt = std::time::Instant::now();
+        world.last_save = Some(attempt - std::time::Duration::from_secs(300));
+        assert!(world.maybe_autosave(attempt).is_err());
+        assert!(world.pending_uuid_player_saves.contains_key(&uuid));
+        assert_eq!(world.maybe_autosave(attempt + std::time::Duration::from_secs(299)), Ok(false));
+        remove_player_save_parent_blocker(&dir, "advancements");
+        assert_eq!(world.maybe_autosave(attempt + std::time::Duration::from_secs(300)), Ok(true));
+        assert!(!world.pending_uuid_player_saves.contains_key(&uuid));
+        drop(world);
+        let mut reopened = crate::storage::WorldStorage::open(&dir);
+        assert_eq!(reopened.load_player_uuid_checked(&uuid).unwrap().unwrap().inventory.total_items(), 14);
+        assert_eq!(reopened.load_player_stats_uuid_checked(&uuid).unwrap()
+            .value("minecraft:used", "minecraft:apple"), 1);
+        drop(reopened);
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn pending_uuid_player_save_is_not_discarded_without_storage_backend() {
+        let dir = player_save_test_dir("uuid_retry_no_backend");
+        let uuid = [0xB7; 16];
+        let key = 0xA070_5B;
+        let token = 602;
+        let name = "RetryWithoutBackend";
+        let mut world = BlockWorld::new(42);
+        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
+        world.commit_player_session_state(key, token, name, uuid, prepared).unwrap();
+        world.join_player_entity(key);
+        world.set_player_pos(key, (6.5, 71.0, -4.5));
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        world.inventories.get_mut(&key).unwrap()
+            .set_slot(0, crate::inventory::Stack::of(stone, 4));
+
+        let cleanup = world.leave_player_session(key, token, true).unwrap();
+        assert!(cleanup.save_error.as_deref().is_some_and(|error| error.contains("no storage backend")),
+            "disconnect must report that its UUID snapshot was not persisted");
+        assert!(!world.player_entity_ids.contains_key(&key),
+            "the failed persistence must still remove the departed live entity");
+        assert_eq!(world.pending_uuid_player_saves[&uuid].stored.inventory.total_items(), 4,
+            "the detached snapshot remains intact for later retry");
+        assert!(world.save_world().is_err(), "world save cannot report success without a backend");
+        assert!(world.pending_uuid_player_saves.contains_key(&uuid),
+            "a failed explicit save cannot discard the detached snapshot");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        world.storage = Some(crate::storage::WorldStorage::open(&dir));
+        let reopened_state = world.prepare_player_session_state(uuid, name)
+            .expect("admission drains the pending snapshot after a backend becomes available");
+        assert!(world.pending_uuid_player_saves.is_empty());
+        assert_eq!(reopened_state.stored.inventory.total_items(), 4);
+        assert_eq!(reopened_state.stored.pos, Some((6.5, 71.0, -4.5)));
+        drop(world);
+
+        let mut cold = crate::storage::WorldStorage::open(&dir);
+        let saved = cold.load_player_uuid_checked(&uuid).unwrap().unwrap();
+        assert_eq!(saved.inventory.total_items(), 4);
+        assert_eq!(saved.pos, Some((6.5, 71.0, -4.5)));
+        drop(cold);
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
     #[test]
     fn nether_player_dimension_is_rejected_before_session_maps_are_published() {
         let dir = std::env::temp_dir().join(format!(
@@ -22550,250 +23575,6 @@ mod creative_mode_authority_tests {
         assert_eq!(world.player_vitals(key).unwrap().exhaustion, exhaustion_before);
         assert!(world.dropped_items.is_empty());
         assert!(!effects.iter().any(|effect| matches!(effect, Effect::SpawnItem { .. })));
-    }
-
-    fn player_save_test_dir(label: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "re_minecraft_{label}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-        ))
-    }
-
-    fn block_player_save_parent(root: &std::path::Path, parent: &str) {
-        let path = root.join(parent);
-        if path.is_dir() { std::fs::remove_dir_all(&path).unwrap(); }
-        else if path.exists() { std::fs::remove_file(&path).unwrap(); }
-        std::fs::write(path, b"injected directory blocker").unwrap();
-    }
-
-    fn remove_player_save_parent_blocker(root: &std::path::Path, parent: &str) {
-        let path = root.join(parent);
-        if path.is_file() { std::fs::remove_file(path).unwrap(); }
-    }
-
-    fn committed_test_player(
-        world: &mut BlockWorld,
-        root: &std::path::Path,
-        key: u64,
-        token: u64,
-        uuid: [u8; 16],
-        name: &str,
-    ) {
-        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
-        world.commit_player_session_state(key, token, name, uuid, prepared).unwrap();
-        world.join_player_entity(key);
-        world.set_player_pos(key, (8.5, 71.0, -3.5));
-        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
-        world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(stone, 9));
-        world.crafting.entry(key).or_default().carried = crate::inventory::Stack::of(stone, 5);
-        world.player_stats.get_mut(&key).unwrap().increment_item_used("minecraft:apple");
-        world.recipe_unlock_advancement_progress.entry(key).or_default()
-            .insert("minecraft:recipes/building_blocks/stone".into(), 1_700_000_000_000);
-        assert!(root.exists());
-    }
-
-    #[test]
-    fn failed_disconnect_save_detaches_and_retries_complete_uuid_snapshot_before_reopen() {
-        for (index, failing_parent) in ["playerdata", "stats", "advancements"].into_iter().enumerate() {
-            let dir = player_save_test_dir(&format!("uuid_retry_{index}"));
-            let uuid = [0xA0 + index as u8; 16];
-            let key = 0xD15C_0000 + index as u64;
-            let token = 500 + index as u64;
-            let name = format!("RetryPlayer{index}");
-            let mut world = BlockWorld::with_storage(42, &dir);
-            committed_test_player(&mut world, &dir, key, token, uuid, &name);
-            block_player_save_parent(&dir, failing_parent);
-
-            let cleanup = world.leave_player_session(key, token, true).expect("owning token cleans up");
-            assert!(cleanup.save_error.is_some(), "{failing_parent} failure is reported");
-            assert!(!world.player_entity_ids.contains_key(&key), "failed save must not leave a ghost entity");
-            assert!(!world.player_session_tokens.contains_key(&key));
-            assert!(!world.inventories.contains_key(&key));
-            assert_eq!(world.pending_uuid_player_saves.len(), 1, "detached immutable snapshot remains retryable");
-            let pending = &world.pending_uuid_player_saves[&uuid];
-            assert_eq!(pending.source_token, token);
-            assert_eq!(pending.stored.inventory.total_items(), 14,
-                "player-menu cursor was returned before snapshot capture");
-            assert_eq!(pending.stats.value("minecraft:used", "minecraft:apple"), 1);
-            assert_eq!(pending.recipe_unlock_advancement_progress.len(), 1);
-            assert!(world.save_world().is_err(), "explicit/shutdown save reports pending component failure");
-            assert_eq!(world.pending_uuid_player_saves.len(), 1,
-                "failed shutdown save does not discard the detached snapshot");
-
-            assert!(world.prepare_player_session_state(uuid, &name).is_err(),
-                "same UUID admission fails closed while its snapshot cannot drain");
-            assert_eq!(world.pending_uuid_player_saves.len(), 1);
-            remove_player_save_parent_blocker(&dir, failing_parent);
-            let prepared = world.prepare_player_session_state(uuid, &name)
-                .expect("admission drains the detached snapshot before loading");
-            assert!(world.pending_uuid_player_saves.is_empty());
-            assert_eq!(prepared.stored.inventory.total_items(), 14);
-            assert_eq!(prepared.stats.value("minecraft:used", "minecraft:apple"), 1);
-            let replacement_token = token + 100;
-            world.commit_player_session_state(key, replacement_token, &name, uuid, prepared).unwrap();
-            world.join_player_entity(key);
-            world.set_player_pos(key, (12.5, 73.0, 4.5));
-            let dirt = crate::items::item_registry().id_of("dirt").unwrap() as u32;
-            world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(dirt, 3));
-            world.player_stats.get_mut(&key).unwrap().increment_item_used("minecraft:apple");
-            assert!(world.leave_player_session(key, token, true).is_none(),
-                "old disconnect token cannot save over a newly admitted session");
-            assert!(world.player_entity_ids.contains_key(&key));
-            assert_eq!(world.inventories[&key].slot(0).count, 3);
-            assert_eq!(world.player_stats[&key].value("minecraft:used", "minecraft:apple"), 2);
-            let replacement_cleanup = world.leave_player_session(key, replacement_token, true).unwrap();
-            assert!(replacement_cleanup.save_error.is_none());
-            drop(world);
-
-            let mut cold_storage = crate::storage::WorldStorage::open(&dir);
-            let stored = cold_storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
-            assert_eq!(stored.inventory.total_items(), 3);
-            assert_eq!(stored.pos, Some((12.5, 73.0, 4.5)));
-            let stats = cold_storage.load_player_stats_uuid_checked(&uuid).unwrap();
-            assert_eq!(stats.value("minecraft:used", "minecraft:apple"), 2);
-            assert_eq!(cold_storage.load_recipe_advancement_progress(&uuid)
-                .get("minecraft:recipes/building_blocks/stone"), Some(&1_700_000_000_000));
-            drop(cold_storage);
-            let resolved = std::fs::canonicalize(&dir).unwrap();
-            assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
-            std::fs::remove_dir_all(resolved).unwrap();
-        }
-    }
-
-    #[test]
-    fn malformed_recipe_advancement_source_rejects_uuid_and_legacy_load_without_writes() {
-        for legacy in [false, true] {
-            let dir = player_save_test_dir(if legacy { "bad_adv_legacy" } else { "bad_adv_uuid" });
-            std::fs::create_dir_all(&dir).unwrap();
-            let name = "BadAdvSource";
-            let uuid = if legacy { crate::crypt::offline_player_uuid(name) } else { [0xC7; 16] };
-            let mut storage = crate::storage::WorldStorage::open(&dir);
-            if legacy {
-                storage.save_player(name, &crate::storage::StoredPlayer::default()).unwrap();
-            } else {
-                storage.save_player_uuid(&uuid, &crate::storage::StoredPlayer::default()).unwrap();
-            }
-            storage.save_player_stats_uuid(&uuid, &crate::player_stats::PlayerStats::default()).unwrap();
-
-            let uuid_hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
-            let uuid_text = format!("{}-{}-{}-{}-{}", &uuid_hex[0..8], &uuid_hex[8..12],
-                &uuid_hex[12..16], &uuid_hex[16..20], &uuid_hex[20..32]);
-            let advancement_path = dir.join("advancements").join(format!("{uuid_text}.json"));
-            std::fs::create_dir_all(advancement_path.parent().unwrap()).unwrap();
-            let malformed_advancements = b"{ malformed advancement json";
-            std::fs::write(&advancement_path, malformed_advancements).unwrap();
-
-            let player_path = if legacy {
-                dir.join("playerdata").join(format!("{name}.dat"))
-            } else {
-                dir.join("playerdata").join(format!("{uuid_text}.dat"))
-            };
-            let stats_path = dir.join("stats").join(format!("{uuid_text}.json"));
-            let player_bytes = std::fs::read(&player_path).unwrap();
-            let stats_bytes = std::fs::read(&stats_path).unwrap();
-            let advancement_bytes = std::fs::read(&advancement_path).unwrap();
-
-            let mut world = BlockWorld::with_storage(42, &dir);
-            let result = if legacy {
-                world.prepare_player_storage(77, name)
-            } else {
-                world.prepare_player_session_state(uuid, name).map(|_| ())
-            };
-            let error = result.expect_err("malformed advancement source must fail closed before admission");
-            assert!(error.contains("advancement"), "unexpected checked-loader error: {error}");
-            assert_eq!(std::fs::read(&player_path).unwrap(), player_bytes,
-                "rejected load must preserve the player primary bytes");
-            assert_eq!(std::fs::read(&stats_path).unwrap(), stats_bytes,
-                "rejected load must preserve statistics bytes");
-            assert_eq!(std::fs::read(&advancement_path).unwrap(), advancement_bytes,
-                "rejected load must preserve malformed advancement source bytes");
-            assert!(!world.inventories.contains_key(&77), "failed legacy prepare must not join a partial player");
-            if legacy {
-                assert!(!world.player_names.contains_key(&77), "failed legacy prepare restores the prior identity map");
-            }
-
-            drop(world);
-            drop(storage);
-            let resolved = std::fs::canonicalize(&dir).unwrap();
-            assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
-            std::fs::remove_dir_all(resolved).unwrap();
-        }
-    }
-
-    #[test]
-    fn pending_player_save_retries_on_autosave_with_existing_failure_backoff() {
-        let dir = player_save_test_dir("uuid_retry_autosave");
-        let uuid = [0xB6; 16];
-        let key = 0xA070_5A; let token = 601; let name = "RetryAutosave";
-        let mut world = BlockWorld::with_storage(42, &dir);
-        committed_test_player(&mut world, &dir, key, token, uuid, name);
-        block_player_save_parent(&dir, "advancements");
-        let cleanup = world.leave_player_session(key, token, true).unwrap();
-        assert!(cleanup.save_error.is_some());
-        let attempt = std::time::Instant::now();
-        world.last_save = Some(attempt - std::time::Duration::from_secs(300));
-        assert!(world.maybe_autosave(attempt).is_err());
-        assert!(world.pending_uuid_player_saves.contains_key(&uuid));
-        assert_eq!(world.maybe_autosave(attempt + std::time::Duration::from_secs(299)), Ok(false));
-        remove_player_save_parent_blocker(&dir, "advancements");
-        assert_eq!(world.maybe_autosave(attempt + std::time::Duration::from_secs(300)), Ok(true));
-        assert!(!world.pending_uuid_player_saves.contains_key(&uuid));
-        drop(world);
-        let mut reopened = crate::storage::WorldStorage::open(&dir);
-        assert_eq!(reopened.load_player_uuid_checked(&uuid).unwrap().unwrap().inventory.total_items(), 14);
-        assert_eq!(reopened.load_player_stats_uuid_checked(&uuid).unwrap()
-            .value("minecraft:used", "minecraft:apple"), 1);
-        drop(reopened);
-        let resolved = std::fs::canonicalize(&dir).unwrap();
-        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
-        std::fs::remove_dir_all(resolved).unwrap();
-    }
-
-    #[test]
-    fn pending_uuid_player_save_is_not_discarded_without_storage_backend() {
-        let dir = player_save_test_dir("uuid_retry_no_backend");
-        let uuid = [0xB7; 16];
-        let key = 0xA070_5B;
-        let token = 602;
-        let name = "RetryWithoutBackend";
-        let mut world = BlockWorld::new(42);
-        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
-        world.commit_player_session_state(key, token, name, uuid, prepared).unwrap();
-        world.join_player_entity(key);
-        world.set_player_pos(key, (6.5, 71.0, -4.5));
-        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
-        world.inventories.get_mut(&key).unwrap()
-            .set_slot(0, crate::inventory::Stack::of(stone, 4));
-
-        let cleanup = world.leave_player_session(key, token, true).unwrap();
-        assert!(cleanup.save_error.as_deref().is_some_and(|error| error.contains("no storage backend")),
-            "disconnect must report that its UUID snapshot was not persisted");
-        assert!(!world.player_entity_ids.contains_key(&key),
-            "the failed persistence must still remove the departed live entity");
-        assert_eq!(world.pending_uuid_player_saves[&uuid].stored.inventory.total_items(), 4,
-            "the detached snapshot remains intact for later retry");
-        assert!(world.save_world().is_err(), "world save cannot report success without a backend");
-        assert!(world.pending_uuid_player_saves.contains_key(&uuid),
-            "a failed explicit save cannot discard the detached snapshot");
-
-        std::fs::create_dir_all(&dir).unwrap();
-        world.storage = Some(crate::storage::WorldStorage::open(&dir));
-        let reopened_state = world.prepare_player_session_state(uuid, name)
-            .expect("admission drains the pending snapshot after a backend becomes available");
-        assert!(world.pending_uuid_player_saves.is_empty());
-        assert_eq!(reopened_state.stored.inventory.total_items(), 4);
-        assert_eq!(reopened_state.stored.pos, Some((6.5, 71.0, -4.5)));
-        drop(world);
-
-        let mut cold = crate::storage::WorldStorage::open(&dir);
-        let saved = cold.load_player_uuid_checked(&uuid).unwrap().unwrap();
-        assert_eq!(saved.inventory.total_items(), 4);
-        assert_eq!(saved.pos, Some((6.5, 71.0, -4.5)));
-        drop(cold);
-        let resolved = std::fs::canonicalize(&dir).unwrap();
-        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
-        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]

@@ -182,6 +182,61 @@ pub fn state_values(state_id: u32) -> Option<(&'static str, Vec<(&'static str, &
     Some((def.name, pairs))
 }
 
+/// Parse the Native 26.3 palette spelling `block[prop=value,...]` into its
+/// registered block id and global state id. Bare block names mean the default
+/// state. Invalid syntax or any unknown/duplicate property fails closed.
+pub fn parse_native_state_name(name: &str) -> Result<(u32, u32), String> {
+    let Some(open) = name.find('[') else {
+        if name.contains(']') {
+            return Err(format!("malformed Native block state {name:?}"));
+        }
+        let block = crate::worldgen::block_id(name)
+            .ok_or_else(|| format!("unknown Native block {name}"))?;
+        return Ok((block, crate::block_states::state_of(block)));
+    };
+    if !name.ends_with(']') || name[open + 1..name.len() - 1].chars().any(|c| c == '[' || c == ']') {
+        return Err(format!("malformed Native block state {name:?}"));
+    }
+    let block_name = &name[..open];
+    let def = block_props_by_name(block_name)
+        .ok_or_else(|| format!("unknown or propertyless Native block {block_name}"))?;
+    let body = &name[open + 1..name.len() - 1];
+    if body.is_empty() {
+        return Err(format!("empty property list in Native block state {name:?}"));
+    }
+    let mut props = Vec::new();
+    for item in body.split(',') {
+        let Some((key, value)) = item.split_once('=') else {
+            return Err(format!("malformed property {item:?} in Native block state {name:?}"));
+        };
+        if key.is_empty() || value.is_empty() || value.contains('=')
+            || props.iter().any(|(seen, _)| *seen == key)
+        {
+            return Err(format!("invalid or duplicate property {key:?} in Native block state {name:?}"));
+        }
+        props.push((key, value));
+    }
+    let state = state_id(def.block_id, &props)
+        .ok_or_else(|| format!("invalid properties in Native block state {name:?}"))?;
+    Ok((def.block_id, state))
+}
+
+/// Canonical Native palette spelling for a global state ID.
+pub fn native_state_name(state_id: u32) -> Result<String, String> {
+    let block = crate::block_states::block_of_state(state_id)
+        .ok_or_else(|| format!("unknown Native block state id {state_id}"))?;
+    let block_name = crate::worldgen::block_name(block);
+    if crate::block_states::state_of(block) == state_id {
+        return Ok(block_name);
+    }
+    let Some((_, props)) = state_values(state_id) else {
+        return Err(format!("state id {state_id} has no registered property definition"));
+    };
+    Ok(format!("{}[{}]", block_name, props.iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>().join(",")))
+}
+
 /// Property value of `state_id` by name.
 pub fn state_value(state_id: u32, prop: &str) -> Option<&'static str> {
     state_values(state_id)
@@ -321,6 +376,31 @@ mod tests {
         assert!(pairs.contains(&("lit", "true")), "{pairs:?}");
         assert_eq!(state_value(8558, "lit"), Some("false"));
         assert_eq!(state_value(4927, "facing"), Some("north"));
+    }
+
+    #[test]
+    fn native_palette_state_names_round_trip_all_registered_states() {
+        let total: u32 = crate::block_states_data::STATE_COUNT.iter().map(|n| *n as u32).sum();
+        for state in 0..total {
+            let name = native_state_name(state).unwrap_or_else(|e| panic!("state {state}: {e}"));
+            let (block, parsed) = parse_native_state_name(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(crate::block_states::block_of_state(state), Some(block), "{name}");
+            assert_eq!(parsed, state, "{name}");
+        }
+    }
+
+    #[test]
+    fn native_palette_rejects_malformed_or_unknown_properties() {
+        for bad in [
+            "minecraft:grass_block[snowy=maybe]",
+            "minecraft:grass_block[snowy=true,snowy=false]",
+            "minecraft:grass_block[unknown=true]",
+            "minecraft:grass_block[snowy=true",
+            "minecraft:grass_block[]",
+        ] {
+            assert!(parse_native_state_name(bad).is_err(), "accepted {bad}");
+        }
+        assert_eq!(parse_native_state_name("minecraft:grass_block[snowy=true]").unwrap().1, 8);
     }
 
     #[test]

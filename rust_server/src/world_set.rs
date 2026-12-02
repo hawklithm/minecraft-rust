@@ -182,8 +182,10 @@ impl NetherRuntime {
             }
             _ => chunk.native_light_on = false,
         }
-        WorldChunk::from_full_chunk_nbt_with_profile(
-            &chunk.to_full_chunk_nbt(), chunk.seed, self.profile,
+        let encoded = chunk.try_to_full_chunk_nbt()
+            .map_err(|error| format!("validate Native Nether chunk ({},{}): {error}", chunk.x, chunk.z))?;
+        WorldChunk::from_full_chunk_nbt_native_with_profile(
+            &encoded, chunk.seed, self.profile,
         ).map_err(|error| format!("validate Native Nether chunk ({},{}): {error}", chunk.x, chunk.z))?;
         self.chunks.insert(key, chunk);
         self.external_chunks.remove(&key);

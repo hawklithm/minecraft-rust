@@ -490,9 +490,11 @@ fn classify_biome(temperature: f64, top_y: Option<i32>, underwater: bool, bottom
 #[derive(Debug, Clone)]
 pub struct WorldSection {
     pub y: i8,
-    /// 4096 block-state registry ids, indexed `(y<<4|z)<<4|x` (Strategy,
-    /// bitsPerAxis=4).
+    /// 4096 block registry ids, indexed `(y<<4|z)<<4|x`.
     pub blocks: Vec<u32>,
+    /// Matching Native global block-state IDs; `block_of_state(state_ids[i])`
+    /// must equal `blocks[i]`.
+    pub state_ids: Vec<u32>,
     /// 64 biome palette ids, indexed `(yq<<2|zq)<<2|xq` (bitsPerAxis=2,
     /// one entry per 4×4×4 cell).
     pub biomes: Vec<u32>,
@@ -505,6 +507,7 @@ impl WorldSection {
         Self {
             y,
             blocks: vec![AIR; 4096],
+            state_ids: vec![crate::block_states::state_of(AIR); 4096],
             biomes: vec![BIOME_PLAINS; 64],
             block_light: DataLayer::empty(),
             sky_light: DataLayer::empty(),
@@ -525,9 +528,36 @@ impl WorldSection {
         self.blocks[Self::index(x, y, z)]
     }
 
+    pub fn get_state(&self, x: usize, y: usize, z: usize) -> u32 {
+        self.state_ids[Self::index(x, y, z)]
+    }
+
     pub fn set(&mut self, x: usize, y: usize, z: usize, id: u32) {
         let i = Self::index(x, y, z);
         self.blocks[i] = id;
+        self.state_ids[i] = crate::block_states::state_of(id);
+    }
+
+    /// Set a Native global state ID and the matching block registry ID.
+    pub fn set_state(&mut self, x: usize, y: usize, z: usize, state_id: u32) -> Result<(), String> {
+        let block_id = crate::block_states::block_of_state(state_id)
+            .ok_or_else(|| format!("unknown Native block state id {state_id}"))?;
+        let i = Self::index(x, y, z);
+        self.blocks[i] = block_id;
+        self.state_ids[i] = state_id;
+        Ok(())
+    }
+
+    pub fn validate_state_ids(&self) -> Result<(), String> {
+        if self.blocks.len() != 4096 || self.state_ids.len() != 4096 {
+            return Err(format!("section Y={} must contain 4096 block/state cells", self.y));
+        }
+        for (cell, (&block, &state)) in self.blocks.iter().zip(&self.state_ids).enumerate() {
+            if crate::block_states::block_of_state(state) != Some(block) {
+                return Err(format!("section Y={} cell {cell} block {block} does not match state {state}", self.y));
+            }
+        }
+        Ok(())
     }
 
     /// Non-air block count and fluid count (`LevelChunkSection.write`).
@@ -1082,6 +1112,12 @@ fn generate_chunk_from_densities(
     // exactly as `Heightmap.primeHeightmaps` does after generation.
     let block_entities =
         crate::feature_placement::apply_passes(&mut sections, chunk_x, chunk_z, seed);
+    // Feature placement can add opaque roofs and foliage after the terrain
+    // pass's direct-sky seed was written. Refresh skylight from the final
+    // generated blocks before publishing the chunk. The Nether profile has no
+    // skylight; the helper clears its layers without invoking the solver.
+    crate::light_engine::recompute_generated_sky(&mut sections, profile)
+        .expect("generated chunk sky profile must match its sections");
     // E91 (M4-2): the real block-light engine runs *after* feature placement,
     // mirroring `BlockLightEngine.propagateLightSources` at ChunkStatus.FULL.
     // Lava below y=-54 is a 15-level source, so caves / fluid pockets are lit.
@@ -1125,9 +1161,10 @@ pub fn compute_heightmaps_for_min_y(
     for lz in 0..16usize {
         for lx in 0..16usize {
             let heights = height_values_for_column(min_y, height, |yi| {
-                let id = sections[yi / 16].get(lx, yi % 16, lz);
                 let cell = yi * 256 + lz * 16 + lx;
-                state_overrides.get(&cell).copied().unwrap_or_else(|| crate::block_states::state_of(id))
+                state_overrides.get(&cell).copied().unwrap_or_else(|| {
+                    sections[yi / 16].get_state(lx, yi % 16, lz)
+                })
             });
             for i in 0..HeightmapType::ALL.len() {
                 let stored = (heights[i] - min_y) as i64;
@@ -1182,6 +1219,14 @@ fn make_palettes<F>(values: &[u32], ids: &[u32], name: F, is_biome: bool) -> (Pa
 where
     F: Fn(u32) -> String,
 {
+    make_palettes_fallible(values, ids, |id| Ok(name(id)), is_biome)
+        .expect("palette name function must be total")
+}
+
+fn make_palettes_fallible<F>(values: &[u32], ids: &[u32], name: F, is_biome: bool) -> Result<(PaletteData, SectionPalette), String>
+where
+    F: Fn(u32) -> Result<String, String>,
+{
     let indices: Vec<u32> = values
         .iter()
         .map(|v| ids.binary_search(v).expect("palette id missing") as u32)
@@ -1192,7 +1237,7 @@ where
         chunk_nbt::block_state_palette_bits(ids.len())
     };
     let data = PaletteData {
-        entries: ids.iter().map(|id| name(*id)).collect(),
+        entries: ids.iter().map(|id| name(*id)).collect::<Result<_, _>>()?,
         values: indices.clone(),
     };
     let wire = SectionPalette {
@@ -1201,10 +1246,17 @@ where
         values: indices,
         entry_count: values.len(),
     };
-    (data, wire)
+    Ok((data, wire))
 }
 
 impl WorldChunk {
+    pub fn validate_state_ids(&self) -> Result<(), String> {
+        for section in &self.sections {
+            section.validate_state_ids()?;
+        }
+        Ok(())
+    }
+
     pub fn min_y(&self) -> i32 {
         self.sections.first().map_or(MIN_Y, |section| section.y as i32 * 16)
     }
@@ -1278,15 +1330,24 @@ impl WorldChunk {
         self.update_heightmap_column_with_state_overrides(lx, lz, state_overrides);
     }
 
+    pub fn set_state_in_section(&mut self, lx: usize, block_y: i32, lz: usize, state_id: u32) -> Result<(), String> {
+        let yi = usize::try_from(block_y - self.min_y()).map_err(|_| "block Y is outside chunk bounds")?;
+        let Some(section) = self.sections.get_mut(yi / 16) else {
+            return Err(format!("block Y={block_y} is outside chunk bounds"));
+        };
+        section.set_state(lx, yi % 16, lz, state_id)?;
+        self.update_heightmap_column_with_state_overrides(lx, lz, &[]);
+        Ok(())
+    }
+
     pub fn update_heightmap_column_with_state_overrides(
         &mut self, lx: usize, lz: usize, state_overrides: &[Option<u32>],
     ) {
         let height = self.sections.len() * 16;
         assert!(state_overrides.is_empty() || state_overrides.len() == height);
         let heights = height_values_for_column(self.min_y(), height, |yi| {
-            let block = self.sections[yi / 16].get(lx, yi % 16, lz);
             state_overrides.get(yi).copied().flatten()
-                .unwrap_or_else(|| crate::block_states::state_of(block))
+                .unwrap_or_else(|| self.sections[yi / 16].get_state(lx, yi % 16, lz))
         });
         let min_y = self.min_y();
         let index = lx + lz * 16;
@@ -1303,22 +1364,36 @@ impl WorldChunk {
 
     /// Palettes + counts for one section (NBT and wire share the values).
     pub fn section_palettes(&self, si: usize) -> (u16, u16, PaletteData, PaletteData, SectionPalette, SectionPalette) {
+        self.try_section_palettes(si).expect("WorldSection contains invalid block/state data")
+    }
+
+    pub fn try_section_palettes(&self, si: usize) -> Result<(u16, u16, PaletteData, PaletteData, SectionPalette, SectionPalette), String> {
         let section = &self.sections[si];
-        let block_ids = unique_ids(&section.blocks);
+        section.validate_state_ids()?;
+        let state_ids = unique_ids(&section.state_ids);
         let biome_ids = unique_ids(&section.biomes);
-        let (block_nbt, block_wire) = make_palettes(&section.blocks, &block_ids, block_name, false);
+        let (block_nbt, block_wire) = make_palettes_fallible(
+            &section.state_ids,
+            &state_ids,
+            crate::state_props::native_state_name,
+            false,
+        )?;
         let (biome_nbt, biome_wire) = make_palettes(&section.biomes, &biome_ids, |id| crate::biome_registry::name(id).to_string(), true);
         let (non_empty, fluids) = section.counts();
-        (non_empty, fluids, block_nbt, biome_nbt, block_wire, biome_wire)
+        Ok((non_empty, fluids, block_nbt, biome_nbt, block_wire, biome_wire))
     }
 
     pub fn to_nbt_sections(&self) -> Vec<(i8, Compound)> {
+        self.try_to_nbt_sections().expect("WorldChunk contains invalid block/state data")
+    }
+
+    pub fn try_to_nbt_sections(&self) -> Result<Vec<(i8, Compound)>, String> {
         self.sections
             .iter()
             .enumerate()
-            .map(|(si, section)| {
-                let (_, _, blocks, biomes, _, _) = self.section_palettes(si);
-                (
+            .map(|(si, section)| -> Result<_, String> {
+                let (_, _, blocks, biomes, _, _) = self.try_section_palettes(si)?;
+                Ok((
                     section.y,
                     chunk_nbt::section_to_nbt_typed(
                         section.y,
@@ -1327,7 +1402,7 @@ impl WorldChunk {
                         &section.block_light,
                         &section.sky_light,
                     ),
-                )
+                ))
             })
             .collect()
     }
@@ -1341,6 +1416,11 @@ impl WorldChunk {
 
     /// SerializableChunkData (26.3 flat compound, E22).
     pub fn to_full_chunk_nbt(&self) -> Compound {
+        self.try_to_full_chunk_nbt().expect("WorldChunk contains invalid or unpersistable data")
+    }
+
+    pub fn try_to_full_chunk_nbt(&self) -> Result<Compound, String> {
+        self.validate_state_ids()?;
         let min_y = self.min_y();
         let section_count = self.sections.len();
         let mut c = chunk_nbt::full_chunk_to_nbt_with_native_tick_lists_and_bounds_and_structures(
@@ -1349,7 +1429,7 @@ impl WorldChunk {
             "full",
             self.native_last_update,
             self.native_inhabited_time,
-            &self.to_nbt_sections(),
+            &self.try_to_nbt_sections()?,
             &self.heightmap_nbt(),
             self.native_block_ticks.as_deref(),
             self.native_fluid_ticks.as_deref(),
@@ -1357,11 +1437,11 @@ impl WorldChunk {
             min_y,
             section_count,
             self.native_structures.as_ref(),
-        ).expect("WorldChunk post-processing marker outside its section bounds");
+        )?;
         c.put_bool("isLightOn", self.native_light_on);
         c.put("block_entities",
               crate::feature_placement::block_entities_nbt(&self.block_entities));
-        c
+        Ok(c)
     }
 
     /// Restore a chunk from stored Anvil NBT (E65) — the inverse of
@@ -1384,8 +1464,8 @@ impl WorldChunk {
     }
 
     /// Strict decoder for Native dimension region files. The legacy
-    /// `WorldStorage` reader intentionally retains its historical fallback
-    /// behavior; Native chunks must not silently replace malformed cells.
+    /// `WorldStorage` reader remains compatible with bare block names, while
+    /// bracketed Native block states are decoded exactly and fail closed.
     pub fn from_full_chunk_nbt_native_with_profile(
         c: &Compound,
         seed: u64,
@@ -1421,16 +1501,16 @@ impl WorldChunk {
             if sections[si as usize].is_some() {
                 return Err(format!("duplicate chunk section Y={y}"));
             }
-            let block_ids: Vec<u32> = blocks
+            let palette_states: Vec<(u32, u32)> = blocks
                 .entries
                 .iter()
                 .map(|n| {
-                    if strict_native && (n.contains('[') || n.contains(']')) {
-                        return Err(format!(
-                            "Native block state {n} has properties that this chunk model cannot preserve"
-                        ));
+                    if strict_native || n.contains('[') {
+                        crate::state_props::parse_native_state_name(n)
+                    } else {
+                        let block = block_id(n).ok_or_else(|| format!("unknown block {n}"))?;
+                        Ok((block, crate::block_states::state_of(block)))
                     }
-                    block_id(n).ok_or_else(|| format!("unknown block {n}"))
                 })
                 .collect::<Result<_, _>>()?;
             let biome_ids: Vec<u32> = biomes.entries.iter().map(|name| {
@@ -1443,8 +1523,13 @@ impl WorldChunk {
                 }
             }).collect::<Result<_, String>>()?;
             let mapped = blocks.values.iter().map(|&index| {
-                block_ids.get(index as usize).copied().ok_or_else(|| {
-                    format!("Native block palette index {index} outside {} entries", block_ids.len())
+                palette_states.get(index as usize).map(|(block, _)| *block).ok_or_else(|| {
+                    format!("Native block palette index {index} outside {} entries", palette_states.len())
+                })
+            }).collect::<Result<Vec<u32>, _>>()?;
+            let mapped_states = blocks.values.iter().map(|&index| {
+                palette_states.get(index as usize).map(|(_, state)| *state).ok_or_else(|| {
+                    format!("Native block palette index {index} outside {} entries", palette_states.len())
                 })
             }).collect::<Result<Vec<u32>, _>>()?;
             let mapped_biomes = biomes.values.iter().map(|&index| {
@@ -1455,6 +1540,7 @@ impl WorldChunk {
             sections[si as usize] = Some(WorldSection {
                 y: (si as i32 + min_section_y) as i8,
                 blocks: mapped,
+                state_ids: mapped_states,
                 biomes: mapped_biomes,
                 block_light,
                 sky_light,
@@ -1483,7 +1569,7 @@ impl WorldChunk {
                 })
                 .collect()
         };
-        Ok(WorldChunk {
+        let chunk = WorldChunk {
             x: nbt.x,
             z: nbt.z,
             seed,
@@ -1510,7 +1596,9 @@ impl WorldChunk {
             native_block_ticks: nbt.block_ticks,
             native_fluid_ticks: nbt.fluid_ticks,
             native_structures: nbt.structures,
-        })
+        };
+        chunk.validate_state_ids()?;
+        Ok(chunk)
     }
 
     /// Only the three CLIENT-usage heightmaps are sent on the wire.
@@ -1526,8 +1614,6 @@ impl WorldChunk {
         let mut buf = Vec::new();
         for si in 0..self.sections.len() {
             let (non_empty, fluids, _, _, blocks, biomes) = self.section_palettes(si);
-            // E87: 方块调色板 → wire state id。
-            let blocks = chunk_packet::to_state_palette(blocks);
             chunk_packet::write_section(&mut buf, non_empty, fluids, &blocks, &biomes);
         }
         buf
@@ -1548,8 +1634,8 @@ impl WorldChunk {
         for section in self.sections.iter() {
             let base_y = section.y as i32 * 16;
             // Section index layout is `(y << 8) | (z << 4) | x` (see `Section::set`).
-            let mut states: Vec<u32> = Vec::with_capacity(section.blocks.len());
-            for (i, id) in section.blocks.iter().enumerate() {
+            let mut states: Vec<u32> = Vec::with_capacity(section.state_ids.len());
+            for (i, state_id) in section.state_ids.iter().enumerate() {
                 let ly = (i >> 8) as i32;
                 let lz = ((i >> 4) & 15) as i32;
                 let lx = (i & 15) as i32;
@@ -1558,7 +1644,7 @@ impl WorldChunk {
                 let wz = self.z * 16 + lz;
                 states.push(
                     overlay(wx, wy, wz)
-                        .unwrap_or_else(|| crate::block_states::state_of(*id)),
+                        .unwrap_or(*state_id),
                 );
             }
             let mut ids = states.clone();
@@ -2258,12 +2344,12 @@ mod tests {
         let (y, blocks, biomes, bl, sl) = chunk_nbt::section_from_nbt_typed(&sections[8].1).unwrap();
         assert_eq!(y, 4);
         let src = &c.sections[8];
-        let unique_blocks = unique_ids(&src.blocks);
+        let unique_blocks = unique_ids(&src.state_ids);
         assert_eq!(blocks.entries.len(), unique_blocks.len());
         assert_eq!(blocks.values.len(), 4096);
         assert_eq!(biomes.values.len(), 64);
         for (i, v) in blocks.values.iter().enumerate() {
-            assert_eq!(unique_blocks[*v as usize], src.blocks[i], "block slot {i}");
+            assert_eq!(unique_blocks[*v as usize], src.state_ids[i], "block-state slot {i}");
         }
         assert_eq!(bl.data.len(), 2048);
         assert_eq!(sl.data.len(), 2048);
@@ -2421,13 +2507,8 @@ mod tests {
             // blocks: >= 4 bits (Strategy.createForBlockStates); biomes: 0..3.
             assert!(b.bits == 0 || b.bits >= 4, "block bits {}", b.bits);
             assert!(bio.bits <= 3, "biome bits {}", bio.bits);
-            // E87: 线上的方块调色板条目是 state id（`to_state_palette` 转换过）。
-            let expected_ids: Vec<u32> = src_blocks
-                .entry_ids
-                .iter()
-                .map(|id| crate::block_states::state_of(*id))
-                .collect();
-            assert_eq!(b.entry_ids, expected_ids);
+            // Section palettes now already contain exact Native state IDs.
+            assert_eq!(b.entry_ids, src_blocks.entry_ids);
             assert_eq!(b.values, src_blocks.values);
             assert_eq!(bio.entry_ids, src_biomes.entry_ids);
             assert_eq!(bio.values, src_biomes.values);
@@ -2437,7 +2518,6 @@ mod tests {
         let mut again = Vec::new();
         for si in 0..SECTION_COUNT {
             let (non_empty, fluids, _, _, blocks, biomes) = c.section_palettes(si);
-            let blocks = chunk_packet::to_state_palette(blocks);
             chunk_packet::write_section(&mut again, non_empty, fluids, &blocks, &biomes);
         }
         assert_eq!(again, buffer);

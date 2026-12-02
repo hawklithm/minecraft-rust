@@ -6477,8 +6477,19 @@ fn chunk_payload(
     cx: i32,
     cz: i32,
 ) -> Result<Vec<u8>, String> {
-    let overlay = world.states.clone();
     world.try_get_or_generate(cx, cz)?;
+    // State overrides are an auxiliary overlay; the chunk palette remains the
+    // fallback. Raw block writes (including fire expiry) can leave an old
+    // override behind, so only emit entries that are valid Native states of
+    // the block currently occupying this position.
+    let overlay: std::collections::HashMap<crate::block_interaction::Pos, u32> = world.states
+        .iter()
+        .filter_map(|(&pos, &state)| {
+            if (pos.0 >> 4, pos.2 >> 4) != (cx, cz) { return None; }
+            let block = world.block(pos)?;
+            (crate::block_states::block_of_state(state) == Some(block)).then_some((pos, state))
+        })
+        .collect();
     let block_entities = chunk_block_entity_infos(world, cx, cz);
     let chunk = world.chunk(cx, cz).ok_or_else(|| format!("chunk ({cx},{cz}) missing after successful load"))?;
     Ok(if overlay.is_empty() {
@@ -10944,6 +10955,136 @@ mod r07_chunk_generation_tests {
             status_heartbeat_interval: 0, world: Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
             _world_lock: None,
         })
+    }
+
+    #[test]
+    fn stop_stays_running_when_detached_player_save_fails_then_retries_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "re_minecraft_stop_retry_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = isolated_state();
+        state.access.write().unwrap().set_whitelist_enabled(false);
+        {
+            let mut world = state.world.lock().unwrap();
+            world.storage = Some(crate::storage::WorldStorage::open(&root));
+        }
+
+        let uuid = [0xB6; 16];
+        let key = 0x5700;
+        let name = "StopRetry";
+        let profile = crate::server::GameProfile { uuid, name: name.into() };
+        let mut lease = state.new_player_session(uuid, key);
+        let prepared = state.world.lock().unwrap()
+            .prepare_player_session_state(uuid, name).expect("prepare real storage-backed player snapshot");
+        lease.bind_prepared_dimension(prepared.dimension).unwrap();
+        let token = lease.token;
+        state.activate_player_session(
+            &lease,
+            &profile,
+            "127.0.0.1:25565".parse().unwrap(),
+            move |world| world.commit_player_session_state(key, token, name, uuid, prepared),
+        ).expect("activate test player through the production admission path");
+
+        // Cause the first component write in the detached UUID bundle to fail
+        // after disconnect cleanup has retained the snapshot in memory.
+        let playerdata = root.join("playerdata");
+        std::fs::write(&playerdata, b"injected I/O blocker").unwrap();
+        let cleanup = state.finish_player_session(&lease, |world, active| {
+            assert!(active);
+            Some(world.leave_player_session(key, lease.token, true).expect("owner cleanup"))
+        }).expect("lease owns its runtime player").expect("active player was removed");
+        assert!(cleanup.save_error.is_some(), "injected UUID file failure must leave a retryable snapshot");
+
+        let failed = run_command(&state, "stop");
+        assert!(failed.contains("server is still running"), "stop must report the failed save: {failed}");
+        assert!(!state.stop_requested.load(std::sync::atomic::Ordering::SeqCst),
+            "a failed stop save must not end the console/server loop");
+
+        std::fs::remove_file(&playerdata).unwrap();
+        let retried = run_command(&state, "stop");
+        assert_eq!(retried, "Stopping the server");
+        assert!(state.stop_requested.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut storage = crate::storage::WorldStorage::open(&root);
+        assert!(storage.load_player_uuid_checked(&uuid).unwrap().is_some(),
+            "retry must persist the detached playerdata before stopping");
+        let uuid_hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+        let uuid_text = format!("{}-{}-{}-{}-{}", &uuid_hex[0..8], &uuid_hex[8..12],
+            &uuid_hex[12..16], &uuid_hex[16..20], &uuid_hex[20..32]);
+        assert!(root.join("stats").join(format!("{uuid_text}.json")).is_file(),
+            "the component bundle includes statistics");
+        assert!(root.join("advancements").join(format!("{uuid_text}.json")).is_file(),
+            "the component bundle includes advancements");
+        assert_eq!(storage.load_recipe_advancement_progress(&uuid), std::collections::BTreeMap::new(),
+            "the component bundle includes the advancement snapshot");
+
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp), "test cleanup escaped temp: {}", resolved.display());
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    fn chunk_payload_state(payload: &[u8], pos: crate::block_interaction::Pos) -> u32 {
+        let mut offset = 8; // chunk X/Z
+        let _heightmaps = crate::chunk_packet::read_heightmaps(payload, &mut offset);
+        let data_len = crate::protocol::read_varint(payload, &mut offset) as usize;
+        let data_end = offset.checked_add(data_len).expect("chunk data end");
+        assert!(data_end <= payload.len(), "complete chunk section buffer");
+        let section_index = ((pos.1 - crate::worldgen::MIN_Y) / 16) as usize;
+        let mut blocks = None;
+        for index in 0..=section_index {
+            let (_, _, palette, _) = crate::chunk_packet::read_section(&payload[..data_end], &mut offset);
+            if index == section_index { blocks = Some(palette); }
+        }
+        let palette = blocks.expect("requested chunk section");
+        let local_y = ((pos.1 - crate::worldgen::MIN_Y) & 15) as usize;
+        let index = ((local_y << 4) | ((pos.2 & 15) as usize)) << 4 | ((pos.0 & 15) as usize);
+        palette.entry_ids[palette.values[index] as usize]
+    }
+
+    #[test]
+    fn chunk_payload_discards_stale_and_unknown_state_overlays() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        let fire = crate::worldgen::block_id("fire").expect("fire block");
+        let stale_pos = (8, 80, 8);
+        let unknown_pos = (9, 80, 8);
+        let valid_pos = (10, 80, 8);
+        world.get_or_generate(0, 0);
+
+        let fire_state = crate::state_props::state_id(fire, &[
+            ("age", "0"), ("north", "false"), ("east", "false"),
+            ("south", "false"), ("west", "false"), ("up", "false"),
+        ]).expect("valid fire state");
+        assert!(world.set_block_raw(stale_pos, fire));
+        world.states.insert(stale_pos, fire_state);
+        // The current raw setter removes stale overlays when the block type
+        // changes. First assert that production cleanup, then inject the old
+        // sidecar shape explicitly to exercise the wire fallback for legacy
+        // data created before that cleanup existed.
+        assert!(world.set_block_raw(stale_pos, crate::worldgen::AIR));
+        assert!(!world.states.contains_key(&stale_pos),
+            "changing fire to AIR clears the fire-specific overlay");
+        world.states.insert(stale_pos, fire_state);
+        world.states.insert(unknown_pos, u32::MAX);
+
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("stairs");
+        assert!(world.set_block_with_props(valid_pos, stairs, &[
+            ("facing", "east"), ("half", "top"), ("shape", "straight"), ("waterlogged", "false"),
+        ]));
+        let valid_state = world.state_at(valid_pos);
+        assert_eq!(world.states.get(&stale_pos), Some(&fire_state), "fixture retains the stale fire overlay");
+        assert_eq!(world.states.get(&unknown_pos), Some(&u32::MAX), "fixture retains the unknown overlay");
+
+        let payload = super::chunk_payload(&mut world, 0, 0).expect("production chunk payload");
+        assert_eq!(chunk_payload_state(&payload, stale_pos), crate::block_states::state_of(crate::worldgen::AIR),
+            "stale fire state must fall back to the current Native AIR state");
+        assert_eq!(chunk_payload_state(&payload, unknown_pos), crate::block_states::state_of(crate::worldgen::AIR),
+            "unknown sidecar state must fall back to the chunk palette");
+        assert_eq!(chunk_payload_state(&payload, valid_pos), valid_state,
+            "a valid state override for the current block remains on the wire");
     }
 
     /// R03.1: `/defaultgamemode` must set the world default AND apply to online

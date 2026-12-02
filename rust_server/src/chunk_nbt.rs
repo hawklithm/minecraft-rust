@@ -1356,4 +1356,23 @@ mod tests {
         assert_eq!(match bc.get("data") { Some(Tag::LongArray(d)) => d.len(), _ => 0 }, 4);
         assert_eq!(palette_from_nbt_typed(&bc, 64, true).unwrap().values, b.values);
     }
+
+    #[test]
+    fn strict_native_palette_round_trips_property_state_names() {
+        let names = vec![
+            "minecraft:air".to_string(),
+            crate::state_props::native_state_name(8).unwrap(),
+            crate::state_props::native_state_name(5475).unwrap(),
+        ];
+        let palette = PaletteData {
+            entries: names.clone(),
+            values: (0..4096u32).map(|i| i % names.len() as u32).collect(),
+        };
+        let nbt = palette_to_nbt_typed(&palette, false);
+        let decoded = palette_from_nbt_typed_native(&nbt, 4096, false).unwrap();
+        assert_eq!(decoded.entries, names);
+        assert_eq!(decoded.values, palette.values);
+        assert_eq!(crate::state_props::parse_native_state_name(&decoded.entries[1]).unwrap(), (8, 8));
+        assert_eq!(crate::state_props::parse_native_state_name(&decoded.entries[2]).unwrap().1, 5475);
+    }
 }

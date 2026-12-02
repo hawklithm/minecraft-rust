@@ -482,4 +482,46 @@ mod tests {
         assert_eq!(bio2.values, (0..64u32).map(|i| i % 5).collect::<Vec<u32>>());
         assert_eq!(off, buf.len());
     }
+
+    #[test]
+    fn section_wire_preserves_native_property_state_ids_without_block_remap() {
+        let state_ids = vec![0, 8, 5474, 5475];
+        let values: Vec<u32> = (0..4096).map(|i| (i % state_ids.len()) as u32).collect();
+        let blocks = SectionPalette {
+            bits: crate::chunk_nbt::block_state_palette_bits(state_ids.len()),
+            entry_ids: state_ids.clone(),
+            values: values.clone(),
+            entry_count: 4096,
+        };
+        let biomes = plains_biomes_section();
+        let mut bytes = Vec::new();
+        write_section(&mut bytes, 4095, 0, &blocks, &biomes);
+        let mut offset = 0;
+        let (_, _, decoded, _) = read_section(&bytes, &mut offset);
+        assert_eq!(decoded.entry_ids, state_ids);
+        assert_eq!(decoded.values, values);
+        assert_eq!(offset, bytes.len());
+    }
+
+    #[test]
+    fn official_vanilla_chunk_fixture_contains_valid_global_state_ids() {
+        let packet = include_bytes!("../../work/alignment/evidence/A03/vanilla_seed42_chunk00.bin");
+        let mut offset = 8; // chunk x/z
+        let _heightmaps = read_heightmaps(packet, &mut offset);
+        let section_bytes = read_varint(packet, &mut offset) as usize;
+        let section_end = offset + section_bytes;
+        let mut saw_property_state = false;
+        for section_index in 0..24 {
+            let (_, _, blocks, _) = read_section(&packet[..section_end], &mut offset);
+            for &state_id in &blocks.entry_ids {
+                let block_id = crate::block_states::block_of_state(state_id)
+                    .unwrap_or_else(|| panic!("vanilla section {section_index} has unknown state id {state_id}"));
+                saw_property_state |= crate::state_props::state_values(state_id).is_some();
+                assert!(crate::state_props::native_state_name(state_id).is_ok(),
+                    "vanilla state {state_id} for block {block_id} must have a canonical name");
+            }
+        }
+        assert_eq!(offset, section_end, "all official chunk section bytes must be consumed");
+        assert!(saw_property_state, "fixture should include at least one multistate block entry");
+    }
 }

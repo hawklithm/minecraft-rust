@@ -689,6 +689,61 @@ pub fn apply_sky_to_sections(sections: &mut [WorldSection], light: &[u8]) {
     }
 }
 
+/// Refresh the sky field after chunk-generation features have changed blocks.
+/// The existing terrain fill can seed direct sky efficiently, but trees and
+/// structures are placed afterwards and may occlude or attenuate that field.
+///
+/// This path resolves the contiguous per-section block arrays once, avoiding
+/// the world-coordinate callback used by runtime region lighting. Dimensions
+/// without skylight are always cleared and never enter the solver.
+pub fn recompute_generated_sky(
+    sections: &mut [WorldSection],
+    profile: crate::terrain::DimensionProfile,
+) -> Result<(), String> {
+    if !profile.has_skylight {
+        for section in sections {
+            section.sky_light = DataLayer::empty();
+        }
+        return Ok(());
+    }
+
+    let expected_sections = profile.sections() as usize;
+    if sections.len() != expected_sections {
+        return Err(format!(
+            "sky generation has {} sections; profile requires {expected_sections}",
+            sections.len()
+        ));
+    }
+    if sections.len() != SECTION_COUNT {
+        return Err(format!(
+            "sky solver supports {SECTION_COUNT} sections, profile has {}",
+            sections.len()
+        ));
+    }
+    for (index, section) in sections.iter().enumerate() {
+        let expected_y = profile.min_y / 16 + index as i32;
+        if section.y as i32 != expected_y {
+            return Err(format!(
+                "sky generation section {index} has Y={}, expected {expected_y}",
+                section.y
+            ));
+        }
+        section.validate_state_ids().map_err(|error| {
+            format!("generated sky input has invalid block/state data: {error}")
+        })?;
+    }
+
+    // `state_ids` are Native block-state ids in the same contiguous
+    // (section-y, local-y, z, x) order consumed by the resolved sky solver.
+    let states: Vec<u32> = sections
+        .iter()
+        .flat_map(|section| section.state_ids.iter().copied())
+        .collect();
+    let sky = solve_sky_resolved_chunk_with_timing(sections, &states, false).0;
+    apply_sky_to_sections(sections, &sky);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,11 +756,18 @@ mod tests {
     }
 
     fn put(sections: &mut [WorldSection], x: usize, y: usize, z: usize, id: u32) {
-        sections[y / 16].blocks[((y % 16) << 8) | (z << 4) | x] = id;
+        sections[y / 16].set(x, y % 16, z, id);
     }
 
     fn at(light: &[u8], x: usize, y: usize, z: usize) -> u8 {
         light[cell_index(x, y, z)]
+    }
+
+    fn sky_light_at(sections: &[WorldSection], x: usize, y: usize, z: usize) -> u8 {
+        let section_index = y / SECTION_HEIGHT;
+        sections[section_index]
+            .sky_light
+            .get(x as u8, (y % SECTION_HEIGHT) as u8, z as u8)
     }
 
     #[test]
@@ -799,6 +861,209 @@ mod tests {
         assert_eq!(at(&light, 0, 1, 8), 14);
         // No panic / no wrap to the opposite border.
         assert_eq!(at(&light, 15, 0, 8), 0);
+    }
+
+    #[test]
+    fn generated_sky_resolved_path_matches_world_coordinate_oracle_at_edges() {
+        let mut sections = empty_column();
+        sections[0].set(0, 0, 0, worldgen::STONE);
+        sections[SECTION_COUNT - 1].set(15, 15, 15, worldgen::STONE);
+        let expected = solve_sky(&sections, (0, 0), |x, y, z| {
+            assert!((0..16).contains(&x) && (0..16).contains(&z));
+            let relative_y = (y - worldgen::MIN_Y) as usize;
+            sections[relative_y / 16].get_state(x as usize, relative_y % 16, z as usize)
+        });
+
+        recompute_generated_sky(&mut sections, crate::terrain::DimensionProfile::OVERWORLD)
+            .expect("valid generated Overworld column");
+        for y in 0..WORLD_CELLS_Y {
+            for z in 0..WIDTH {
+                for x in 0..WIDTH {
+                    assert_eq!(
+                        sky_light_at(&sections, x, y, z),
+                        at(&expected, x, y, z),
+                        "sky mismatch at local ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+        assert_eq!(sky_light_at(&sections, 0, 0, 0), 0);
+        assert_eq!(sky_light_at(&sections, 15, WORLD_CELLS_Y - 1, 15), 0);
+    }
+
+    #[test]
+    fn generated_open_chunk_keeps_direct_sky_and_nether_skips_solver() {
+        let mut open = empty_column();
+        recompute_generated_sky(&mut open, crate::terrain::DimensionProfile::OVERWORLD)
+            .expect("valid generated Overworld column");
+        for y in 0..WORLD_CELLS_Y {
+            for z in 0..WIDTH {
+                for x in 0..WIDTH {
+                    assert_eq!(sky_light_at(&open, x, y, z), 15);
+                }
+            }
+        }
+
+        let mut nether: Vec<_> = (0..crate::terrain::DimensionProfile::THE_NETHER.sections())
+            .map(|index| WorldSection::empty(index as i8))
+            .collect();
+        for section in &mut nether {
+            section.sky_light.set(0, 0, 0, 15);
+        }
+        recompute_generated_sky(&mut nether, crate::terrain::DimensionProfile::THE_NETHER)
+            .expect("no-skylight profile clears without entering the Overworld solver");
+        assert!(nether.iter().all(|section| section.sky_light.data.iter().all(|byte| *byte == 0)));
+    }
+
+    #[test]
+    fn generated_sky_rejects_mismatched_and_unknown_block_states() {
+        let mut mismatched = empty_column();
+        mismatched[0].state_ids[0] = crate::block_states::state_of(worldgen::STONE);
+        let before = mismatched[0].sky_light.data.clone();
+        let error = recompute_generated_sky(
+            &mut mismatched,
+            crate::terrain::DimensionProfile::OVERWORLD,
+        )
+        .expect_err("block/state disagreement must fail closed");
+        assert!(error.contains("invalid block/state data"), "{error}");
+        assert_eq!(mismatched[0].sky_light.data, before);
+
+        let mut unknown = empty_column();
+        unknown[0].state_ids[0] = u32::MAX;
+        let before = unknown[0].sky_light.data.clone();
+        let error = recompute_generated_sky(
+            &mut unknown,
+            crate::terrain::DimensionProfile::OVERWORLD,
+        )
+        .expect_err("unknown state id must fail closed");
+        assert!(error.contains("invalid block/state data"), "{error}");
+        assert_eq!(unknown[0].sky_light.data, before);
+    }
+
+    #[test]
+    fn igloo_roof_added_by_generation_features_occludes_seeded_sky() {
+        let mut sections = empty_column();
+        let snowy_plains = crate::biome_registry::id("snowy_plains");
+        let stone = worldgen::STONE;
+        for section in &mut sections {
+            section.biomes.fill(snowy_plains);
+        }
+        for z in 0..16 {
+            for x in 0..16 {
+                sections[(64 - worldgen::MIN_Y) as usize / 16]
+                    .set(x, (64 - worldgen::MIN_Y) as usize % 16, z, stone);
+                for y in 65..worldgen::HEIGHT + worldgen::MIN_Y {
+                    let relative_y = (y - worldgen::MIN_Y) as usize;
+                    sections[relative_y / 16]
+                        .sky_light
+                        .set(x as u8, (relative_y % 16) as u8, z as u8, 15);
+                }
+            }
+        }
+
+        // Seed 42's pinned linear spread places an igloo at chunk (1,6).
+        crate::feature_placement::apply_passes(&mut sections, 1, 6, 42);
+        let snow_block = worldgen::block_id("minecraft:snow_block").unwrap();
+        let roof = sections
+            .iter()
+            .flat_map(|section| {
+                section.blocks.iter().enumerate().filter_map(move |(cell, &id)| {
+                    if id != snow_block { return None; }
+                    let y = section.y as i32 * 16 + ((cell >> 8) & 15) as i32;
+                    (y > 64).then_some((cell & 15, y, (cell >> 4) & 15))
+                })
+            })
+            .max_by_key(|(_, y, _)| *y)
+            .expect("the Native igloo top template places snow-block roof cells");
+        assert_eq!(
+            sections[((roof.1 - worldgen::MIN_Y) as usize) / 16]
+                .sky_light
+                .get(roof.0 as u8, ((roof.1 - worldgen::MIN_Y) as usize % 16) as u8, roof.2 as u8),
+            15,
+            "feature placement itself leaves the terrain-pass direct-sky seed stale"
+        );
+
+        recompute_generated_sky(&mut sections, crate::terrain::DimensionProfile::OVERWORLD)
+            .expect("igloo test column uses the Overworld profile");
+        let relative_y = (roof.1 - worldgen::MIN_Y) as usize;
+        let roof_state = sections[relative_y / 16]
+            .get_state(roof.0, relative_y % 16, roof.2);
+        assert!(
+            !optical_or_opaque(roof_state).propagates_skylight_down,
+            "the selected igloo roof state must occlude direct sky"
+        );
+        assert_eq!(
+            sky_light_at(&sections, roof.0, relative_y, roof.2),
+            0,
+            "opaque igloo roof cells must not retain direct skylight"
+        );
+        assert!(
+            sky_light_at(&sections, roof.0, relative_y - 1, roof.2) < 15,
+            "the roof must reduce direct sky in the cell below it"
+        );
+    }
+
+    #[test]
+    fn production_generate_chunk_sky_bytes_match_independent_recompute_after_features() {
+        let chunk_x = 0;
+        let chunk_z = 0;
+        let seed = 42;
+        let generation_started = std::time::Instant::now();
+        let generated = crate::worldgen::generate_chunk(chunk_x, chunk_z, seed);
+        let generation_elapsed = generation_started.elapsed();
+
+        // Ore is only introduced by the real feature pass; this guards against
+        // accidentally replacing the production fixture with a terrain-only column.
+        let ore_ids: Vec<u32> = [
+            "coal_ore", "deepslate_coal_ore", "iron_ore", "deepslate_iron_ore",
+            "gold_ore", "deepslate_gold_ore", "redstone_ore", "deepslate_redstone_ore",
+            "diamond_ore", "deepslate_diamond_ore", "lapis_ore", "deepslate_lapis_ore",
+            "copper_ore", "deepslate_copper_ore", "emerald_ore", "deepslate_emerald_ore",
+        ]
+        .into_iter()
+        .map(|name| crate::worldgen::block_id(name).expect("generated ore block is registered"))
+        .collect();
+        assert!(
+            generated.sections.iter().flat_map(|section| &section.blocks)
+                .any(|block| ore_ids.contains(block)),
+            "the production fixture must contain an ore placed by apply_passes"
+        );
+
+        // Re-sample final Native states through the independent world-coordinate
+        // path, then compare the exact packed light bytes that CB49 serializes.
+        let recompute_started = std::time::Instant::now();
+        let expected_field = solve_sky(
+            &generated.sections,
+            (chunk_x, chunk_z),
+            |world_x, world_y, world_z| {
+                let x = (world_x - chunk_x * WIDTH as i32) as usize;
+                let z = (world_z - chunk_z * WIDTH as i32) as usize;
+                let relative_y = (world_y - crate::worldgen::MIN_Y) as usize;
+                generated.sections[relative_y / SECTION_HEIGHT]
+                    .get_state(x, relative_y % SECTION_HEIGHT, z)
+            },
+        );
+        let mut expected_sections = generated.sections.clone();
+        apply_sky_to_sections(&mut expected_sections, &expected_field);
+        let recompute_elapsed = recompute_started.elapsed();
+
+        for (section_index, (actual, expected)) in generated.sections.iter()
+            .zip(&expected_sections).enumerate()
+        {
+            assert_eq!(
+                actual.sky_light.data,
+                expected.sky_light.data,
+                "CB49 sky bytes differ in generated section {} (Y={})",
+                section_index,
+                actual.y,
+            );
+        }
+        eprintln!(
+            "generated_sky_production_diff seed={seed} chunk=({chunk_x},{chunk_z}) generation_us={} independent_recompute_us={} sections={}",
+            generation_elapsed.as_micros(),
+            recompute_elapsed.as_micros(),
+            generated.sections.len(),
+        );
     }
 
     fn world_chunk(x: i32, z: i32) -> crate::worldgen::WorldChunk {

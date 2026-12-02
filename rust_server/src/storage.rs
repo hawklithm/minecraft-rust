@@ -336,7 +336,8 @@ impl NativeDimensionRegionStorage {
     pub fn save_chunk(&mut self, chunk: &WorldChunk) -> Result<(), String> {
         let region = region_of(chunk.x, chunk.z);
         let slot = chunk_slot(chunk.x, chunk.z);
-        let mut native_nbt = chunk.to_full_chunk_nbt();
+        let mut native_nbt = chunk.try_to_full_chunk_nbt()
+            .map_err(|error| format!("serialize Native chunk ({},{}): {error}", chunk.x, chunk.z))?;
         native_nbt.put_string("Status", "minecraft:full");
         native_nbt.put_int("yPos", self.profile.min_y / 16);
         let raw = chunk_nbt::chunk_bytes(&native_nbt);
@@ -5741,6 +5742,143 @@ mod tests {
         // An unknown player has no file.
         assert!(storage.load_player("Nobody").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_property_states_survive_anvil_cold_reopen_and_cell_edit() {
+        use crate::terrain::DimensionProfile;
+        use crate::worldgen::WorldChunk;
+
+        let root = temp_dir("native_property_state_reopen");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut chunk = generate_chunk(0, 0, 42);
+        {
+            let section = &mut chunk.sections[8]; // y=64, Overworld section Y=0
+            section.set_state(1, 0, 0, 8).expect("grass_block[snowy=true]");
+            section.set_state(2, 0, 0, 5475).expect("non-default oak_stairs state");
+        }
+        chunk.set_block_in_section(1, 64, 0, crate::worldgen::DIRT);
+        let section = &chunk.sections[8];
+        assert_eq!(section.get(1, 0, 0), crate::worldgen::DIRT);
+        assert_eq!(section.get_state(1, 0, 0), crate::block_states::state_of(crate::worldgen::DIRT));
+        assert_eq!(section.get_state(2, 0, 0), 5475, "editing one cell must preserve its neighbor state");
+
+        let mut storage = NativeDimensionRegionStorage::new(&root, DimensionKey::Overworld, 42);
+        storage.save_chunk(&chunk).unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+
+        let mut reopened = NativeDimensionRegionStorage::new(&root, DimensionKey::Overworld, 42);
+        let loaded = reopened.load_chunk_checked(0, 0).unwrap().expect("saved Native chunk");
+        let loaded_section = &loaded.sections[8];
+        assert_eq!(loaded_section.get(1, 0, 0), crate::worldgen::DIRT);
+        assert_eq!(loaded_section.get_state(1, 0, 0), crate::block_states::state_of(crate::worldgen::DIRT));
+        assert_eq!(loaded_section.get(2, 0, 0), crate::block_states::block_of_state(5475).unwrap());
+        assert_eq!(loaded_section.get_state(2, 0, 0), 5475);
+        assert_eq!(WorldChunk::from_full_chunk_nbt_native_with_profile(
+            &loaded.to_full_chunk_nbt(), 42, DimensionProfile::OVERWORLD,
+        ).unwrap().sections[8].get_state(2, 0, 0), 5475);
+        drop(reopened);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn legacy_overworld_worldstorage_preserves_property_palette_and_fails_closed_without_rewriting_bad_source() {
+        use crate::nbt::Tag;
+
+        // Exercise the production main-Overworld BlockWorld -> WorldStorage
+        // path, rather than NativeDimensionRegionStorage.
+        let root = temp_dir("legacy_property_palette_worldstorage");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut chunk = generate_chunk(0, 0, 42);
+        chunk.sections[8].set_state(2, 0, 0, 5475).expect("oak_stairs state");
+        {
+            let mut storage = WorldStorage::open(&root);
+            storage.save_chunk(&chunk).unwrap();
+            storage.flush().unwrap();
+        }
+
+        {
+            let mut world = crate::block_interaction::BlockWorld::with_storage(42, &root);
+            let loaded = world.try_get_or_generate(0, 0).unwrap();
+            assert_eq!(loaded.sections[8].get_state(2, 0, 0), 5475,
+                "legacy WorldStorage must decode Native palette properties");
+            assert_eq!(world.chunks_loaded_from_storage(), 1);
+            assert!(world.set_block_raw((1, 64, 0), crate::worldgen::DIRT));
+            assert_eq!(world.state_at((2, 64, 0)), 5475,
+                "editing an adjacent cell must retain the loaded property state");
+            world.save_world().unwrap();
+        }
+        {
+            let mut cold = crate::block_interaction::BlockWorld::with_storage(42, &root);
+            let loaded = cold.try_get_or_generate(0, 0).unwrap();
+            assert_eq!(loaded.sections[8].get(1, 0, 0), crate::worldgen::DIRT);
+            assert_eq!(loaded.sections[8].get_state(2, 0, 0), 5475,
+                "cold reopen after a single-cell edit must preserve the neighbor state");
+        }
+        drop(chunk);
+        remove_test_dir_safely(&root);
+
+        // Install one malformed, unknown property into a valid serialized
+        // source chunk. Loading must fail closed and the bytes on disk must
+        // remain unchanged even when the BlockWorld save path is invoked.
+        let bad_root = temp_dir("legacy_property_palette_bad_source");
+        std::fs::create_dir_all(&bad_root).unwrap();
+        let mut bad_chunk = generate_chunk(0, 0, 42);
+        bad_chunk.sections[8].set_state(2, 0, 0, 5475).unwrap();
+        let bad_section_y = bad_chunk.sections[8].y;
+        assert_eq!(bad_section_y, 4, "section index 8 is world Y=64..79 in the Overworld (-64 minY)");
+        let expected_stairs_name = crate::state_props::native_state_name(5475).unwrap();
+        assert!(bad_chunk.section_palettes(8).2.entries.contains(&expected_stairs_name),
+            "live section Y={} at local (2,0,0) should serialize state 5475 as {}; palette={:?}",
+            bad_section_y, expected_stairs_name, bad_chunk.section_palettes(8).2.entries);
+        {
+            let mut storage = WorldStorage::open(&bad_root);
+            storage.save_chunk(&bad_chunk).unwrap();
+            storage.flush().unwrap();
+        }
+        let region_path = bad_root.join("region/r.0.0.mca");
+        let mut file = std::fs::File::open(&region_path).unwrap();
+        let mut region = RegionFile::from_reader_checked(&mut file, DEFAULT_VERSION).unwrap();
+        let (_, raw) = region.read_chunk_checked(chunk_slot(0, 0)).unwrap().unwrap();
+        let mut nbt = chunk_nbt::chunk_from_bytes(&raw).unwrap();
+        let mut sections = nbt.get_list("sections").unwrap().clone();
+        let section_ys = sections.iter().filter_map(|tag| match tag {
+            Tag::Compound(section) => section.get_byte("Y"),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let section = sections.iter_mut().find_map(|tag| match tag {
+            Tag::Compound(section) if section.get_byte("Y") == Some(bad_section_y) => Some(section),
+            _ => None,
+        }).unwrap_or_else(|| panic!("serialized section Y={} absent; section Ys={:?}",
+            bad_section_y, section_ys));
+        let mut block_states = section.get_compound("block_states").unwrap().clone();
+        let mut palette = block_states.get_list("palette").unwrap().clone();
+        let stairs_index = palette.iter().position(|tag| {
+            matches!(tag, Tag::String(name) if name == &expected_stairs_name)
+        }).unwrap_or_else(|| panic!("state 5475 ({expected_stairs_name}) missing from serialized section Y={bad_section_y}; full palette={palette:#?}"));
+        match &mut palette[stairs_index] {
+            Tag::String(stairs) => *stairs = "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false,unknown=true]".into(),
+            other => panic!("section Y={bad_section_y} state 5475 palette entry has unexpected tag: {other:?}"),
+        }
+        block_states.put_list("palette", palette);
+        section.put_compound("block_states", block_states);
+        nbt.put_list("sections", sections);
+        region.write_chunk(chunk_slot(0, 0), &chunk_nbt::chunk_bytes(&nbt)).unwrap();
+        std::fs::write(&region_path, region.to_file_bytes_checked().unwrap()).unwrap();
+        drop(region);
+
+        let source_bytes = std::fs::read(&region_path).unwrap();
+        {
+            let mut world = crate::block_interaction::BlockWorld::with_storage(42, &bad_root);
+            let error = world.try_get_or_generate(0, 0).expect_err("unknown palette property must fail closed");
+            assert!(error.contains("invalid properties") || error.contains("unknown"), "{error}");
+            assert!(world.save_world().is_err(), "failed source load must lock world saving");
+        }
+        assert_eq!(std::fs::read(&region_path).unwrap(), source_bytes,
+            "malformed source bytes must never be replaced by a fallback/default-state rewrite");
+        drop(bad_chunk);
+        remove_test_dir_safely(&bad_root);
     }
 
 }

@@ -48,10 +48,10 @@
 //!    non-water fluid. `LavaFluid.canBeReplacedWith` (L163-165): only when its
 //!    own height is `>= 0.44444445` (amount >= 4) and the incoming fluid is
 //!    water. `EmptyFluid.canBeReplacedWith` = true.
-//!  - `BlockTags.WASHED_AWAY_BY_FLUIDS` (jar:
-//!    `data/minecraft/tags/block/washed_away_by_fluids.json`, 134 entries)
-//!    explicitly contains `minecraft:water`, `minecraft:lava` and the
-//!    `#minecraft:air` tag -> `canHoldAnyFluid` holds for air and both fluids.
+//!  - `BlockTags.WASHED_AWAY_BY_FLUIDS` is flattened from the pinned jar's
+//!    `data/minecraft/tags/block/washed_away_by_fluids.json` and nested tags.
+//!    `canHoldAnyFluid` uses that membership; `canPassThroughWall` uses the
+//!    cached Native collision-shape face flags when available.
 //!
 //! Documented boundaries (honest deltas, pinned so a later round can lift them):
 //!  - The wire block id space is the L2 block registry ordinal (one id per
@@ -59,12 +59,10 @@
 //!    lives in a side map (`BlockWorld::fluid_levels`) and a LEVEL-only change
 //!    sends no `block_update`; only id changes (air <-> water/lava, fluid ->
 //!    stone/obsidian/cobblestone) reach the client.
-//!  - Only full-cube solid blocks and air/fluids exist in this world model, so
-//!    `canPassThroughWall` reduces to "the target is not solid" and
-//!    `canHoldAnyFluid` to "the target is not solid" (the vanilla tag also
-//!    covers plants/torches, which this server never generates or places).
-//!  - `beforeDestroyingBlock` drops (a fluid washing away a plant) and the
-//!    lava random-tick fire spread are out of this subset; no plants exist.
+//!  - `LiquidBlockContainer` fluid insertion is not modeled; non-tag solid
+//!    containers (including waterlogged blocks) fail closed and remain intact.
+//!  - `beforeDestroyingBlock` drops for washed-away blocks and lava random-tick
+//!    fire spread remain unimplemented.
 //!  - `getSlopeDistance` result caching (`SpreadContext`) is omitted — the
 //!    search is bounded by `slopeFindDistance` (<= 4) so the recursion stays
 //!    cheap; behaviour is identical, only the constant factor differs.
@@ -540,7 +538,7 @@ impl FluidRuntime {
         let Some(state) = world.fluid_state(pos) else { return };
         let kind = state.kind;
         let below = offset(pos, Dir::Down.step());
-        if can_maybe_pass_through(world, pos, below, kind) {
+        if can_maybe_pass_through(world, pos, below, kind, Dir::Down) {
             // newBelowFluid may be the EMPTY fluid (None) — it still replaces
             // the cell (with air) when the fluid below allows it.
             let new_below = get_new_liquid(world, below, kind, self);
@@ -589,7 +587,7 @@ impl FluidRuntime {
         let mut result: Vec<(Dir, FluidState)> = Vec::new();
         for dir in Dir::HORIZONTAL {
             let test = offset(pos, dir.step());
-            if !can_maybe_pass_through(world, pos, test, kind) {
+            if !can_maybe_pass_through(world, pos, test, kind, dir) {
                 continue;
             }
             let Some(new_fluid) = get_new_liquid(world, test, kind, self) else { continue };
@@ -625,7 +623,7 @@ impl FluidRuntime {
                 continue;
             }
             let test = offset(pos, dir.step());
-            if !can_pass_through(world, pos, test, kind) {
+            if !can_pass_through(world, pos, test, kind, dir) {
                 continue;
             }
             if is_water_hole(world, test) {
@@ -692,7 +690,12 @@ impl FluidRuntime {
             return;
         }
         let before = world.block(pos);
-        world.set_fluid_raw(pos, target);
+        // BlockWorld performs the checked Native water-wash loot path before
+        // replacing an age block. Unsupported/LBC/container targets remain in
+        // place; do not publish a fluid update for a rejected replacement.
+        if !world.set_fluid_raw(pos, target) {
+            return;
+        }
         let after = Some(target.block_id());
         if before != after {
             updates.push((pos, target.block_id()));
@@ -723,6 +726,28 @@ fn can_be_replaced_with(
     }
 }
 
+// Pinned 26.3 WASHED_AWAY_BY_FLUIDS membership, flattened through nested
+// built-in block tags (including #air, #saplings, #buttons, #candles, etc.).
+// `tags::TagInventory` contains only TagKey identities, not their JSON values,
+// so this compact checked-in table is the available content source. Names that
+// are not in this server's block registry are ignored during initialization.
+const WASHED_AWAY_BY_FLUIDS_26_3: &str = "\
+acacia_button acacia_sapling activator_rail air allium attached_melon_stem attached_pumpkin_stem azalea azure_bluet bamboo_button bamboo_sapling beetroots big_dripleaf big_dripleaf_stem birch_button birch_sapling black_candle black_carpet blue_candle blue_carpet blue_orchid brain_coral brain_coral_fan brain_coral_wall_fan brown_candle brown_carpet brown_mushroom bubble_coral bubble_coral_fan bubble_coral_wall_fan bush cactus_flower candle carrots cave_air cave_vines cave_vines_plant cherry_button cherry_sapling chorus_flower chorus_plant closed_eyeblossom cobweb cocoa comparator copper_golem_statue copper_torch copper_wall_torch cornflower creeper_head creeper_wall_head crimson_button crimson_fungus crimson_roots cyan_candle cyan_carpet dandelion dark_oak_button dark_oak_sapling dead_bush detector_rail dragon_head dragon_wall_head end_rod exposed_copper_golem_statue fern fire fire_coral fire_coral_fan fire_coral_wall_fan firefly_bush flower_pot flowering_azalea frogspawn glow_lichen golden_dandelion gray_candle gray_carpet green_candle green_carpet hanging_roots heavy_core horn_coral horn_coral_fan horn_coral_wall_fan jungle_button jungle_sapling kelp kelp_plant large_fern lava leaf_litter lever light light_blue_candle light_blue_carpet light_gray_candle light_gray_carpet lilac lily_of_the_valley lily_pad lime_candle lime_carpet magenta_candle magenta_carpet mangrove_button mangrove_propagule melon_stem moss_carpet nether_sprouts nether_wart oak_button oak_sapling open_eyeblossom orange_candle orange_carpet orange_tulip oxeye_daisy oxidized_copper_golem_statue pale_hanging_moss pale_moss_carpet pale_oak_button pale_oak_sapling peony piglin_head piglin_wall_head pink_candle pink_carpet pink_petals pink_tulip pitcher_crop pitcher_plant player_head player_wall_head polished_blackstone_button poplar_button poplar_sapling poppy potatoes potted_acacia_sapling potted_allium potted_azalea_bush potted_azure_bluet potted_bamboo potted_birch_sapling potted_blue_orchid potted_brown_mushroom potted_cactus potted_cherry_sapling potted_closed_eyeblossom potted_cornflower potted_crimson_fungus potted_crimson_roots potted_dandelion potted_dark_oak_sapling potted_dead_bush potted_fern potted_flowering_azalea_bush potted_golden_dandelion potted_jungle_sapling potted_lily_of_the_valley potted_mangrove_propagule potted_oak_sapling potted_open_eyeblossom potted_orange_tulip potted_oxeye_daisy potted_pale_oak_sapling potted_pink_tulip potted_poplar_sapling potted_poppy potted_red_mushroom potted_red_tulip potted_spruce_sapling potted_torchflower potted_warped_fungus potted_warped_roots potted_white_tulip potted_wither_rose powder_snow powered_rail pumpkin_stem purple_candle purple_carpet rail red_candle red_carpet red_mushroom red_shrub red_tulip redstone_torch redstone_wall_torch redstone_wire repeater resin_clump rose_bush scaffolding sea_pickle seagrass shelf_mushroom short_dry_grass short_grass skeleton_skull skeleton_wall_skull small_dripleaf snow soul_fire soul_torch soul_wall_torch spore_blossom spruce_button spruce_sapling stone_button straw_bed sunflower sweet_berry_bush tall_dry_grass tall_grass tall_seagrass torch torchflower torchflower_crop tripwire tripwire_hook tube_coral tube_coral_fan tube_coral_wall_fan twisting_vines twisting_vines_plant vine void_air wall_torch warped_button warped_fungus warped_roots water waxed_copper_golem_statue waxed_exposed_copper_golem_statue waxed_oxidized_copper_golem_statue waxed_weathered_copper_golem_statue weathered_copper_golem_statue weeping_vines weeping_vines_plant wheat white_candle white_carpet white_tulip wildflowers wither_rose wither_skeleton_skull wither_skeleton_wall_skull yellow_candle yellow_carpet zombie_head zombie_wall_head";
+
+fn washed_away_block_ids() -> &'static HashSet<u32> {
+    static IDS: OnceLock<HashSet<u32>> = OnceLock::new();
+    IDS.get_or_init(|| {
+        WASHED_AWAY_BY_FLUIDS_26_3
+            .split_ascii_whitespace()
+            .filter_map(crate::worldgen::block_id)
+            .collect()
+    })
+}
+
+fn can_hold_any_fluid(world: &BlockWorld, pos: Pos) -> bool {
+    world.block(pos).is_some_and(|id| washed_away_block_ids().contains(&id))
+}
+
 /// `FlowingFluid#getHeight` (L509-514): 1.0 when the same fluid sits directly
 /// above, otherwise the own height.
 fn fluid_height_at(world: &BlockWorld, pos: Pos, state: FluidState) -> f32 {
@@ -733,36 +758,60 @@ fn fluid_height_at(world: &BlockWorld, pos: Pos, state: FluidState) -> f32 {
     }
 }
 
-/// `FlowingFluid#canPassThroughWall` (L259-295) reduced to this world model:
-/// a full cube blocks the flow on either side.
-fn can_pass_through_wall(world: &BlockWorld, from: Pos, target: Pos) -> bool {
-    !is_solid(world.block(from).unwrap_or(AIR)) && !is_solid(world.block(target).unwrap_or(AIR))
+/// `FlowingFluid#canPassThroughWall` (L259-295). The server has the pinned
+/// collision table; use its Native full-face flags for known state-local or
+/// position-only shapes. A missing/contextual shape fails closed as a solid
+/// face. This lets washed plants with narrow collision shapes pass without
+/// treating a chest or unknown solid state as air.
+fn collision_face_full(world: &BlockWorld, pos: Pos, id: u32, face: Dir) -> bool {
+    if !is_solid(id) {
+        return false;
+    }
+    // FlowingFluid calls BlockState.getCollisionShape(level, pos), which uses
+    // CollisionContext.empty(). Native ScaffoldingBlock returns Shapes.empty
+    // for that context; its broad, state-dependent entity collision shape must
+    // not be mistaken for a fluid barrier. Keep this exception type-specific.
+    static SCAFFOLDING: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    if SCAFFOLDING.get_or_init(|| crate::worldgen::block_id("scaffolding")) == &Some(id) {
+        return false;
+    }
+    component_core::voxel::table().ok()
+        .and_then(|table| table.shape_at(world.state_at(pos), [pos.0, pos.1, pos.2]))
+        .map(|shape| shape.face_full(face as usize))
+        .unwrap_or(true)
+}
+
+fn can_pass_through_wall(world: &BlockWorld, from: Pos, target: Pos, dir: Dir) -> bool {
+    let from_id = world.block(from).unwrap_or(AIR);
+    let target_id = world.block(target).unwrap_or(AIR);
+    !collision_face_full(world, from, from_id, dir)
+        && !collision_face_full(world, target, target_id, dir.opposite())
 }
 
 /// `FlowingFluid#canMaybePassThrough` (L355-357): not a SOURCE of the same
 /// fluid, can hold any fluid, and the wall is passable.
-fn can_maybe_pass_through(world: &BlockWorld, from: Pos, target: Pos, kind: FluidKind) -> bool {
+fn can_maybe_pass_through(world: &BlockWorld, from: Pos, target: Pos, kind: FluidKind, dir: Dir) -> bool {
     if let Some(tstate) = world.fluid_state(target) {
         if tstate.kind == kind && tstate.source {
             return false;
         }
     }
-    // canHoldAnyFluid(air / water / lava) and canPassThroughWall both reduce to
-    // "the target is not a full solid cube" in this world model.
-    can_pass_through_wall(world, from, target)
+    can_hold_any_fluid(world, target) && can_pass_through_wall(world, from, target, dir)
 }
 
 /// `FlowingFluid#canPassThrough` (L351-353): both the wall test and "the
 /// target can hold this specific fluid" (always true without
 /// LiquidBlockContainer blocks).
-fn can_pass_through(world: &BlockWorld, from: Pos, target: Pos, kind: FluidKind) -> bool {
-    can_maybe_pass_through(world, from, target, kind)
+fn can_pass_through(world: &BlockWorld, from: Pos, target: Pos, kind: FluidKind, dir: Dir) -> bool {
+    // LiquidBlockContainer-specific `canHoldSpecificFluid` hooks are not
+    // represented in BlockWorld; the built-in washed-tag subset is exact.
+    can_maybe_pass_through(world, from, target, kind, dir)
 }
 
 /// `FlowingFluid#isWaterHole` (L341-349).
 fn is_water_hole(world: &BlockWorld, pos: Pos) -> bool {
     let below = offset(pos, Dir::Down.step());
-    if !can_pass_through_wall(world, pos, below) {
+    if !can_pass_through_wall(world, pos, below, Dir::Down) {
         return false;
     }
     if let Some(state) = world.fluid_state(pos) {
@@ -772,8 +821,7 @@ fn is_water_hole(world: &BlockWorld, pos: Pos) -> bool {
             }
         }
     }
-    // canHoldFluid(below) -> canHoldAnyFluid == "not solid" in this model.
-    !is_solid(world.block(below).unwrap_or(AIR))
+    can_hold_any_fluid(world, below)
 }
 
 /// `FlowingFluid#getNewLiquid` (L177-210). `None` == the EMPTY fluid.
@@ -786,7 +834,7 @@ fn get_new_liquid(world: &BlockWorld, pos: Pos, kind: FluidKind, rt: &mut FluidR
         if state.kind != kind {
             continue;
         }
-        if !can_pass_through_wall(world, pos, test) {
+        if !can_pass_through_wall(world, pos, test, dir) {
             continue;
         }
         if state.source {
@@ -807,7 +855,7 @@ fn get_new_liquid(world: &BlockWorld, pos: Pos, kind: FluidKind, rt: &mut FluidR
     }
     let above = offset(pos, Dir::Up.step());
     if let Some(a) = world.fluid_state(above) {
-        if a.kind == kind && can_pass_through_wall(world, pos, above) {
+        if a.kind == kind && can_pass_through_wall(world, pos, above, Dir::Up) {
             return Some(FluidState::flowing(kind, SOURCE_AMOUNT, true));
         }
     }
@@ -1070,6 +1118,202 @@ mod tests {
         // Water never leaks through the floor.
         assert_eq!(w.block((8, FLOOR_Y, 8)), Some(STONE));
         assert!(w.fluid_state((8, FLOOR_Y, 8)).is_none());
+    }
+
+    #[test]
+    fn native_washed_tag_allows_crop_flow_but_keeps_solid_and_waterlogged_blocks() {
+        let mut w = flat_world();
+        let wheat = crate::worldgen::block_id("wheat").expect("registered wheat");
+        let chest = crate::worldgen::block_id("chest").expect("registered chest");
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("registered stairs");
+        let source = (8, FLOOD_Y, 8);
+        let crop = (9, FLOOD_Y, 8);
+        let chest_pos = (7, FLOOD_Y, 8);
+        let waterlogged_stairs = (8, FLOOD_Y, 7);
+
+        assert!(washed_away_block_ids().contains(&wheat),
+            "the pinned washed_away_by_fluids tag includes wheat");
+        assert!(!washed_away_block_ids().contains(&crate::worldgen::STONE));
+        assert!(!washed_away_block_ids().contains(&chest));
+        assert!(!washed_away_block_ids().contains(&stairs));
+
+        assert!(w.set_block(crop, wheat));
+        assert!(w.set_block(chest_pos, chest));
+        assert!(w.set_block_with_props(waterlogged_stairs, stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+        ]));
+        let stairs_state = w.state_at(waterlogged_stairs);
+
+        assert!(!collision_face_full(&w, crop, wheat, Dir::East),
+            "the crop collision shape does not occlude the fluid face");
+        assert!(can_hold_any_fluid(&w, crop));
+        assert!(!can_hold_any_fluid(&w, chest_pos), "solid containers are not washed away");
+        assert!(!can_hold_any_fluid(&w, waterlogged_stairs),
+            "waterlogged solid blocks are not replaced by a second fluid block");
+
+        // `set_block` notifies neighboring blocks and already queues the
+        // source fluid tick. Use the raw fixture setter here so this test
+        // exercises the explicit imported/native scheduler insertion below.
+        assert!(w.set_block_raw(source, WATER));
+        assert!(w.fluid.schedule_ordered_at(source, FluidKind::Water, 0, 0, 0));
+        let updates = w.tick_fluids();
+        assert!(updates.contains(&(crop, WATER)),
+            "the scheduled runtime washes the tagged crop away: {updates:?}");
+        assert_eq!(w.block(crop), Some(WATER));
+        assert_eq!(w.block(chest_pos), Some(chest));
+        assert_eq!(w.block(waterlogged_stairs), Some(stairs));
+        assert_eq!(w.state_at(waterlogged_stairs), stairs_state,
+            "waterlogged state remains unchanged");
+    }
+
+    #[test]
+    fn scaffolding_uses_native_empty_fluid_collision_but_is_not_falsely_replaced() {
+        let mut world = flat_world();
+        let scaffold = crate::worldgen::block_id("scaffolding").expect("scaffolding");
+        let source = (8, FLOOD_Y, 8);
+        let scaffold_pos = (9, FLOOD_Y, 8);
+        assert!(world.set_block_raw(scaffold_pos, scaffold));
+        assert!(world.set_block_raw(source, WATER));
+        assert!(!collision_face_full(&world, scaffold_pos, scaffold, Dir::West),
+            "Native ScaffoldingBlock#getCollisionShape(empty context) is Shapes.empty");
+        assert!(can_pass_through_wall(&world, source, scaffold_pos, Dir::East));
+
+        assert!(world.fluid.schedule_ordered_at(source, FluidKind::Water, 0, 0, 0));
+        let updates = world.tick_fluids();
+        assert!(updates.iter().any(|(pos, id)| *id == WATER && *pos != scaffold_pos),
+            "the real scheduler still advances water through its open surrounding faces: {updates:?}");
+        assert_eq!(world.block(scaffold_pos), Some(scaffold),
+            "scaffolding is a LiquidBlockContainer; until waterlogging is modeled it must remain intact");
+    }
+
+    #[test]
+    fn scheduled_water_wash_emits_complete_crop_loot_once_and_cold_reopens() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_water_crop_loot_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let source = (8, FLOOD_Y, 8);
+        let crop = (9, FLOOD_Y, 8);
+        let wheat = crate::worldgen::block_id("wheat").expect("wheat");
+        let mature = crate::state_props::state_id(wheat, &[("age", "7")])
+            .expect("Native mature wheat state");
+        let expected_stacks;
+        let expected_fluid_ticks;
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+            for x in 7..=10 {
+                for z in 7..=9 {
+                    assert!(world.set_block_raw((x, FLOOR_Y, z), STONE));
+                }
+            }
+            assert!(world.set_block_with_props(crop, wheat, &[("age", "7")]));
+            world.states.insert(crop, mature);
+            assert!(world.set_block_raw(source, WATER));
+            assert!(world.fluid.schedule_ordered_at(source, FluidKind::Water, 0, 0, 0));
+
+            let updates = world.tick_fluids();
+            assert!(updates.contains(&(crop, WATER)), "scheduled water replaces mature crop: {updates:?}");
+            assert_eq!(world.block(crop), Some(WATER));
+            assert!(!world.dropped_items.is_empty(),
+                "fully evaluated Native wheat loot is emitted after the replacement");
+            expected_stacks = world.dropped_items.values()
+                .map(|item| item.stack.clone())
+                .collect::<Vec<_>>();
+            assert!(expected_stacks.iter().all(|stack| stack.item.is_some() && stack.count > 0),
+                "every wash result has a concrete item ID and positive count: {expected_stacks:?}");
+            assert_eq!(world.pending_item_spawns.len(), expected_stacks.len(),
+                "each generated drop is queued for the normal spawn packet path");
+            expected_fluid_ticks = world.fluid.saved_ticks();
+            assert!(!expected_fluid_ticks.is_empty(),
+                "the scheduled spread leaves pending fluid work to cold-reopen");
+            // This isolated test advances the fluid runtime directly, so align
+            // the saved world tick base with its absolute trigger times.
+            world.clock.game_time = world.fluid.ticks as i64;
+            world.save_world().expect("persist replaced chunk and dropped entities");
+        }
+        let mut reopened = BlockWorld::with_storage(42, &dir);
+        reopened.get_or_generate(0, 0);
+        assert_eq!(reopened.block(crop), Some(WATER), "cold reopen keeps the fluid replacement");
+        let reopened_stacks = reopened.dropped_items.values()
+            .map(|item| item.stack.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(reopened_stacks, expected_stacks,
+            "cold reopen preserves every dropped item ID, count, and component patch exactly once");
+        assert_eq!(reopened.fluid.saved_ticks(), expected_fluid_ticks,
+            "cold reopen retains the real pending fluid schedule");
+        // Process the saved schedule. The crop cell is already fluid, so this
+        // catches replay that would duplicate its loot after a restart.
+        for _ in 0..16 {
+            reopened.tick_fluids();
+        }
+        let after_replay = reopened.dropped_items.values()
+            .map(|item| item.stack.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(after_replay, expected_stacks,
+            "processing restored fluid ticks does not duplicate or alter wash loot");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lava_replacement_of_a_supported_crop_never_awards_water_wash_loot() {
+        let mut world = flat_world();
+        let source = (8, FLOOD_Y, 8);
+        let crop = (9, FLOOD_Y, 8);
+        let wheat = crate::worldgen::block_id("wheat").expect("wheat");
+        for x in 7..=10 {
+            for z in 7..=9 {
+                assert!(world.set_block_raw((x, FLOOR_Y, z), STONE));
+            }
+        }
+        assert!(world.set_block(crop, wheat));
+        assert!(world.set_block_raw(source, LAVA));
+        assert!(world.fluid.schedule_ordered_at(source, FluidKind::Lava, 0, 0, 0));
+        let updates = world.tick_fluids();
+        assert!(updates.contains(&(crop, LAVA)), "scheduled lava replaces supported crop: {updates:?}");
+        assert_eq!(world.block(crop), Some(LAVA));
+        assert!(world.dropped_items.is_empty(), "LavaFluid does not call block drop resources");
+        assert!(world.pending_item_spawns.is_empty());
+    }
+
+    #[test]
+    fn water_fluid_setter_fails_closed_for_containers_and_waterlogged_blocks() {
+        let mut world = flat_world();
+        let chest = crate::worldgen::block_id("chest").expect("chest");
+        let scaffold = crate::worldgen::block_id("scaffolding").expect("scaffolding");
+        let chest_pos = (5, FLOOD_Y, 8);
+        let scaffold_pos = (6, FLOOD_Y, 8);
+        assert!(world.set_block_raw(chest_pos, chest));
+        assert!(world.set_block_with_props(scaffold_pos, scaffold, &[
+            ("bottom", "false"), ("distance", "1"), ("waterlogged", "false"),
+        ]));
+        assert!(!world.set_fluid_raw(chest_pos, FluidState::source(FluidKind::Water)));
+        assert!(!world.set_fluid_raw(scaffold_pos, FluidState::source(FluidKind::Water)));
+        assert_eq!(world.block(chest_pos), Some(chest));
+        assert_eq!(world.block(scaffold_pos), Some(scaffold));
+        assert!(world.dropped_items.is_empty());
+    }
+
+    #[test]
+    fn fluid_replacement_of_existing_liquids_keeps_native_direction_rules() {
+        let w = flat_world();
+        let pos = (4, FLOOD_Y, 4);
+        let water = FluidState::source(FluidKind::Water);
+        let shallow_lava = FluidState::flowing(FluidKind::Lava, 3, false);
+        let enough_lava = FluidState::flowing(FluidKind::Lava, 4, false);
+        assert!(can_be_replaced_with(&w, pos, None, FluidKind::Water, Dir::East),
+            "empty fluid accepts incoming flow in every direction");
+        assert!(!can_be_replaced_with(&w, pos, Some(water), FluidKind::Water, Dir::Down),
+            "water does not replace water even downward");
+        assert!(can_be_replaced_with(&w, pos, Some(water), FluidKind::Lava, Dir::Down),
+            "non-water fluid can replace water from above");
+        assert!(!can_be_replaced_with(&w, pos, Some(water), FluidKind::Lava, Dir::East),
+            "water is not replaced horizontally");
+        assert!(!can_be_replaced_with(&w, pos, Some(shallow_lava), FluidKind::Water, Dir::East),
+            "water cannot replace low lava");
+        assert!(can_be_replaced_with(&w, pos, Some(enough_lava), FluidKind::Water, Dir::East),
+            "water replaces lava at the Native 4/9 height boundary");
     }
 
 

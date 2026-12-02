@@ -11,10 +11,11 @@
 //! * crops are sampled per *section that actually contains a crop*, not every
 //!   loaded section — same per-crop probability shape, bounded cost.
 //!
-//! The `age` lives in `BlockWorld.crops.ages` because the world stores plain
-//! block ids; the wire state id is `state_of(block) + age` (each of these blocks
-//! has a single `age` property, verified against `work/block_states.tsv`:
-//! wheat/carrots/potatoes 8 states, beetroots 4, cactus/sugar cane 16).
+//! The Native palette is the durable/wire state; `BlockWorld.crops.ages` is the
+//! random-tick index and is seeded from each loaded Native AGE property. Tick
+//! updates are written back to the palette before being broadcast. The pinned
+//! `work/state_props.tsv` lists wheat/carrots/potatoes with 8 AGE values,
+//! beetroots with 4, and cactus/sugar cane with 16.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
@@ -59,6 +60,90 @@ pub fn crop_index(block_id: u32) -> Option<usize> {
 
 pub fn crop_def(block_id: u32) -> Option<&'static CropDef> {
     crop_index(block_id).map(|i| &crop_defs()[i])
+}
+
+/// Age-bearing random-tick blocks modeled by `BlockWorld`. The four
+/// `CropBlock` subclasses are listed in `crop_defs`; cactus and sugar cane use
+/// the separate `AGE_15` path in `random_tick_other`.
+pub fn native_age_block(block_id: u32) -> bool {
+    static AGE_BLOCK_IDS: OnceLock<Vec<u32>> = OnceLock::new();
+    AGE_BLOCK_IDS.get_or_init(|| {
+        let mut ids: Vec<u32> = crop_defs().iter().map(|def| def.block_id).collect();
+        ids.extend(["cactus", "sugar_cane"].into_iter()
+            .filter_map(crate::worldgen::block_id));
+        ids
+    }).contains(&block_id)
+}
+
+/// Sapling species for which the current random-tick runtime models the Native
+/// `stage` property and has a concrete growth handler. Potted saplings do not
+/// random-tick as saplings, and dark/pale oak need tree features not modeled
+/// here; those blocks remain palette-backed but are not registered as supported
+/// random-tick behavior.
+pub fn native_sapling_random_tick_block(block_id: u32) -> bool {
+    static SAPLING_IDS: OnceLock<Vec<u32>> = OnceLock::new();
+    SAPLING_IDS.get_or_init(|| [
+        "oak_sapling", "spruce_sapling", "birch_sapling", "jungle_sapling",
+        "acacia_sapling", "cherry_sapling", "azalea_sapling", "poplar_sapling",
+    ].into_iter().filter_map(crate::worldgen::block_id).collect())
+        .contains(&block_id)
+}
+
+/// Decode the value consumed by the modeled random-tick runtime. CropBlock,
+/// cactus, and sugar cane use `AGE`; supported saplings use `stage`.
+pub fn native_random_tick_stage(block_id: u32, state_id: u32) -> Option<u8> {
+    if let Some(age) = native_age(block_id, state_id) {
+        return Some(age);
+    }
+    if !native_sapling_random_tick_block(block_id)
+        || crate::block_states::block_of_state(state_id) != Some(block_id)
+    {
+        return None;
+    }
+    let stage = crate::state_props::state_value(state_id, "stage")?.parse::<u8>().ok()?;
+    (stage <= 1).then_some(stage)
+}
+
+/// Resolve the exact Native state emitted by the modeled random-tick runtime.
+/// This keeps `state_at` and packet/palette commits independent of assumed
+/// property ordering.
+pub fn state_for_native_random_tick_stage(block_id: u32, stage: u8) -> Option<u32> {
+    if native_age_block(block_id) {
+        return state_for_native_age(block_id, stage);
+    }
+    if !native_sapling_random_tick_block(block_id) || stage > 1 {
+        return None;
+    }
+    let stage_text = stage.to_string();
+    crate::state_props::state_id(block_id, &[("stage", stage_text.as_str())])
+}
+
+/// Read the Native `AGE` property from an already validated global block
+/// state. This deliberately decodes the property table instead of assuming
+/// `state_id - state_of(block_id)` is an age, so a changed property ordering
+/// cannot silently seed the runtime with the wrong age.
+pub fn native_age(block_id: u32, state_id: u32) -> Option<u8> {
+    if crate::block_states::block_of_state(state_id) != Some(block_id)
+        || !native_age_block(block_id)
+    {
+        return None;
+    }
+    let age = crate::state_props::state_value(state_id, "age")?.parse::<u8>().ok()?;
+    let max_age = crop_def(block_id).map_or(15, |def| def.max_age);
+    (age <= max_age).then_some(age)
+}
+
+/// Resolve the exact Native global state ID for one modeled AGE value.
+pub fn state_for_native_age(block_id: u32, age: u8) -> Option<u32> {
+    if !native_age_block(block_id) {
+        return None;
+    }
+    let max_age = crop_def(block_id).map_or(15, |def| def.max_age);
+    if age > max_age {
+        return None;
+    }
+    let age_text = age.to_string();
+    crate::state_props::state_id(block_id, &[("age", age_text.as_str())])
 }
 
 /// Per-world crop state: `age` per position + the sections that need sampling.
@@ -106,7 +191,13 @@ impl CropRuntime {
 
     /// Register a freshly placed crop (`age = 0`).
     pub fn plant(&mut self, pos: Pos) {
-        self.ages.insert(pos, 0);
+        self.register_native_age(pos, 0);
+    }
+
+    /// Register an exact age decoded from the chunk's Native block-state
+    /// palette. Also used by newly planted crops with age zero.
+    pub fn register_native_age(&mut self, pos: Pos, age: u8) {
+        self.ages.insert(pos, age);
         self.active.insert(pos);
         self.sections.insert(Self::section_of(pos));
     }
@@ -157,6 +248,54 @@ mod tests {
         }
         assert_eq!(crop_def(crate::worldgen::block_id("wheat").unwrap()).unwrap().max_age, 7);
         assert_eq!(crop_def(crate::worldgen::block_id("beetroots").unwrap()).unwrap().max_age, 3);
+    }
+
+    #[test]
+    fn native_age_decoder_covers_cropblock_and_age15_exceptions() {
+        for (name, max_age) in [
+            ("wheat", 7u8), ("carrots", 7), ("potatoes", 7),
+            ("beetroots", 3), ("cactus", 15), ("sugar_cane", 15),
+        ] {
+            let block = crate::worldgen::block_id(name).expect("registered age block");
+            assert!(native_age_block(block), "{name}");
+            for age in 0..=max_age {
+                let age_text = age.to_string();
+                let state = crate::state_props::state_id(block, &[("age", age_text.as_str())])
+                    .expect("pinned AGE value");
+                assert_eq!(native_age(block, state), Some(age), "{name} age {age}");
+            }
+        }
+        let wheat = crate::worldgen::block_id("wheat").unwrap();
+        let stone = crate::worldgen::STONE;
+        assert_eq!(native_age(stone, crate::block_states::state_of(stone)), None);
+        assert_eq!(native_age(wheat, crate::block_states::state_of(stone)), None,
+            "a state owned by another block is not an age source");
+    }
+
+    #[test]
+    fn native_random_tick_stage_decodes_only_modeled_age_and_sapling_states() {
+        let oak = crate::worldgen::block_id("oak_sapling").expect("oak sapling");
+        assert!(native_sapling_random_tick_block(oak));
+        for stage in 0..=1 {
+            let text = stage.to_string();
+            let state = crate::state_props::state_id(oak, &[("stage", text.as_str())])
+                .expect("Native sapling stage");
+            assert_eq!(native_random_tick_stage(oak, state), Some(stage));
+            assert_eq!(state_for_native_random_tick_stage(oak, stage), Some(state));
+        }
+        let bamboo = crate::worldgen::block_id("bamboo_sapling").expect("bamboo sapling");
+        assert!(!native_sapling_random_tick_block(bamboo),
+            "bamboo has separate Native growth semantics and no implemented handler");
+        assert_eq!(native_random_tick_stage(bamboo, crate::block_states::state_of(bamboo)), None);
+        for name in ["potted_oak_sapling", "dark_oak_sapling", "pale_oak_sapling"] {
+            let block = crate::worldgen::block_id(name).expect("pinned registered sapling block");
+            assert!(!native_sapling_random_tick_block(block), "{name}");
+            assert_eq!(native_random_tick_stage(block, crate::block_states::state_of(block)), None,
+                "{name} must not seed the modeled sapling stage runtime");
+        }
+        let stone = crate::worldgen::STONE;
+        assert_eq!(native_random_tick_stage(oak, crate::block_states::state_of(stone)), None,
+            "a foreign state cannot seed sapling runtime stage");
     }
 
     #[test]
