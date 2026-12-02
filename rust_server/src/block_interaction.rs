@@ -1855,6 +1855,10 @@ impl BlockWorld {
             return None;
         }
         self.close_container(key);
+        // The default InventoryMenu survives openings of remote menus, but it
+        // is removed when the player session ends. Return its owner-local grid
+        // and cursor before taking the persisted player snapshot.
+        self.close_player_window(key);
         let save_error = if save {
             match self.capture_session_player_save(key) {
                 Ok(snapshot) => {
@@ -6956,10 +6960,9 @@ impl BlockWorld {
     /// inventory.
     ///
     /// The player menu is not in `self.menus` — it lives in `self.crafting` — so
-    /// `close_container` never sees it.  Without this, disconnecting with a stack on
-    /// the cursor destroyed it: `save_player_state` persists only the inventory, and
-    /// the cursor stack went nowhere.  Vanilla returns the carried stack when the menu
-    /// closes (`AbstractContainerMenu.removed`), so mirror that.
+    /// close paths must explicitly return its cursor. Otherwise disconnecting with a
+    /// carried stack loses it because the player snapshot persists only the inventory.
+    /// Vanilla returns the carried stack when the menu closes (`AbstractContainerMenu.removed`).
     pub fn return_player_menu_cursor(&mut self, key: u64) -> u32 {
         let Some(rt) = self.crafting.get(&key) else {
             return 0;
@@ -6988,13 +6991,39 @@ impl BlockWorld {
     /// reach it.  This is the single place the connection handler calls for id 0, so the
     /// behaviour is testable rather than duplicated inline.
     pub fn close_player_window(&mut self, key: u64) -> u32 {
-        self.return_player_menu_cursor(key)
+        self.return_player_menu_contents(key)
+    }
+
+    /// Return the stored inputs and carried stack for container 0 before a
+    /// player menu is closed. `result` is derived from the inputs and must not
+    /// be returned as a second copy of those ingredients.
+    fn return_player_menu_contents(&mut self, key: u64) -> u32 {
+        let Some(runtime) = self.crafting.get(&key) else { return 0 };
+        let grid = runtime.grid.clone();
+        let changed = !runtime.carried.is_empty()
+            || !runtime.result.is_empty()
+            || grid.iter().any(|stack| !stack.is_empty());
+        let cursor_count = self.return_player_menu_cursor(key);
+        let at = self.stored_pose(key).0.unwrap_or((0.5, 64.0, 0.5));
+        for stack in &grid {
+            self.return_menu_stack(key, stack, at);
+        }
+        if let Some(runtime) = self.crafting.get_mut(&key) {
+            runtime.grid = [crate::inventory::Stack::EMPTY; crate::crafting::GRID_SLOTS];
+            runtime.result = crate::inventory::Stack::EMPTY;
+            runtime.quick_craft.reset();
+        }
+        // `add_stack` does not mark dirty when a full inventory rejects every
+        // item. The cleared crafting slots still need a container-0 snapshot.
+        if changed {
+            if let Some(inventory) = self.inventories.get_mut(&key) {
+                inventory.dirty = true;
+            }
+        }
+        cursor_count
     }
 
     pub fn close_container(&mut self, key: u64) -> Option<crate::containers::OpenMenu> {
-        // R03.1: the player menu's cursor is not covered by `self.menus`, so drain it
-        // here as well — every disconnect path calls `close_container`.
-        self.return_player_menu_cursor(key);
         let menu = self.menus.remove(&key)?;
         let at=(menu.pos.0 as f64+0.5,menu.pos.1 as f64+1.0,menu.pos.2 as f64+0.5);
         self.return_menu_stack(key,&menu.carried,at);
@@ -14316,11 +14345,8 @@ mod tests {
     }
 
     /// R03.1: a player-menu cursor stack must not vanish when the player leaves.
-    ///
-    /// The player menu is container 0 and lives in `self.crafting`, **not** in
-    /// `self.menus`, so `close_container` (the disconnect path) never sees it.  If
-    /// nothing returns that cursor, a disconnect with items on the cursor destroys
-    /// them — a real conservation hole, not a cosmetic one.
+    /// The player menu is container 0 and lives in `self.crafting`, not in
+    /// `self.menus`; session teardown explicitly removes it after remote menus.
     #[test]
     fn e297_player_menu_cursor_survives_disconnect() {
         use crate::containers::INPUT_PICKUP;
@@ -14342,8 +14368,10 @@ mod tests {
         let before = world.inventories.get(&key).unwrap().total_items()
             + world.craft_state(key).carried.count;
 
-        // Disconnect sequence: close any container window, then save + drop state.
+        // Disconnect sequence: close any remote window, remove InventoryMenu,
+        // then save + drop state.
         world.close_container(key);
+        world.close_player_window(key);
 
         let cursor_after = world.craft_state(key).carried.count;
         let inv_after = world.inventories.get(&key).unwrap().total_items();
@@ -14392,8 +14420,15 @@ mod tests {
             world.craft_state(key).carried.count, 9,
             "precondition: 9 items on the player-menu cursor"
         );
+        let oak_log = crate::items::item_registry().id_of("oak_log").unwrap() as u32;
+        let oak_planks = crate::items::item_registry().id_of("oak_planks").unwrap() as u32;
+        world.crafting.get_mut(&key).unwrap().set_slot(
+            crate::crafting::GRID_MENU_FIRST,
+            crate::inventory::Stack::of(oak_log, 1),
+        );
         let before = world.inventories.get(&key).unwrap().total_items()
-            + world.craft_state(key).carried.count;
+            + world.craft_state(key).carried.count
+            + world.craft_state(key).grid.iter().map(|stack| stack.count).sum::<u32>();
 
         // The client closes the player inventory window: SB 18 with container id 0.
         assert_eq!(
@@ -14412,8 +14447,99 @@ mod tests {
         assert_eq!(
             world.inventories.get(&key).unwrap().total_items(),
             before,
-            "the cursor stack must be back in the inventory"
+            "cursor and crafting input must be back in the inventory"
         );
+        assert!(world.craft_state(key).grid.iter().all(|stack| stack.is_empty()));
+        assert!(world.craft_state(key).result.is_empty(), "derived result is cleared, not returned");
+        let count = |item| (0..crate::inventory::SLOT_COUNT)
+            .map(|slot| world.inventories.get(&key).unwrap().slot(slot))
+            .filter(|stack| stack.item == Some(item))
+            .map(|stack| stack.count)
+            .sum::<u32>();
+        assert_eq!(count(oak_log), 1);
+        assert_eq!(count(oak_planks), 0, "closing the player menu cannot duplicate the result");
+    }
+
+    #[test]
+    fn closing_full_player_menu_drops_overflow_marks_dirty_and_replay_does_not_duplicate() {
+        let key = 123u64;
+        let mut world = BlockWorld::new(9502);
+        world.join_inventory(key);
+        let stone = pm_item("stone");
+        for slot in 0..crate::inventory::SLOT_COUNT {
+            world.inventories.get_mut(&key).unwrap()
+                .set_slot(slot, crate::inventory::Stack::of(stone, 64));
+        }
+        let log = pm_item("oak_log");
+        world.crafting.entry(key).or_default().set_slot(
+            crate::crafting::GRID_MENU_FIRST,
+            crate::inventory::Stack::of(log, 2),
+        );
+        world.crafting.entry(key).or_default().carried = crate::inventory::Stack::of(stone, 1);
+        world.inventories.get_mut(&key).unwrap().dirty = false;
+
+        assert_eq!(world.close_player_window(key), 1, "cursor is returned once");
+        assert!(world.craft_state(key).grid.iter().all(|stack| stack.is_empty()));
+        assert!(world.craft_state(key).result.is_empty(), "derived result is cleared");
+        assert!(world.craft_state(key).carried.is_empty());
+        assert!(world.inventories[&key].dirty,
+            "overflow drops still require a container-0 snapshot to clear client crafting slots");
+        assert_eq!(world.dropped_items.values().map(|drop| drop.stack.count).sum::<u32>(), 3);
+        assert_eq!(world.dropped_items.values()
+            .filter(|drop| drop.stack.item == Some(pm_item("oak_planks")))
+            .map(|drop| drop.stack.count).sum::<u32>(), 0,
+            "the derived result is not returned or dropped as a second copy");
+
+        world.close_player_window(key);
+        assert_eq!(world.dropped_items.values().map(|drop| drop.stack.count).sum::<u32>(), 3,
+            "replayed close cannot return the same cursor or grid again");
+        let snapshot = world.player_menu_content_payload(key);
+        assert!(!snapshot.is_empty());
+        assert!(!world.inventories[&key].dirty, "the authoritative full snapshot consumes dirty state");
+        assert!(world.craft_state(key).grid.iter().all(|stack| stack.is_empty()));
+    }
+
+    #[test]
+    fn remote_menu_open_and_close_preserve_each_players_hidden_inventory_menu_grid() {
+        let mut world = BlockWorld::new(42);
+        let first = 7u64;
+        let second = 8u64;
+        let villager = 1001;
+        world.villager_professions.insert(villager, "fletcher");
+        world.join_inventory(first);
+        world.join_inventory(second);
+        let log = pm_item("oak_log");
+        world.crafting.entry(first).or_default().set_slot(
+            crate::crafting::GRID_MENU_FIRST,
+            crate::inventory::Stack::of(log, 2),
+        );
+        world.crafting.entry(second).or_default().set_slot(
+            crate::crafting::GRID_MENU_FIRST,
+            crate::inventory::Stack::of(log, 3),
+        );
+
+        // Native ServerPlayer.openMenu retains the always-owned InventoryMenu
+        // when opening a remote menu; its grid is removed only when container 0
+        // itself closes or the player session ends.
+        world.open_container(second, (4, 64, 4), crate::containers::MenuKind::Chest);
+        world.open_merchant_menu(first, villager);
+        assert_eq!(world.craft_state(first).grid[0].count, 2);
+        assert_eq!(world.craft_state(second).grid[0].count, 3);
+
+        world.close_container(first).expect("merchant window closes");
+        assert_eq!(world.craft_state(first).grid[0].count, 2,
+            "closing a remote menu does not remove the underlying InventoryMenu");
+        assert_eq!(world.craft_state(second).grid[0].count, 3,
+            "one player's menu lifecycle cannot return another player's ingredients");
+
+        world.close_player_window(first);
+        assert!(world.craft_state(first).grid.iter().all(|stack| stack.is_empty()));
+        assert_eq!(world.craft_state(second).grid[0].count, 3,
+            "closing container 0 returns only its owner's grid");
+        world.close_container(second).expect("chest window closes");
+        assert_eq!(world.craft_state(second).grid[0].count, 3);
+        world.close_player_window(second);
+        assert!(world.craft_state(second).grid.iter().all(|stack| stack.is_empty()));
     }
 
     /// R03.1: a drag in progress must not survive a window close.  Opening the same
@@ -23033,6 +23159,130 @@ mod player_session_admission_tests {
         world.recipe_unlock_advancement_progress.entry(key).or_default()
             .insert("minecraft:recipes/building_blocks/stone".into(), 1_700_000_000_000);
         assert!(root.exists());
+    }
+
+    #[test]
+    fn player_menu_grid_inputs_are_returned_before_snapshot_and_cold_reopen() {
+        let dir = player_save_test_dir("player_grid_disconnect");
+        let uuid = [0xD1; 16];
+        let key = 0xD15C_1000;
+        let token = 801;
+        let mut world = BlockWorld::with_storage(42, &dir);
+        committed_test_player(&mut world, &dir, key, token, uuid, "GridDisconnect");
+        let oak_log = crate::items::item_registry().id_of("oak_log").unwrap() as u32;
+        let oak_planks = crate::items::item_registry().id_of("oak_planks").unwrap() as u32;
+        world.crafting.get_mut(&key).unwrap().set_slot(
+            crate::crafting::GRID_MENU_FIRST,
+            crate::inventory::Stack::of(oak_log, 1),
+        );
+        assert_eq!(world.craft_state(key).result.item, Some(oak_planks),
+            "precondition: the input has a derived result that must not be returned");
+
+        let cleanup = world.leave_player_session(key, token, true).expect("owning disconnect");
+        assert!(cleanup.save_error.is_none());
+        assert!(!world.crafting.contains_key(&key), "session runtime is removed after snapshot");
+        drop(world);
+
+        let mut storage = crate::storage::WorldStorage::open(&dir);
+        let saved = storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
+        assert_eq!(saved.inventory.total_items(), 15,
+            "cursor and one ingredient are merged into the existing 14 inventory items");
+        let count = |item| (0..crate::inventory::SLOT_COUNT)
+            .map(|slot| saved.inventory.slot(slot))
+            .filter(|stack| stack.item == Some(item))
+            .map(|stack| stack.count)
+            .sum::<u32>();
+        assert_eq!(count(oak_log), 1, "the ingredient is returned");
+        assert_eq!(count(oak_planks), 0, "the derived crafting result is never duplicated");
+        drop(storage);
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn full_inventory_grid_overflow_survives_failed_save_retry_and_stale_disconnect() {
+        let dir = player_save_test_dir("player_grid_full_retry");
+        let uuid = [0xD2; 16];
+        let key = 0xD15C_1001;
+        let token = 802;
+        let name = "GridFullRetry";
+        let mut world = BlockWorld::with_storage(42, &dir);
+        committed_test_player(&mut world, &dir, key, token, uuid, name);
+        let diamond = crate::items::item_registry().id_of("diamond").unwrap() as u32;
+        for slot in 0..crate::inventory::SLOT_COUNT {
+            world.inventories.get_mut(&key).unwrap()
+                .set_slot(slot, crate::inventory::Stack::of(diamond, 64));
+        }
+        let input_names = ["oak_log", "dirt", "sand", "gravel"];
+        let input_ids: Vec<u32> = input_names.iter()
+            .map(|name| crate::items::item_registry().id_of(name).unwrap() as u32)
+            .collect();
+        for (index, item) in input_ids.iter().copied().enumerate() {
+            world.crafting.get_mut(&key).unwrap().set_slot(
+                crate::crafting::GRID_MENU_FIRST + index as i16,
+                crate::inventory::Stack::of(item, index as u32 + 2),
+            );
+        }
+        let overflow_count = 5 + (2..=5).sum::<u32>();
+        block_player_save_parent(&dir, "playerdata");
+
+        let cleanup = world.leave_player_session(key, token, true).expect("owning disconnect");
+        assert!(cleanup.save_error.is_some(), "injected playerdata failure is visible");
+        assert_eq!(world.pending_uuid_player_saves[&uuid].stored.inventory.total_items(),
+            64 * crate::inventory::SLOT_COUNT as u32,
+            "the detached UUID snapshot contains the still-full inventory");
+        let dropped_count = |world: &BlockWorld| world.dropped_items.values()
+            .map(|drop| drop.stack.count).sum::<u32>();
+        assert_eq!(dropped_count(&world), overflow_count,
+            "cursor and every grid ingredient overflow become persistent world drops");
+        assert!(world.leave_player_session(key, token, true).is_none(),
+            "repeating the departed token cannot duplicate its drops or snapshot");
+        assert_eq!(dropped_count(&world), overflow_count);
+        assert!(world.save_world().is_err(), "failed UUID write keeps shutdown save retryable");
+        assert_eq!(dropped_count(&world), overflow_count, "failed save retains drops in RAM");
+
+        remove_player_save_parent_blocker(&dir, "playerdata");
+        world.save_world().expect("retry flushes UUID snapshot and dropped-item sidecar");
+
+        // A new session may reuse the runtime key after the old one is detached;
+        // the old token must not close or snapshot the replacement's menu.
+        let replacement_uuid = [0xD3; 16];
+        let replacement_token = token + 1;
+        let prepared = world.prepare_player_session_state(replacement_uuid, "GridReplacement").unwrap();
+        world.commit_player_session_state(key, replacement_token, "GridReplacement", replacement_uuid, prepared).unwrap();
+        world.join_player_entity(key);
+        world.set_player_pos(key, (8.5, 71.0, -3.5));
+        let replacement_item = crate::items::item_registry().id_of("emerald").unwrap() as u32;
+        world.crafting.entry(key).or_default().set_slot(
+            crate::crafting::GRID_MENU_FIRST,
+            crate::inventory::Stack::of(replacement_item, 1),
+        );
+        let drops_before_stale = dropped_count(&world);
+        assert!(world.leave_player_session(key, token, true).is_none(),
+            "a stale disconnect token cannot clear the replacement session");
+        assert_eq!(world.player_session_tokens.get(&key), Some(&replacement_token));
+        assert_eq!(world.craft_state(key).grid[0].item, Some(replacement_item));
+        assert_eq!(dropped_count(&world), drops_before_stale);
+        assert!(world.leave_player_session(key, replacement_token, true).unwrap().save_error.is_none());
+        world.save_world().expect("save replacement after stale-token check");
+        drop(world);
+
+        let mut reopened = BlockWorld::with_storage(42, &dir);
+        assert_eq!(dropped_count(&reopened), overflow_count,
+            "cold reopen restores each overflow drop after retry");
+        let mut storage = crate::storage::WorldStorage::open(&dir);
+        let saved = storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
+        assert_eq!(saved.inventory.total_items(), 64 * crate::inventory::SLOT_COUNT as u32);
+        let replacement = storage.load_player_uuid_checked(&replacement_uuid).unwrap().unwrap();
+        assert_eq!(replacement.inventory.total_items(), 1,
+            "replacement input is returned through its owning token cleanup");
+        assert_eq!(replacement.inventory.slot(0).item, Some(replacement_item));
+        drop(storage);
+        drop(reopened);
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]

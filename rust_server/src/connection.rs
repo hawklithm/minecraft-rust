@@ -4274,25 +4274,15 @@ async fn configuration_stage(
             // E67: serverbound `container_close` (SB 18) = `[CONTAINER_ID]`.
             Ok(Ok(Some((SB_CONTAINER_CLOSE, payload)))) if game_entered => {
                 let container_id = payload.first().copied().unwrap_or(0) as u32;
-                let closed = {
+                {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    // R03.1: container id 0 is the **player inventory** (`InventoryMenu`),
-                    // which is not in `world.menus` — `open_menu` would return `None` and
-                    // the cursor would be stranded until disconnect.  Closing it must
-                    // return the cursor like any other window.
-                    if container_id == crate::inventory::PLAYER_CONTAINER_ID {
-                        world.close_player_window(player_key);
-                        None
-                    } else if world.open_menu(player_key).map(|m| m.container_id) == Some(container_id) {
-                        world.close_container(player_key)
-                    } else {
-                        None
-                    }
-                };
-                if closed.is_some() {
-                    let _ = conn.write_packet_plain(CB_CONTAINER_CLOSE, &[container_id as u8]).await;
-                    sync_inventory(conn, &state, player_key).await;
+                    close_current_menu(&mut world, player_key, container_id);
                 }
+                // Native handles this packet by closing the current menu without
+                // inspecting its container id or echoing a clientbound close.
+                // Once the active remote menu is gone, the container-0 snapshot
+                // can safely clear returned player-menu inputs/cursor.
+                sync_inventory(conn, &state, player_key).await;
             }
             // E92 (G1.6): serverbound `client_information` (SB 14). A vanilla
             // client sends this right after login; keep the decoded settings
@@ -6181,23 +6171,118 @@ async fn sync_inventory(
 ) {
     let payload = {
         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        let dirty = world
-            .inventories
-            .get(&player_key)
-            .map(|inv| inv.dirty)
-            .unwrap_or(false);
-        if dirty {
-            // R02: container 0 is the player inventory menu, so the full sync
-            // must carry the real 2×2 crafting grid/result and the server
-            // cursor. `PlayerInventory::menu_stacks` alone would blank the grid
-            // and clear the client's cursor stack.
-            Some(world.player_menu_content_payload(player_key))
-        } else {
-            None
-        }
+        player_menu_sync_payload(&mut world, player_key)
     };
     if let Some(payload) = payload {
         let _ = conn.write_packet_plain(CB_CONTAINER_SET_CONTENT, &payload).await;
+    }
+}
+
+fn player_menu_sync_payload(
+    world: &mut crate::block_interaction::BlockWorld,
+    player_key: u64,
+) -> Option<Vec<u8>> {
+    // A remote menu is the client's active container. Keep container-0
+    // dirtiness pending until that menu closes; a mismatched content packet
+    // may be ignored by the client and would otherwise consume the dirty bit.
+    let remote_menu_open = world.open_menu(player_key).is_some();
+    let dirty = world.inventories.get(&player_key)
+        .map(|inventory| inventory.dirty)
+        .unwrap_or(false);
+    if dirty && !remote_menu_open {
+        Some(world.player_menu_content_payload(player_key))
+    } else {
+        None
+    }
+}
+
+fn close_current_menu(
+    world: &mut crate::block_interaction::BlockWorld,
+    player_key: u64,
+    _packet_container_id: u32,
+) {
+    if world.open_menu(player_key).is_some() {
+        // Native doCloseContainer removes only the active remote menu. The
+        // hidden InventoryMenu and its 2x2 grid remain owned by the player.
+        world.close_container(player_key);
+    } else {
+        // When InventoryMenu itself is active, its removed() returns the grid
+        // and cursor. Ignore the packet id just as Native does.
+        world.close_player_window(player_key);
+    }
+}
+
+#[cfg(test)]
+mod player_menu_sync_tests {
+    use super::*;
+
+    #[test]
+    fn dirty_player_menu_sync_waits_for_remote_window_to_close() {
+        let key = 0x510C;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.join_inventory(key);
+        world.inventories.get_mut(&key).unwrap().dirty = true;
+        world.open_container(key, (0, 64, 0), crate::containers::MenuKind::Chest);
+
+        assert!(player_menu_sync_payload(&mut world, key).is_none());
+        assert!(world.inventories[&key].dirty,
+            "remote window must not consume a pending container-0 snapshot");
+
+        world.close_container(key).expect("remote window closes");
+        let payload = player_menu_sync_payload(&mut world, key).expect("container-0 sync is now deliverable");
+        assert_eq!(payload.first().copied(), Some(0), "full snapshot targets container 0");
+        assert!(!world.inventories[&key].dirty);
+    }
+
+    #[test]
+    fn container_close_uses_current_menu_and_stale_ids_preserve_item_ownership() {
+        let key = 0x510D;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.join_inventory(key);
+        let stone = crate::block_interaction::item_id_of("stone").unwrap() as u32;
+        let diamond = crate::block_interaction::item_id_of("diamond").unwrap() as u32;
+        let log = crate::block_interaction::item_id_of("oak_log").unwrap() as u32;
+        let planks = crate::block_interaction::item_id_of("oak_planks").unwrap() as u32;
+        for slot in 0..crate::inventory::SLOT_COUNT {
+            world.inventories.get_mut(&key).unwrap()
+                .set_slot(slot, crate::inventory::Stack::of(diamond, 64));
+        }
+        world.inventories.get_mut(&key).unwrap().dirty = false;
+        world.crafting.entry(key).or_default().set_slot(
+            crate::crafting::GRID_MENU_FIRST,
+            crate::inventory::Stack::of(log, 2),
+        );
+        world.crafting.entry(key).or_default().carried = crate::inventory::Stack::of(stone, 1);
+
+        world.open_container(key, (0, 64, 0), crate::containers::MenuKind::Chest);
+        world.menus.get_mut(&key).unwrap().carried = crate::inventory::Stack::of(stone, 3);
+
+        // An id-0 close arrives while a remote menu is active. Native closes the
+        // current remote menu and does not drain the hidden InventoryMenu.
+        close_current_menu(&mut world, key, crate::inventory::PLAYER_CONTAINER_ID);
+        assert!(world.open_menu(key).is_none());
+        assert_eq!(world.craft_state(key).grid[0], crate::inventory::Stack::of(log, 2));
+        assert_eq!(world.craft_state(key).carried, crate::inventory::Stack::of(stone, 1));
+        assert_eq!(world.dropped_items.values().map(|drop| drop.stack.count).sum::<u32>(), 3,
+            "only the active remote cursor overflows on this close");
+
+        // A stale remote id now closes the actual current player menu, matching
+        // Native's id-independent doCloseContainer call. A replay sees empty
+        // inputs and cannot duplicate them.
+        close_current_menu(&mut world, key, 77);
+        assert!(world.craft_state(key).grid.iter().all(|stack| stack.is_empty()));
+        assert!(world.craft_state(key).carried.is_empty());
+        assert_eq!(world.dropped_items.values().map(|drop| drop.stack.count).sum::<u32>(), 6);
+        assert_eq!(world.dropped_items.values()
+            .filter(|drop| drop.stack.item == Some(planks))
+            .map(|drop| drop.stack.count).sum::<u32>(), 0,
+            "the derived crafting result is not returned as extra items");
+
+        close_current_menu(&mut world, key, crate::inventory::PLAYER_CONTAINER_ID);
+        assert_eq!(world.dropped_items.values().map(|drop| drop.stack.count).sum::<u32>(), 6,
+            "replayed close cannot duplicate the remote cursor, player cursor, or grid");
+        assert!(world.inventories[&key].dirty,
+            "the player-menu clear remains eligible for a full inventory sync");
     }
 }
 
