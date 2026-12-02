@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::watch,
+    sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
 };
 
@@ -64,6 +64,7 @@ pub enum LocalServerError {
     Io(std::io::Error),
     Initialization(String),
     Task(String),
+    ForcedWithoutSaving,
 }
 
 impl fmt::Display for LocalServerError {
@@ -74,6 +75,7 @@ impl fmt::Display for LocalServerError {
             Self::Io(error) => write!(f, "local server I/O: {error}"),
             Self::Initialization(message) => write!(f, "local world initialization: {message}"),
             Self::Task(message) => write!(f, "local server task: {message}"),
+            Self::ForcedWithoutSaving => write!(f, "local server was explicitly stopped without saving; pending world changes may be lost"),
         }
     }
 }
@@ -90,8 +92,31 @@ impl From<std::io::Error> for LocalServerError {
 
 pub struct LocalServerHandle {
     address: SocketAddr,
-    shutdown: Option<watch::Sender<bool>>,
+    commands: mpsc::UnboundedSender<LocalServerCommand>,
+    events: mpsc::UnboundedReceiver<LocalServerEvent>,
     task: Option<JoinHandle<Result<(), LocalServerError>>>,
+    shutdown_started: bool,
+    retry_available: bool,
+    #[cfg(test)]
+    test_save_failures: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_state: Option<Arc<ServerState>>,
+}
+
+#[derive(Debug)]
+enum LocalServerCommand {
+    BeginShutdown,
+    RetrySave,
+    ForceStop,
+}
+
+/// A failed attempt is nonterminal: the handle still owns the same runner,
+/// world state, pending player snapshots, and OS lock and may retry its save.
+#[derive(Debug)]
+pub enum LocalServerEvent {
+    ShutdownAttemptFailed { attempt: u64, error: String },
+    Stopped(Result<(), LocalServerError>),
+    StoppedWithoutSaving,
 }
 
 impl LocalServerHandle {
@@ -211,28 +236,149 @@ impl LocalServerHandle {
 
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let address = listener.local_addr()?;
-        let (shutdown, receiver) = watch::channel(false);
-        let task = tokio::spawn(run_local_server(listener, state, receiver));
-        Ok(Self { address, shutdown: Some(shutdown), task: Some(task) })
+        let (shutdown, _receiver) = watch::channel(false);
+        let (commands, command_receiver) = mpsc::unbounded_channel();
+        let (event_sender, events) = mpsc::unbounded_channel();
+        #[cfg(test)]
+        let test_save_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let task_save_failures = test_save_failures.clone();
+        #[cfg(test)]
+        let test_state = Some(state.clone());
+        #[cfg(not(test))]
+        let task_save_failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn(run_local_server(
+            listener, state, shutdown, command_receiver, event_sender, task_save_failures,
+        ));
+        Ok(Self {
+            address,
+            commands,
+            events,
+            task: Some(task),
+            shutdown_started: false,
+            retry_available: false,
+            #[cfg(test)]
+            test_save_failures,
+            #[cfg(test)]
+            test_state,
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr { self.address }
 
-    pub async fn shutdown(mut self) -> Result<(), LocalServerError> {
-        self.request_shutdown();
-        let task = self.task.take().expect("runtime task is owned until shutdown");
-        task.await.map_err(|error| LocalServerError::Task(error.to_string()))?
+    /// Begin quiescing without consuming the handle. A save failure is
+    /// returned as a retryable event and leaves this handle usable. Calling
+    /// this again after that event explicitly starts the next save attempt.
+    pub async fn shutdown_attempt(&mut self) -> LocalServerEvent {
+        if self.retry_available {
+            if let Err(error) = self.retry_shutdown() {
+                return LocalServerEvent::Stopped(Err(error));
+            }
+        } else if let Err(error) = self.request_shutdown() {
+            return LocalServerEvent::Stopped(Err(error));
+        }
+        self.next_event().await
     }
 
-    fn request_shutdown(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            shutdown.send_replace(true);
+    /// Idempotently stop accepting and ticking, then drain owned connections.
+    pub fn request_shutdown(&mut self) -> Result<(), LocalServerError> {
+        if self.shutdown_started {
+            return Ok(());
         }
+        self.commands.send(LocalServerCommand::BeginShutdown)
+            .map_err(|_| LocalServerError::Task("local server runner has already stopped".into()))?;
+        self.shutdown_started = true;
+        Ok(())
+    }
+
+    /// Request one serialized retry after a nonterminal failed save event.
+    pub fn retry_shutdown(&mut self) -> Result<(), LocalServerError> {
+        if !self.retry_available {
+            return Err(LocalServerError::Task("no failed shutdown save is awaiting retry".into()));
+        }
+        self.commands.send(LocalServerCommand::RetrySave)
+            .map_err(|_| LocalServerError::Task("local server runner has already stopped".into()))?;
+        self.retry_available = false;
+        Ok(())
+    }
+
+    /// Explicitly abandon the quiesced runner without another save attempt.
+    /// Callers must gate this behind a separate destructive confirmation.
+    pub fn force_stop(&mut self) -> Result<(), LocalServerError> {
+        if !self.retry_available {
+            return Err(LocalServerError::Task("force stop is only available after a failed shutdown save".into()));
+        }
+        self.commands.send(LocalServerCommand::ForceStop)
+            .map_err(|_| LocalServerError::Task("local server runner has already stopped".into()))?;
+        self.retry_available = false;
+        Ok(())
+    }
+
+    /// Wait for the next save-failure or terminal runner event. Only terminal
+    /// events join/take the runner task.
+    pub async fn next_event(&mut self) -> LocalServerEvent {
+        let mut events_open = true;
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => {
+                    self.retry_available = true;
+                    return event;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => events_open = false,
+                Err(mpsc::error::TryRecvError::Empty) => {}
+            }
+            let Some(task) = self.task.as_mut() else {
+                return LocalServerEvent::Stopped(Err(LocalServerError::Task("local server runner was already joined".into())));
+            };
+            enum Wake {
+                Event(Option<LocalServerEvent>),
+                Joined(Result<Result<(), LocalServerError>, tokio::task::JoinError>),
+            }
+            let wake = tokio::select! {
+                event = self.events.recv(), if events_open => Wake::Event(event),
+                joined = task => Wake::Joined(joined),
+            };
+            match wake {
+                Wake::Event(Some(event)) => {
+                    self.retry_available = true;
+                    return event;
+                }
+                Wake::Event(None) => events_open = false,
+                Wake::Joined(joined) => {
+                    self.task.take();
+                    self.retry_available = false;
+                    #[cfg(test)]
+                    { self.test_state.take(); }
+                    let result = match joined {
+                        Ok(result) => result,
+                        Err(error) => Err(LocalServerError::Task(error.to_string())),
+                    };
+                    if matches!(&result, Err(LocalServerError::ForcedWithoutSaving)) {
+                        return LocalServerEvent::StoppedWithoutSaving;
+                    }
+                    return LocalServerEvent::Stopped(result);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn inject_save_failures(&self, count: usize) {
+        self.test_save_failures.store(count, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 impl Drop for LocalServerHandle {
-    fn drop(&mut self) { self.request_shutdown(); }
+    fn drop(&mut self) {
+        if self.task.is_some() {
+            // Best effort only: start quiescing and queue one additional save
+            // attempt if the first one fails. Never force-stop on Drop.
+            if !self.shutdown_started {
+                let _ = self.commands.send(LocalServerCommand::BeginShutdown);
+            }
+            let _ = self.commands.send(LocalServerCommand::RetrySave);
+        }
+    }
 }
 
 pub(crate) fn canonical_world_path(path: &Path) -> Result<PathBuf, LocalServerError> {
@@ -293,6 +439,17 @@ mod tests {
             world_dir, "Requested Name".into(), "8675309".into(),
             GameMode::Survival, Difficulty::Easy, false, true, false,
         )
+    }
+
+    async fn shutdown_succeeds(server: &mut LocalServerHandle) {
+        match server.shutdown_attempt().await {
+            LocalServerEvent::Stopped(Ok(())) => {}
+            LocalServerEvent::Stopped(Err(error)) => panic!("local shutdown failed: {error}"),
+            LocalServerEvent::StoppedWithoutSaving => panic!("unexpected forced stop without save"),
+            LocalServerEvent::ShutdownAttemptFailed { attempt, error } => {
+                panic!("unexpected retryable shutdown failure at attempt {attempt}: {error}")
+            }
+        }
     }
 
     #[test]
@@ -419,7 +576,7 @@ mod tests {
     #[tokio::test]
     async fn new_hardcore_world_persists_consistent_native_settings() {
         let world_dir = temp_world("hardcore");
-        let server = LocalServerHandle::start(LocalWorldConfig::new(
+        let mut server = LocalServerHandle::start(LocalWorldConfig::new(
             world_dir.clone(), "Hardcore Test".into(), "1234".into(),
             GameMode::Creative, Difficulty::Easy, true, true, false,
         )).await.unwrap();
@@ -427,7 +584,7 @@ mod tests {
             LocalServerHandle::start(config(world_dir.clone())).await,
             Err(LocalServerError::WorldAlreadyRunning(_)),
         ));
-        server.shutdown().await.unwrap();
+        shutdown_succeeds(&mut server).await;
         let level = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
         assert_eq!(level.level_name, "Hardcore Test");
         assert_eq!(level.game_type, GameMode::Survival.id());
@@ -436,8 +593,8 @@ mod tests {
         assert!(!level.allow_commands);
         assert!(level.difficulty_locked);
 
-        let reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
-        reopened.shutdown().await.unwrap();
+        let mut reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        shutdown_succeeds(&mut reopened).await;
         let cold = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
         assert_eq!(cold.level_name, "Hardcore Test");
         assert_eq!(cold.game_type, GameMode::Survival.id());
@@ -451,11 +608,11 @@ mod tests {
     #[tokio::test]
     async fn fresh_flat_hardcore_settings_are_written_before_the_second_open() {
         let world_dir = temp_world("flat_hardcore");
-        let server = LocalServerHandle::start(LocalWorldConfig::new(
+        let mut server = LocalServerHandle::start(LocalWorldConfig::new(
             world_dir.clone(), "Flat Hardcore".into(), "55".into(),
             GameMode::Creative, Difficulty::Easy, true, true, false,
         ).with_world_preset(crate::world_gen_saved_data::WorldPreset::Flat)).await.unwrap();
-        server.shutdown().await.unwrap();
+        shutdown_succeeds(&mut server).await;
         let level = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
         assert_eq!(level.level_name, "Flat Hardcore");
         assert_eq!(level.game_type, GameMode::Survival.id());
@@ -465,8 +622,8 @@ mod tests {
         assert!(level.difficulty_locked);
         assert_eq!((level.shared_spawn.x, level.shared_spawn.y, level.shared_spawn.z), (8, -60, 8));
 
-        let reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
-        reopened.shutdown().await.unwrap();
+        let mut reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        shutdown_succeeds(&mut reopened).await;
         let cold = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
         assert_eq!(cold.level_name, "Flat Hardcore");
         assert_eq!(cold.game_type, GameMode::Survival.id());
@@ -483,8 +640,8 @@ mod tests {
         let world_dir = temp_world("flat_create_reopen");
         let mut flat = config(world_dir.clone());
         flat.world_preset = WorldPreset::Flat;
-        let server = LocalServerHandle::start(flat).await.unwrap();
-        server.shutdown().await.unwrap();
+        let mut server = LocalServerHandle::start(flat).await.unwrap();
+        shutdown_succeeds(&mut server).await;
         let sidecar = crate::world_gen_saved_data::sidecar_path(&world_dir);
         let saved = crate::world_gen_saved_data::WorldGenSavedData::read(&sidecar).unwrap();
         assert_eq!(saved.seed(), 8675309);
@@ -493,8 +650,8 @@ mod tests {
             crate::terrain::DimensionProfile::FLAT,
         );
 
-        let reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
-        reopened.shutdown().await.unwrap();
+        let mut reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        shutdown_succeeds(&mut reopened).await;
         assert_eq!(
             crate::world_gen_saved_data::WorldGenSavedData::read(&sidecar).unwrap().root(),
             saved.root(),
@@ -524,8 +681,8 @@ mod tests {
         storage.save_level().unwrap();
         drop(storage);
 
-        let server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
-        server.shutdown().await.unwrap();
+        let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        shutdown_succeeds(&mut server).await;
         let reopened = WorldStorage::read_level_checked(&world_dir).unwrap().unwrap();
         assert_eq!(reopened.level_name, "Saved Name");
         assert_eq!(reopened.game_type, GameMode::Creative.id());
@@ -559,7 +716,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_joins_with_an_idle_socket() {
         let world_dir = temp_world("idle_socket_shutdown");
-        let server = tokio::time::timeout(
+        let mut server = tokio::time::timeout(
             Duration::from_secs(30),
             LocalServerHandle::start(config(world_dir.clone())),
         ).await.expect("local server startup timed out").unwrap();
@@ -570,8 +727,8 @@ mod tests {
 
         // Let the accept loop register the connection before exercising shutdown.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        tokio::time::timeout(Duration::from_secs(10), server.shutdown())
-            .await.expect("shutdown did not join the idle connection").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), shutdown_succeeds(&mut server))
+            .await.expect("shutdown did not join the idle connection");
         let mut buffer = [0; 1];
         assert_eq!(tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buffer))
             .await.expect("idle socket was not closed after shutdown").unwrap(), 0);
@@ -581,7 +738,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_joins_with_a_half_handshake_socket() {
         let world_dir = temp_world("half_handshake_shutdown");
-        let server = tokio::time::timeout(
+        let mut server = tokio::time::timeout(
             Duration::from_secs(30),
             LocalServerHandle::start(config(world_dir.clone())),
         ).await.expect("local server startup timed out").unwrap();
@@ -594,19 +751,144 @@ mod tests {
 
         // Let the accept loop register the connection and begin reading its frame.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        tokio::time::timeout(Duration::from_secs(10), server.shutdown())
-            .await.expect("shutdown did not join the half-handshake connection").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), shutdown_succeeds(&mut server))
+            .await.expect("shutdown did not join the half-handshake connection");
         let mut buffer = [0; 1];
         assert_eq!(tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buffer))
             .await.expect("half-handshake socket was not closed after shutdown").unwrap(), 0);
         std::fs::remove_dir_all(&world_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_shutdown_save_retains_lock_and_dirty_world_for_retry() {
+        let world_dir = temp_world("retryable_shutdown");
+        let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        let pos = (8, 300, 8);
+        {
+            let state = server.test_state.as_ref().expect("test runner state");
+            let mut worlds = state.world.lock().unwrap_or_else(|error| error.into_inner());
+            assert!(worlds.legacy_overworld_mut().set_block(pos, crate::worldgen::STONE));
+        }
+        server.inject_save_failures(1);
+
+        match server.shutdown_attempt().await {
+            LocalServerEvent::ShutdownAttemptFailed { attempt, error } => {
+                assert_eq!(attempt, 1);
+                assert!(error.contains("injected transient save I/O failure"));
+            }
+            event => panic!("expected nonterminal save failure, got {event:?}"),
+        }
+        assert!(matches!(
+            LocalServerHandle::start(config(world_dir.clone())).await,
+            Err(LocalServerError::WorldAlreadyRunning(_)),
+        ), "the failed runner must retain the canonical world lock");
+        assert_eq!(
+            server.test_state.as_ref().unwrap().world.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .legacy_overworld().block(pos),
+            Some(crate::worldgen::STONE),
+            "the unsaved in-memory edit remains owned by the parked runner",
+        );
+
+        assert!(matches!(server.shutdown_attempt().await, LocalServerEvent::Stopped(Ok(()))),
+            "repeating shutdown_attempt after a retryable failure starts the next save instead of waiting forever");
+
+        let mut storage = WorldStorage::try_open_with_seed(&world_dir, 8675309).unwrap();
+        let cold = storage.load_chunk_checked(0, 0).unwrap().expect("saved spawn chunk");
+        assert_eq!(cold.block_at(pos.0 as usize, pos.1, pos.2 as usize), crate::worldgen::STONE);
+        drop(storage);
+
+        // A fresh server can now acquire the lock and cold-load the committed edit.
+        let mut reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        {
+            let state = reopened.test_state.as_ref().unwrap();
+            let mut worlds = state.world.lock().unwrap_or_else(|error| error.into_inner());
+            assert_eq!(worlds.legacy_overworld_mut().block(pos), Some(crate::worldgen::STONE));
+        }
+        shutdown_succeeds(&mut reopened).await;
+        remove_temp_world_safely(&world_dir);
+    }
+
+    #[tokio::test]
+    async fn dropped_local_handle_retries_failed_saves_until_repair_and_cold_reopen() {
+        let world_dir = temp_world("dropped_handle_retry");
+        let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        let pos = (8, 300, 8);
+        let drop_stack = crate::inventory::Stack::of(
+            crate::block_interaction::item_id_of("diamond").expect("registered item") as u32,
+            3,
+        );
+        {
+            let state = server.test_state.as_ref().expect("test runner state");
+            let mut worlds = state.world.lock().unwrap_or_else(|error| error.into_inner());
+            assert!(worlds.legacy_overworld_mut().set_block(pos, crate::worldgen::STONE));
+            worlds.legacy_overworld_mut().spawn_scattered_drop(
+                (8.5, 301.0, 8.5),
+                drop_stack.clone(),
+            );
+        }
+
+        // Keep the test's original empty sidecar intact while a directory at
+        // the destination injects a persistent, real filesystem write failure.
+        let dropped_items = world_dir.join("dropped_items.dat");
+        let original_dropped_items = world_dir.join("dropped_items.before_retry_test");
+        if dropped_items.exists() {
+            std::fs::rename(&dropped_items, &original_dropped_items).unwrap();
+        }
+        std::fs::create_dir(&dropped_items).unwrap();
+        server.inject_save_failures(2);
+        let remaining_injected_failures = server.test_save_failures.clone();
+        let canonical = canonical_world_path(&world_dir).unwrap();
+        drop(server);
+
+        let failures_deadline = Instant::now() + Duration::from_secs(5);
+        while remaining_injected_failures.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            assert!(Instant::now() < failures_deadline, "drop did not drive the first two failed save attempts");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(
+            acquire_world_lock(&canonical),
+            Err(LocalServerError::WorldAlreadyRunning(_)),
+        ), "the receiver-closed retry loop must retain the world lock during repeated failures");
+
+        std::fs::remove_dir(&dropped_items).unwrap();
+        let release_deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < release_deadline, "closed-owner save retry did not succeed after filesystem repair");
+            match acquire_world_lock(&canonical) {
+                Ok(lock) => { drop(lock); break; }
+                Err(LocalServerError::WorldAlreadyRunning(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(error) => panic!("could not verify released world lock: {error}"),
+            }
+        }
+
+        let mut storage = WorldStorage::try_open_with_seed(&world_dir, 8675309).unwrap();
+        let cold = storage.load_chunk_checked(0, 0).unwrap().expect("saved spawn chunk");
+        assert_eq!(cold.block_at(pos.0 as usize, pos.1, pos.2 as usize), crate::worldgen::STONE);
+        drop(storage);
+
+        // A retry that only released the lock would still lose the in-memory
+        // entity snapshot. Reopen through the production server loader and
+        // verify the item sidecar now contains the exact pending stack.
+        let mut reopened = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        {
+            let state = reopened.test_state.as_ref().expect("reopened server state");
+            let worlds = state.world.lock().unwrap_or_else(|error| error.into_inner());
+            assert!(worlds.legacy_overworld().dropped_items.values().any(|item| item.stack == drop_stack),
+                "closed-owner retry must persist the dropped-item snapshot before releasing the world lock");
+        }
+        shutdown_succeeds(&mut reopened).await;
+        remove_temp_world_safely(&world_dir);
     }
 }
 
 async fn run_local_server(
     listener: TcpListener,
     state: Arc<ServerState>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Sender<bool>,
+    mut commands: mpsc::UnboundedReceiver<LocalServerCommand>,
+    events: mpsc::UnboundedSender<LocalServerEvent>,
+    save_failures: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<(), LocalServerError> {
     let mut connections = JoinSet::new();
     let mut task_errors = Vec::new();
@@ -618,8 +900,14 @@ async fn run_local_server(
 
     loop {
         tokio::select! {
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow_and_update() { break; }
+            command = commands.recv() => {
+                match command {
+                    Some(LocalServerCommand::BeginShutdown) | None => {
+                        shutdown.send_replace(true);
+                        break;
+                    }
+                    Some(LocalServerCommand::RetrySave | LocalServerCommand::ForceStop) => {}
+                }
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -627,10 +915,10 @@ async fn run_local_server(
                     let rate_limit = state.properties.get("rate-limit")
                         .and_then(|value| value.parse().ok()).unwrap_or(0);
                     let connection = crate::connection::GameConnection::new_with_shutdown(
-                        stream, rate_limit, shutdown.clone(),
+                        stream, rate_limit, shutdown.subscribe(),
                     );
                     let connection_state = state.clone();
-                    let connection_shutdown = shutdown.clone();
+                    let connection_shutdown = shutdown.subscribe();
                     connections.spawn(async move {
                         crate::connection::handle_connection_with_shutdown(
                             connection, connection_state, connection_shutdown,
@@ -662,6 +950,7 @@ async fn run_local_server(
     }
 
     state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+    shutdown.send_replace(true);
     drop(listener);
     while let Some(result) = connections.join_next().await {
         match result {
@@ -670,10 +959,49 @@ async fn run_local_server(
             Err(error) => task_errors.push(format!("connection task: {error}")),
         }
     }
-    state.world.lock().unwrap_or_else(|error| error.into_inner())
-        .save_world().map_err(LocalServerError::Initialization)?;
+    let mut attempt = 1u64;
+    loop {
+        let injected_failure = save_failures.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |remaining| (remaining > 0).then(|| remaining - 1),
+        ).is_ok();
+        let save_result = if injected_failure {
+            Err("injected transient save I/O failure".to_string())
+        } else {
+            state.world.lock().unwrap_or_else(|error| error.into_inner())
+                .save_world()
+        };
+        match save_result {
+            Ok(()) => break,
+            Err(error) => {
+                let _ = events.send(LocalServerEvent::ShutdownAttemptFailed { attempt, error });
+                loop {
+                    match commands.recv().await {
+                        Some(LocalServerCommand::RetrySave) => {
+                            attempt = attempt.saturating_add(1);
+                            break;
+                        }
+                        Some(LocalServerCommand::ForceStop) => {
+                            return Err(LocalServerError::ForcedWithoutSaving);
+                        }
+                        Some(LocalServerCommand::BeginShutdown) => {}
+                        None => {
+                            eprintln!("local server shutdown save failed after its handle was dropped; retaining world lock and retrying in one second");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            attempt = attempt.saturating_add(1);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !task_errors.is_empty() {
-        return Err(LocalServerError::Task(task_errors.join("; ")));
+        return Err(LocalServerError::Task(format!(
+            "shutdown save completed successfully; connection/accept errors: {}",
+            task_errors.join("; "),
+        )));
     }
     Ok(())
 }

@@ -212,6 +212,22 @@ pub fn local_world_list_widgets(width: u32, height: u32, world_count: usize, off
     widgets
 }
 
+pub fn local_shutdown_recovery_widgets(width: u32, height: u32, confirming_force: bool, force_pending: bool) -> Vec<Widget> {
+    let cx = width as f32 / 2.0;
+    let cy = height as f32 / 2.0;
+    let x = cx - 240.0;
+    let mut widgets = vec![
+        Widget::button(0, Rect { x, y: cy - 28.0, width: 480.0, height: 34.0 }),
+        Widget::button(1, Rect { x, y: cy + 18.0, width: 480.0, height: 34.0 }),
+    ];
+    if force_pending {
+        for widget in &mut widgets { widget.enabled = false; }
+    } else if !confirming_force {
+        widgets[1].enabled = true;
+    }
+    widgets
+}
+
 pub const CREATE_WORLD_WORLD_TYPE_WIDGET_ID: usize = 6;
 
 pub fn create_world_widgets(width: u32, height: u32) -> Vec<Widget> {

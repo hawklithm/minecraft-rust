@@ -1330,6 +1330,26 @@ fn activate_menu_item(hud: &mut HudState) -> (bool, bool) {
             }
             (false, false)
         }
+        (9, 0) if !hud.local_shutdown_force_pending => {
+            if hud.local_shutdown_force_confirmation {
+                hud.local_shutdown_force_confirmation = false;
+                hud.local_shutdown_force_pending = true;
+                hud.local_shutdown_force_request = true;
+                hud.local_shutdown_status = "FORCE STOP REQUESTED; WAITING FOR SERVER ACKNOWLEDGEMENT".into();
+            } else {
+                hud.local_shutdown_retry_request = true;
+                hud.local_shutdown_status = "RETRYING WORLD SAVE...".into();
+            }
+            (false, false)
+        }
+        (9, 1) if !hud.local_shutdown_force_pending => {
+            if hud.local_shutdown_force_confirmation {
+                hud.local_shutdown_force_confirmation = false;
+            } else {
+                hud.local_shutdown_force_confirmation = true;
+            }
+            (false, false)
+        }
         (7, 0) | (7, 1) => {
             hud.screen_manager.focus_next(false);
             (false, false)
@@ -1433,6 +1453,10 @@ fn widgets_for_menu(width: u32, height: u32, hud: &HudState) -> Vec<crate::rende
         crate::renderer::screens::quit_confirm_widgets(width, height)
     } else if hud.menu_page == 8 {
         crate::renderer::screens::death_widgets(width, height)
+    } else if hud.menu_page == 9 {
+        crate::renderer::screens::local_shutdown_recovery_widgets(
+            width, height, hud.local_shutdown_force_confirmation, hud.local_shutdown_force_pending,
+        )
     } else if hud.menu_page == 4 {
         crate::renderer::screens::statistics_widgets(width, height, hud.statistics.tab, hud.statistics.loading)
     } else if hud.menu_page == 2 {
@@ -2158,6 +2182,9 @@ struct PlayApp {
     local_worlds: crate::local_worlds::LocalWorlds,
     selected_owned_world: Option<crate::local_worlds::OwnedWorld>,
     integrated_server: Option<crate::integrated_server::IntegratedServerController>,
+    /// The worker ended without a terminal event; disk contents may not include
+    /// its final in-memory state, so owned-world mutations stay blocked.
+    local_server_terminal_uncertain: bool,
     local_connect_started: bool,
     local_server_start_failed: bool,
     close_after_local_shutdown: bool,
@@ -2683,6 +2710,7 @@ mod chat_pointer_tests {
 
 #[cfg(test)]
 mod menu_input_tests {
+    use super::block_local_world_mutations;
     use super::{activate_menu_item, adjust_option, apply_mouse_hotbar_binding, apply_mouse_motion, apply_movement_binding_event, clear_movement_bindings, dispatch_swap_offhand_action, hotbar_slot_for_key, hotbar_slot_for_mouse, key_action_bound, local_world_feedback_after_reload, mouse_action_bound, offhand_swap_gameplay_context, physical_binding_name, record_key_attack_action, server_world_preset, widgets_for_menu, AttackEdge};
     use crate::renderer::hud::HudState;
     use crate::renderer::options::ClientOptions;
@@ -2871,6 +2899,42 @@ mod menu_input_tests {
         activate_menu_item(&mut hud);
         assert_eq!(hud.menu_page, 5);
         assert_eq!(hud.world_delete_confirmation, None);
+    }
+
+    #[test]
+    fn owned_world_mutations_are_discarded_until_controller_terminal_is_safe() {
+        let id = "0123456789abcdef0123456789abcdef".to_string();
+        let mut hud = HudState::default();
+        hud.create_world_request = Some(crate::local_worlds::WorldSettings::default());
+        hud.start_local_world_request = Some(id.clone());
+        hud.delete_local_world_request = Some(id.clone());
+        hud.backup_local_world_request = Some(id.clone());
+        hud.recover_local_world_request = Some(id.clone());
+        hud.world_delete_confirmation = Some(0);
+
+        assert!(block_local_world_mutations(&mut hud, true, false),
+            "controller ownership blocks mutations before the first shutdown result");
+        assert_eq!(hud.local_world_feedback,
+            "LOCAL WORLD IS RUNNING OR SAVING; TRY AGAIN AFTER IT STOPS");
+        assert!(hud.create_world_request.is_none());
+        assert!(hud.start_local_world_request.is_none());
+        assert!(hud.delete_local_world_request.is_none());
+        assert!(hud.backup_local_world_request.is_none());
+        assert!(hud.recover_local_world_request.is_none());
+        assert!(hud.world_delete_confirmation.is_none());
+
+        hud.delete_local_world_request = Some(id);
+        assert!(block_local_world_mutations(&mut hud, false, true),
+            "an unknown worker terminal keeps the world fail-closed even without a live controller");
+        assert_eq!(hud.local_world_feedback,
+            "WORLD STATUS IS UNCONFIRMED; WORLD CHANGES ARE DISABLED");
+        assert!(hud.delete_local_world_request.is_none());
+        hud.local_world_feedback = "existing status".into();
+        assert!(block_local_world_mutations(&mut hud, false, true));
+        assert_eq!(hud.local_world_feedback, "existing status",
+            "a blocked idle frame does not overwrite feedback when no action was requested");
+        assert!(!block_local_world_mutations(&mut hud, false, false),
+            "a known safe terminal restores world mutations");
     }
 
     #[test]
@@ -3090,8 +3154,78 @@ mod menu_input_tests {
     }
 }
 
+/// Drop queued owned-world mutations while a local controller still owns the
+/// world or its terminal disk state is uncertain.
+fn block_local_world_mutations(
+    hud: &mut HudState,
+    controller_active: bool,
+    terminal_uncertain: bool,
+) -> bool {
+    if !controller_active && !terminal_uncertain {
+        return false;
+    }
+    let had_request = hud.create_world_request.is_some()
+        || hud.start_local_world_request.is_some()
+        || hud.delete_local_world_request.is_some()
+        || hud.backup_local_world_request.is_some()
+        || hud.recover_local_world_request.is_some()
+        || hud.world_delete_confirmation.is_some();
+    hud.create_world_request = None;
+    hud.start_local_world_request = None;
+    hud.delete_local_world_request = None;
+    hud.backup_local_world_request = None;
+    hud.recover_local_world_request = None;
+    hud.world_delete_confirmation = None;
+    if had_request {
+        hud.local_world_feedback = if terminal_uncertain {
+            "WORLD STATUS IS UNCONFIRMED; WORLD CHANGES ARE DISABLED".into()
+        } else {
+            "LOCAL WORLD IS RUNNING OR SAVING; TRY AGAIN AFTER IT STOPS".into()
+        };
+    }
+    true
+}
+
 impl PlayApp {
     fn process_local_world_ui_requests(&mut self) {
+        if self.hud.local_shutdown_attempt.is_some() {
+            block_local_world_mutations(&mut self.hud, true, self.local_server_terminal_uncertain);
+            if self.hud.local_shutdown_retry_request {
+                self.hud.local_shutdown_retry_request = false;
+                let result = self.integrated_server.as_mut()
+                    .ok_or_else(|| "local server controller is unavailable".to_string())
+                    .and_then(|server| server.retry_shutdown());
+                if let Err(error) = result {
+                    self.hud.local_shutdown_status = format!("RETRY REQUEST FAILED: {error}");
+                }
+            }
+            if self.hud.local_shutdown_force_request {
+                self.hud.local_shutdown_force_request = false;
+                let result = self.integrated_server.as_mut()
+                    .ok_or_else(|| "local server controller is unavailable".to_string())
+                    .and_then(|server| server.force_stop());
+                if let Err(error) = result {
+                    self.hud.local_shutdown_force_pending = false;
+                    self.hud.local_shutdown_status = format!("FORCE REQUEST FAILED: {error}");
+                }
+            }
+            if let Some(ws) = self.state.as_ref() {
+                let (width, height) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
+                self.hud.screen_manager.set_widgets(widgets_for_menu(width, height, &self.hud));
+            }
+            return;
+        }
+        if block_local_world_mutations(
+            &mut self.hud,
+            self.integrated_server.is_some(),
+            self.local_server_terminal_uncertain,
+        ) {
+            if let Some(ws) = self.state.as_ref() {
+                let (width, height) = (ws.swapchain.extent.width, ws.swapchain.extent.height);
+                self.hud.screen_manager.set_widgets(widgets_for_menu(width, height, &self.hud));
+            }
+            return;
+        }
         if self.hud.reload_local_worlds {
             self.hud.reload_local_worlds = false;
             match self.local_worlds.list() {
@@ -3157,6 +3291,9 @@ impl PlayApp {
                         Ok(server) => {
                             self.selected_owned_world = Some(world);
                             self.integrated_server = Some(server);
+                            // A start and another mutation can be queued in the
+                            // same frame; discard the remainder before it runs.
+                            block_local_world_mutations(&mut self.hud, true, false);
                             self.local_connect_started = false;
                             self.local_server_start_failed = false;
                             self.hud.local_world_feedback = "STARTING LOCAL WORLD...".into();
@@ -3208,7 +3345,7 @@ impl PlayApp {
     }
 
     fn poll_integrated_server(&mut self, elwt: &ActiveEventLoop) {
-        if self.integrated_server.is_none() { return; }
+        if self.integrated_server.is_none() || self.local_server_terminal_uncertain { return; }
         loop {
             let event = self.integrated_server.as_mut().expect("checked above").try_event();
             match event {
@@ -3228,17 +3365,52 @@ impl PlayApp {
                     self.local_server_start_failed = true;
                     self.hud.local_world_feedback = format!("LOCAL SERVER FAILED: {error}");
                 }
+                Ok(crate::integrated_server::IntegratedServerEvent::ShutdownAttemptFailed { attempt, error }) => {
+                    // The runner is still alive and owns the world lock/state.
+                    // Keep it attached while presenting retry/force controls.
+                    self.hud.local_shutdown_attempt = Some(attempt);
+                    self.hud.local_shutdown_error = error;
+                    self.hud.local_shutdown_status = format!("SAVE ATTEMPT {attempt} FAILED");
+                    self.hud.local_shutdown_force_confirmation = false;
+                    self.hud.local_shutdown_force_pending = false;
+                    self.hud.local_shutdown_retry_request = false;
+                    self.hud.local_shutdown_force_request = false;
+                    self.hud.paused = true;
+                    self.hud.menu_page = 9;
+                    self.hud.menu_index = 0;
+                    if self.app_state == crate::renderer::session_state::ApplicationState::Disconnecting {
+                        self.set_application_state(crate::renderer::session_state::ApplicationState::Title);
+                    }
+                    self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::LocalWorlds);
+                    return;
+                }
                 Ok(crate::integrated_server::IntegratedServerEvent::Stopped(result)) => {
                     let shutdown_ok = result.is_ok();
+                    let start_failed = self.local_server_start_failed;
+                    let was_recovery = self.hud.local_shutdown_attempt.take().is_some();
                     self.integrated_server = None;
-                    self.selected_owned_world = None;
+                    if shutdown_ok || start_failed {
+                        self.selected_owned_world = None;
+                        self.local_server_terminal_uncertain = false;
+                    } else {
+                        // A terminal error can follow a successful save or a failed
+                        // one. Keep the world selected and block mutations until the
+                        // user restarts the client and inspects the save.
+                        self.local_server_terminal_uncertain = true;
+                    }
                     self.local_connect_started = false;
                     self.local_shutdown_waiting_for_clients = false;
+                    self.hud.local_shutdown_status.clear();
+                    self.hud.local_shutdown_error.clear();
+                    self.hud.local_shutdown_force_confirmation = false;
+                    self.hud.local_shutdown_force_pending = false;
+                    self.hud.local_shutdown_retry_request = false;
+                    self.hud.local_shutdown_force_request = false;
                     if let Err(error) = result {
                         self.hud.local_world_feedback = if self.local_server_start_failed {
                             format!("LOCAL SERVER FAILED TO START: {error}")
                         } else {
-                            format!("WORLD SAVE OR SHUTDOWN FAILED; REOPEN MAY LOAD LAST SAVED STATE: {error}")
+                            format!("LOCAL SERVER TERMINATED WITH AN ERROR; SAVE STATUS IS UNCERTAIN: {error}")
                         };
                         self.local_server_start_failed = false;
                         if matches!(self.app_state, crate::renderer::session_state::ApplicationState::Connecting | crate::renderer::session_state::ApplicationState::Disconnecting) {
@@ -3261,7 +3433,7 @@ impl PlayApp {
                         self.set_application_state(crate::renderer::session_state::ApplicationState::Title);
                     }
                     self.hud.paused = true;
-                    if self.hud.local_world_feedback.starts_with("WORLD SAVE OR SHUTDOWN FAILED")
+                    if was_recovery || self.hud.local_world_feedback.starts_with("LOCAL SERVER TERMINATED WITH AN ERROR")
                         || self.hud.local_world_feedback.starts_with("LOCAL SERVER FAILED TO START:") {
                         self.hud.menu_page = 6;
                         self.hud.menu_index = 0;
@@ -3274,11 +3446,45 @@ impl PlayApp {
                     }
                     return;
                 }
+                Ok(crate::integrated_server::IntegratedServerEvent::StoppedWithoutSaving) => {
+                    // This is only reachable after the explicit two-step force
+                    // action. Surface the unsaved outcome distinctly.
+                    self.integrated_server = None;
+                    self.selected_owned_world = None;
+                    self.local_server_terminal_uncertain = false;
+                    self.local_connect_started = false;
+                    self.local_shutdown_waiting_for_clients = false;
+                    self.hud.local_shutdown_attempt = None;
+                    self.hud.local_shutdown_error.clear();
+                    self.hud.local_shutdown_status = "SERVER STOPPED WITHOUT SAVING; UNSAVED CHANGES WERE LOST".into();
+                    self.hud.local_world_feedback = self.hud.local_shutdown_status.clone();
+                    self.hud.local_shutdown_force_confirmation = false;
+                    self.hud.local_shutdown_force_pending = false;
+                    self.hud.local_shutdown_retry_request = false;
+                    self.hud.local_shutdown_force_request = false;
+                    if self.close_after_local_shutdown {
+                        self.close_after_local_shutdown = false;
+                        elwt.exit();
+                        return;
+                    }
+                    self.close_after_local_shutdown = false;
+                    if self.app_state == crate::renderer::session_state::ApplicationState::Disconnecting {
+                        self.set_application_state(crate::renderer::session_state::ApplicationState::Title);
+                    }
+                    self.hud.paused = true;
+                    self.hud.menu_page = 5;
+                    self.hud.menu_index = 0;
+                    self.hud.screen_manager.reset(crate::renderer::screens::ScreenId::Title);
+                    return;
+                }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    self.integrated_server = None;
+                    // No terminal event means we cannot establish whether the
+                    // current world reached disk. Retain the controller/world
+                    // owner and fail closed on every world mutation.
+                    self.local_server_terminal_uncertain = true;
                     self.local_connect_started = false;
-                    self.hud.local_world_feedback = "LOCAL SERVER WORKER ENDED WITHOUT A RESULT".into();
+                    self.hud.local_world_feedback = "LOCAL SERVER WORKER ENDED WITHOUT A RESULT; WORLD STATUS IS UNCERTAIN".into();
                     if self.app_state == crate::renderer::session_state::ApplicationState::Connecting {
                         self.set_application_state(crate::renderer::session_state::ApplicationState::Error);
                     }
@@ -3293,6 +3499,13 @@ impl PlayApp {
 
     fn begin_local_server_shutdown(&mut self, feedback: String, close_after: bool) {
         if self.integrated_server.is_none() { return; }
+        self.hud.local_shutdown_attempt = None;
+        self.hud.local_shutdown_status.clear();
+        self.hud.local_shutdown_error.clear();
+        self.hud.local_shutdown_force_confirmation = false;
+        self.hud.local_shutdown_force_pending = false;
+        self.hud.local_shutdown_retry_request = false;
+        self.hud.local_shutdown_force_request = false;
         self.close_after_local_shutdown |= close_after;
         if self.app_state == crate::renderer::session_state::ApplicationState::Title {
             self.set_application_state(crate::renderer::session_state::ApplicationState::Connecting);
@@ -3321,6 +3534,17 @@ impl PlayApp {
     }
 
     fn request_window_close(&mut self, elwt: &ActiveEventLoop) {
+        if self.local_server_terminal_uncertain && self.integrated_server.is_some() {
+            self.hud.local_shutdown_status = "WORLD STATUS IS UNCERTAIN; KEEPING THIS SESSION OPEN".into();
+            return;
+        }
+        if self.hud.local_shutdown_attempt.is_some() {
+            // Keep the recovery page alive; closing the window here would drop
+            // the only in-memory owner of the unsaved world.
+            self.close_after_local_shutdown = true;
+            self.hud.local_shutdown_status = "SAVE RECOVERY REQUIRED BEFORE EXIT".into();
+            return;
+        }
         if self.integrated_server.is_some() {
             self.begin_local_server_shutdown("SAVING LOCAL WORLD...".into(), true);
         } else {
@@ -3336,10 +3560,28 @@ impl PlayApp {
         self.join_retired_threads();
         self.local_shutdown_waiting_for_clients = false;
         let result = self.integrated_server.as_mut().map(|server| server.shutdown_blocking());
-        self.integrated_server = None;
-        self.selected_owned_world = None;
-        self.local_server_start_failed = false;
-        result.and_then(Result::err)
+        match result {
+            Some(Err(error)) if !self.integrated_server.as_ref().is_some_and(|server| server.is_stopped()) => {
+                // A terminal result is preferred. If the event channel failed
+                // before the runner reached one, keep the owner attached while
+                // reporting that process exit can still lose parked RAM.
+                eprintln!("FATAL: integrated server has no terminal shutdown result; retaining owner during error reporting, but process exit can lose unsaved in-memory changes: {error}");
+                Some(format!("integrated server has no terminal shutdown result; process exit can lose unsaved in-memory changes: {error}"))
+            }
+            Some(Err(error)) => {
+                self.integrated_server = None;
+                self.selected_owned_world = None;
+                self.local_server_start_failed = false;
+                Some(format!("integrated server ended with a terminal error; save status is uncertain: {error}"))
+            }
+            Some(Ok(())) => {
+                self.integrated_server = None;
+                self.selected_owned_world = None;
+                self.local_server_start_failed = false;
+                None
+            }
+            None => None,
+        }
     }
 
     fn set_application_state(&mut self, next: crate::renderer::session_state::ApplicationState) -> bool {
@@ -5712,6 +5954,12 @@ impl ApplicationHandler for PlayApp {
                                     self.hud.menu_index = 0;
                                     self.hud.local_world_feedback.clear();
                                     self.hud.screen_manager.pop();
+                                } else if self.hud.menu_page == 9 {
+                                    // Recovery is the only UI that may release
+                                    // the world owner. Escape can cancel the
+                                    // second force-confirmation, but cannot
+                                    // navigate away or abandon the save.
+                                    self.hud.local_shutdown_force_confirmation = false;
                                 } else if self.hud.menu_page == 5 {
                                     self.pending_window_close = true;
                                 } else if self.hud.pause_quit_confirm && self.hud.menu_page == 0 {
@@ -6631,6 +6879,7 @@ pub fn run_windowed(
         local_worlds: crate::local_worlds::LocalWorlds::beside_options(&options_path),
         selected_owned_world: None,
         integrated_server: None,
+        local_server_terminal_uncertain: false,
         local_connect_started: false,
         local_server_start_failed: false,
         close_after_local_shutdown: false,

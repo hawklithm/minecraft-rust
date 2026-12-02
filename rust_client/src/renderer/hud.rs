@@ -431,6 +431,7 @@ pub fn menu_item_count(page: u8, quit_confirm: bool) -> usize {
             3 => 10,
             2 => 3,
             5 => TITLE_MENU_ITEMS.len(),
+            9 => 2,
             7 => 7,
             _ => MENU_ITEMS.len(),
         }
@@ -444,6 +445,8 @@ pub fn menu_item_at(width: u32, height: u32, page: u8, quit_confirm: bool, curso
         super::screens::quit_confirm_widgets(width, height)
     } else if page == 7 {
         super::screens::create_world_widgets(width, height)
+    } else if page == 9 {
+        super::screens::local_shutdown_recovery_widgets(width, height, false, false)
     } else {
         super::screens::pause_menu_widgets(width, height, page, &super::options::ClientOptions::default())
     };
@@ -511,6 +514,14 @@ pub struct HudState {
     pub create_world_settings: crate::local_worlds::WorldSettings,
     pub create_world_request: Option<crate::local_worlds::WorldSettings>,
     pub start_local_world_request: Option<String>,
+    /// Nonterminal local-world save failure; the controller and world lock remain owned.
+    pub local_shutdown_attempt: Option<u64>,
+    pub local_shutdown_status: String,
+    pub local_shutdown_error: String,
+    pub local_shutdown_retry_request: bool,
+    pub local_shutdown_force_request: bool,
+    pub local_shutdown_force_confirmation: bool,
+    pub local_shutdown_force_pending: bool,
     pub fov_degrees: f32,
     pub client_options: super::options::ClientOptions,
     /// Dynamic registry names needed by selector-backed item models.
@@ -850,6 +861,13 @@ impl Default for HudState {
             create_world_settings: crate::local_worlds::WorldSettings::default(),
             create_world_request: None,
             start_local_world_request: None,
+            local_shutdown_attempt: None,
+            local_shutdown_status: String::new(),
+            local_shutdown_error: String::new(),
+            local_shutdown_retry_request: false,
+            local_shutdown_force_request: false,
+            local_shutdown_force_confirmation: false,
+            local_shutdown_force_pending: false,
             fov_degrees: 70.0,
             client_options: super::options::ClientOptions::default(),
             registry_context: Default::default(),
@@ -1195,11 +1213,12 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
     // pause menu while the local player is dead.
     if state.paused && !state.dead {
         push_quad(&mut out, 0.0, 0.0, w as f32, h as f32, [0.0, 0.0, 0.0, 0.62], w, h);
-        let wide_panel = matches!(state.menu_page, 2 | 6);
+        let wide_panel = matches!(state.menu_page, 2 | 6 | 9);
         let panel_x = cx - if wide_panel { 280.0 } else { 170.0 };
         let panel_width = if wide_panel { 560.0 } else { 340.0 };
         let panel_height = if state.menu_page == 1 { 580.0 }
             else if matches!(state.menu_page, 3 | 7) { 420.0 }
+            else if state.menu_page == 9 { 360.0 }
             else if wide_panel { 470.0 } else { 280.0 };
         let panel_y = h as f32 / 2.0 - panel_height / 2.0;
         push_quad(&mut out, panel_x, panel_y, panel_x + panel_width, panel_y + panel_height,
@@ -1214,6 +1233,7 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             5 => "MINECRAFT",
             6 => "SINGLEPLAYER",
             7 => "CREATE NEW WORLD",
+            9 => "WORLD SAVE RECOVERY",
             _ => "GAME MENU",
         }};
         let quit_confirm = state.pause_quit_confirm && state.menu_page == 0;
@@ -1239,6 +1259,15 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
                     5 => "RECOVER".into(),
                     row_id => state.local_worlds.get(row_id.saturating_sub(1000)).map(LocalWorldRow::display_name).unwrap_or_default(),
                 }).collect(),
+            9 => {
+                if state.local_shutdown_force_pending {
+                    vec!["STOPPING WITHOUT SAVING...".into(), String::new()]
+                } else if state.local_shutdown_force_confirmation {
+                    vec!["CONFIRM FORCE EXIT WITHOUT SAVING".into(), "CANCEL FORCE EXIT".into()]
+                } else {
+                    vec!["RETRY SAVE".into(), "FORCE EXIT WITHOUT SAVING".into()]
+                }
+            }
             7 => {
                 let name = state.screen_manager.text_value(0).unwrap_or("");
                 let seed = state.screen_manager.text_value(1).unwrap_or("");
@@ -1318,6 +1347,10 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             super::screens::server_list_widgets_scrolled(w, h, state.servers.servers.len(), state.server_scroll)
         } else if state.menu_page == 6 {
             super::screens::local_world_list_widgets(w, h, state.local_worlds.len(), state.local_world_scroll)
+        } else if state.menu_page == 9 {
+            super::screens::local_shutdown_recovery_widgets(
+                w, h, state.local_shutdown_force_confirmation, state.local_shutdown_force_pending,
+            )
         } else if state.menu_page == 7 {
             super::screens::create_world_widgets(w, h)
         } else {
@@ -1351,12 +1384,30 @@ pub fn build_hud_ex(width: u32, height: u32, state: &HudState) -> (Vec<HudVertex
             }
         }
         if wide_panel {
-            let feedback = if state.menu_page == 6 { &state.local_world_feedback } else { &state.server_feedback };
-            let default_status = if state.menu_page == 6 { "SELECT A WORLD OR CREATE ONE" } else { "SELECT A SERVER OR ENTER DETAILS" };
-            let status = if feedback.is_empty() { default_status } else { feedback };
-            push_text(&mut out, panel_x + 12.0, panel_y + 442.0, status, 1.5, [0.95, 0.82, 0.55, 0.95], w, h);
-            push_text(&mut out, panel_x + 12.0, panel_y + 378.0,
-                      "TAB FIELDS  ARROWS SELECT  ENTER ACTIVATE  ESC BACK", 1.0, [0.75, 0.75, 0.75, 0.9], w, h);
+            let local_status = if state.menu_page == 9 {
+                if state.local_shutdown_status.is_empty() {
+                    state.local_shutdown_error.clone()
+                } else if state.local_shutdown_error.is_empty() {
+                    state.local_shutdown_status.clone()
+                } else {
+                    format!("{}: {}", state.local_shutdown_status, state.local_shutdown_error)
+                }
+            } else {
+                state.local_world_feedback.clone()
+            };
+            let feedback = if matches!(state.menu_page, 6 | 9) { local_status } else { state.server_feedback.clone() };
+            let default_status = if state.menu_page == 6 { "SELECT A WORLD OR CREATE ONE" }
+                else if state.menu_page == 9 { "RETRY THE SAVE OR CONFIRM FORCE EXIT" }
+                else { "SELECT A SERVER OR ENTER DETAILS" };
+            let status = if feedback.is_empty() { default_status.to_owned() } else { feedback };
+            let status = if state.menu_page == 9 { fit_text(&status, panel_width - 24.0, 1.25) } else { status };
+            push_text(&mut out, panel_x + 12.0, panel_y + panel_height - 34.0, &status, 1.25, [0.95, 0.82, 0.55, 0.95], w, h);
+            let help = if state.menu_page == 9 {
+                if state.local_shutdown_force_confirmation { "ENTER CONFIRM  ESC CANCEL" }
+                else { "ENTER SELECT  FORCE EXIT REQUIRES CONFIRMATION" }
+            } else { "TAB FIELDS  ARROWS SELECT  ENTER ACTIVATE  ESC BACK" };
+            push_text(&mut out, panel_x + 12.0, panel_y + panel_height - 58.0,
+                      help, 1.0, [0.75, 0.75, 0.75, 0.9], w, h);
         } else {
             if state.menu_page == 7 && !state.local_world_feedback.is_empty() {
                 push_text(&mut out, panel_x + 12.0, panel_y + 386.0,

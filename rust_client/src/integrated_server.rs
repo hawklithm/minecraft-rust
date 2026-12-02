@@ -1,31 +1,71 @@
 //! Owns the local server's Tokio runtime for the full world session.
 
-use rust_server::{LocalServerHandle, LocalWorldConfig};
+use rust_server::{local_server::LocalServerEvent, LocalServerHandle, LocalWorldConfig};
 use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc as tokio_mpsc;
+
+#[cfg(test)]
+static ORPHANED_SAVE_FAILURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+async fn retain_orphaned_server_until_terminal(
+    handle: &mut LocalServerHandle,
+    initial: Option<LocalServerEvent>,
+) {
+    let mut event = match initial {
+        Some(event) => event,
+        None => handle.shutdown_attempt().await,
+    };
+    loop {
+        match event {
+            LocalServerEvent::ShutdownAttemptFailed { attempt, error } => {
+                #[cfg(test)]
+                ORPHANED_SAVE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                eprintln!("[integrated-server] controller channel closed; save attempt {attempt} failed; retaining runtime/world lock and retrying: {error}");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if let Err(retry_error) = handle.retry_shutdown() {
+                    eprintln!("[integrated-server] orphaned retry request failed; retaining runtime/world lock while awaiting runner terminal state: {retry_error}");
+                }
+                event = handle.next_event().await;
+            }
+            LocalServerEvent::Stopped(_) | LocalServerEvent::StoppedWithoutSaving => return,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ServerCommand {
+    BeginShutdown,
+    RetrySave,
+    ForceStop,
+}
 
 #[derive(Debug)]
 pub enum IntegratedServerEvent {
     Ready(SocketAddr),
     Failed(String),
+    ShutdownAttemptFailed { attempt: u64, error: String },
     Stopped(Result<(), String>),
+    StoppedWithoutSaving,
 }
 
 /// The runtime thread stays alive while the server handle owns its listener and
 /// connection tasks. The UI only sends stop requests and polls completion.
 pub struct IntegratedServerController {
-    stop: Option<oneshot::Sender<()>>,
+    commands: Option<tokio_mpsc::UnboundedSender<ServerCommand>>,
     events: Receiver<IntegratedServerEvent>,
     worker: Option<JoinHandle<()>>,
     pending_event: Option<IntegratedServerEvent>,
     stopped: bool,
+    shutdown_started: bool,
+    retry_pending: Option<(u64, String)>,
 }
 
 impl IntegratedServerController {
     pub fn start(config: LocalWorldConfig) -> Result<Self, String> {
-        let (stop, stop_rx) = oneshot::channel();
+        let (commands, mut command_rx) = tokio_mpsc::unbounded_channel();
         let (events_tx, events) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("integrated-minecraft-server".into())
@@ -39,7 +79,7 @@ impl IntegratedServerController {
                     }
                 };
                 runtime.block_on(async move {
-                    let handle = match LocalServerHandle::start(config).await {
+                    let mut handle = match LocalServerHandle::start(config).await {
                         Ok(handle) => handle,
                         Err(error) => {
                             let message = error.to_string();
@@ -50,21 +90,96 @@ impl IntegratedServerController {
                     };
                     let address = handle.local_addr();
                     if events_tx.send(IntegratedServerEvent::Ready(address)).is_err() {
-                        let result = handle.shutdown().await.map_err(|error| error.to_string());
-                        let _ = events_tx.send(IntegratedServerEvent::Stopped(result));
+                        retain_orphaned_server_until_terminal(&mut handle, None).await;
                         return;
                     }
-                    let _ = stop_rx.await;
-                    let result = handle.shutdown().await.map_err(|error| error.to_string());
-                    let _ = events_tx.send(IntegratedServerEvent::Stopped(result));
+                    loop {
+                        let Some(command) = command_rx.recv().await else {
+                            // Keep Tokio's runtime, server handle, world state,
+                            // and world lock alive through shutdown. A closed UI
+                            // channel is not authorization to abandon in-memory
+                            // data or force-stop the server.
+                            retain_orphaned_server_until_terminal(&mut handle, None).await;
+                            return;
+                        };
+                        let event = match command {
+                            ServerCommand::BeginShutdown => handle.shutdown_attempt().await,
+                            ServerCommand::RetrySave => match handle.retry_shutdown() {
+                                Ok(()) => handle.next_event().await,
+                                Err(error) => LocalServerEvent::Stopped(Err(error)),
+                            },
+                            ServerCommand::ForceStop => match handle.force_stop() {
+                                Ok(()) => handle.next_event().await,
+                                Err(error) => LocalServerEvent::Stopped(Err(error)),
+                            },
+                        };
+                        let terminal = match event {
+                            LocalServerEvent::ShutdownAttemptFailed { attempt, error } => {
+                                if events_tx.send(IntegratedServerEvent::ShutdownAttemptFailed { attempt, error: error.clone() }).is_err() {
+                                    retain_orphaned_server_until_terminal(
+                                        &mut handle,
+                                        Some(LocalServerEvent::ShutdownAttemptFailed { attempt, error }),
+                                    ).await;
+                                    return;
+                                }
+                                false
+                            }
+                            LocalServerEvent::Stopped(result) => {
+                                let result = result.map_err(|error| error.to_string());
+                                let _ = events_tx.send(IntegratedServerEvent::Stopped(result));
+                                true
+                            }
+                            LocalServerEvent::StoppedWithoutSaving => {
+                                let _ = events_tx.send(IntegratedServerEvent::StoppedWithoutSaving);
+                                true
+                            }
+                        };
+                        if terminal { return; }
+                    }
                 });
             })
             .map_err(|error| format!("Start integrated server worker: {error}"))?;
-        Ok(Self { stop: Some(stop), events, worker: Some(worker), pending_event: None, stopped: false })
+        Ok(Self {
+            commands: Some(commands),
+            events,
+            worker: Some(worker),
+            pending_event: None,
+            stopped: false,
+            shutdown_started: false,
+            retry_pending: None,
+        })
     }
 
     pub fn request_shutdown(&mut self) {
-        if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
+        if self.shutdown_started || self.stopped { return; }
+        if self.send_command(ServerCommand::BeginShutdown).is_ok() {
+            self.shutdown_started = true;
+        }
+    }
+
+    pub fn retry_shutdown(&mut self) -> Result<(), String> {
+        if self.retry_pending.is_none() {
+            return Err("no failed local world save is awaiting retry".into());
+        }
+        self.send_command(ServerCommand::RetrySave)?;
+        self.retry_pending = None;
+        Ok(())
+    }
+
+    pub fn force_stop(&mut self) -> Result<(), String> {
+        if self.retry_pending.is_none() {
+            return Err("force stop is only available after a failed local world save".into());
+        }
+        self.send_command(ServerCommand::ForceStop)?;
+        self.retry_pending = None;
+        Ok(())
+    }
+
+    fn send_command(&self, command: ServerCommand) -> Result<(), String> {
+        self.commands.as_ref()
+            .ok_or_else(|| "integrated server controller is already stopped".to_string())?
+            .send(command)
+            .map_err(|_| "integrated server worker is no longer accepting commands".to_string())
     }
 
     pub fn try_event(&mut self) -> Result<IntegratedServerEvent, TryRecvError> {
@@ -83,7 +198,10 @@ impl IntegratedServerController {
                 Err(error) => return Err(error),
             },
         };
-        if matches!(&event, IntegratedServerEvent::Stopped(_)) {
+        if let IntegratedServerEvent::ShutdownAttemptFailed { attempt, error } = &event {
+            self.retry_pending = Some((*attempt, error.clone()));
+        }
+        if matches!(&event, IntegratedServerEvent::Stopped(_) | IntegratedServerEvent::StoppedWithoutSaving) {
             if self.worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
                 self.pending_event = Some(event);
                 return Err(TryRecvError::Empty);
@@ -95,6 +213,8 @@ impl IntegratedServerController {
 
     fn join_after_worker_exit(&mut self, event: IntegratedServerEvent) -> Result<IntegratedServerEvent, TryRecvError> {
         self.stopped = true;
+        self.retry_pending = None;
+        self.commands.take();
         if let Some(worker) = self.worker.take() {
             if worker.join().is_err() {
                 return Ok(IntegratedServerEvent::Stopped(Err("integrated server worker panicked".into())));
@@ -109,12 +229,47 @@ impl IntegratedServerController {
     /// UI state machine. Called only after client network workers have joined.
     pub fn shutdown_blocking(&mut self) -> Result<(), String> {
         self.request_shutdown();
+        if let Some((attempt, error)) = self.retry_pending.as_ref() {
+            self.pending_event = None;
+            eprintln!("[integrated-server] event loop ended with save attempt {attempt} failed; retrying every second until a terminal save result: {error}");
+            self.retry_shutdown_after_delay();
+        }
         loop {
             match self.try_event() {
                 Ok(IntegratedServerEvent::Stopped(result)) => return result,
+                Ok(IntegratedServerEvent::StoppedWithoutSaving) => {
+                    return Err("local server stopped without saving after explicit force confirmation".into());
+                }
+                Ok(IntegratedServerEvent::ShutdownAttemptFailed { attempt, error }) => {
+                    eprintln!("[integrated-server] event loop ended with save attempt {attempt} failed; retaining owner and retrying every second without force: {error}");
+                    self.retry_shutdown_after_delay();
+                }
                 Ok(IntegratedServerEvent::Ready(_)) | Ok(IntegratedServerEvent::Failed(_))
                 | Err(TryRecvError::Empty) => thread::sleep(std::time::Duration::from_millis(10)),
                 Err(TryRecvError::Disconnected) => return Err("integrated server event channel disconnected".into()),
+            }
+        }
+    }
+
+    fn retry_shutdown_after_delay(&mut self) {
+        loop {
+            thread::sleep(std::time::Duration::from_secs(1));
+            match self.retry_shutdown() {
+                Ok(()) => return,
+                Err(error) => eprintln!("[integrated-server] automatic save retry request failed; retaining owner and checking runner state: {error}"),
+            }
+            match self.try_event() {
+                Ok(IntegratedServerEvent::ShutdownAttemptFailed { attempt, error }) => {
+                    self.retry_pending = Some((attempt, error.clone()));
+                    eprintln!("[integrated-server] retryable save failure {attempt}: {error}");
+                }
+                Ok(event @ IntegratedServerEvent::Stopped(_))
+                | Ok(event @ IntegratedServerEvent::StoppedWithoutSaving) => {
+                    self.pending_event = Some(event);
+                    return;
+                }
+                Ok(IntegratedServerEvent::Ready(_)) | Ok(IntegratedServerEvent::Failed(_))
+                | Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {}
             }
         }
     }
@@ -122,8 +277,10 @@ impl IntegratedServerController {
 
 impl Drop for IntegratedServerController {
     fn drop(&mut self) {
-        // Dropping the sender wakes the worker even if the UI exits unexpectedly;
-        // normal shutdown still polls Stopped and joins explicitly.
+        // Closing the command channel transfers the worker to its orphaned
+        // save-and-retry path. That path retains the Tokio runtime and world
+        // lock until a terminal result; process termination remains outside
+        // this in-memory guarantee.
         self.request_shutdown();
     }
 }
@@ -170,8 +327,26 @@ mod tests {
                 Ok(IntegratedServerEvent::Ready(address)) => return address,
                 Ok(IntegratedServerEvent::Failed(error)) => panic!("integrated server failed: {error}"),
                 Ok(IntegratedServerEvent::Stopped(result)) => panic!("server stopped before ready: {result:?}"),
+                Ok(IntegratedServerEvent::ShutdownAttemptFailed { attempt, error }) => panic!("server save attempt {attempt} failed before ready: {error}"),
+                Ok(IntegratedServerEvent::StoppedWithoutSaving) => panic!("server force-stopped before ready"),
                 Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(10)),
                 Err(TryRecvError::Disconnected) => panic!("integrated server worker disconnected"),
+            }
+        }
+    }
+
+    fn wait_start_result(server: &mut IntegratedServerController) -> Result<SocketAddr, String> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(Instant::now() < deadline, "integrated server did not report startup");
+            match server.try_event() {
+                Ok(IntegratedServerEvent::Ready(address)) => return Ok(address),
+                Ok(IntegratedServerEvent::Failed(error)) => return Err(error),
+                Ok(IntegratedServerEvent::Stopped(result)) => return Err(format!("server stopped before ready: {result:?}")),
+                Ok(IntegratedServerEvent::ShutdownAttemptFailed { attempt, error }) => return Err(format!("save attempt {attempt} before ready: {error}")),
+                Ok(IntegratedServerEvent::StoppedWithoutSaving) => return Err("server force-stopped before ready".into()),
+                Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(10)),
+                Err(TryRecvError::Disconnected) => return Err("integrated server worker disconnected".into()),
             }
         }
     }
@@ -183,6 +358,10 @@ mod tests {
             assert!(Instant::now() < deadline, "integrated server did not stop");
             match server.try_event() {
                 Ok(IntegratedServerEvent::Stopped(result)) => return result,
+                Ok(IntegratedServerEvent::ShutdownAttemptFailed { attempt, error }) => {
+                    return Err(format!("server save attempt {attempt} failed: {error}"));
+                }
+                Ok(IntegratedServerEvent::StoppedWithoutSaving) => return Err("server stopped without saving".into()),
                 Ok(IntegratedServerEvent::Ready(_)) | Ok(IntegratedServerEvent::Failed(_))
                 | Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(10)),
                 Err(TryRecvError::Disconnected) => return Err("event channel disconnected".into()),
@@ -344,6 +523,8 @@ mod tests {
                 Ok(IntegratedServerEvent::Failed(_)) => saw_failure = true,
                 Ok(IntegratedServerEvent::Stopped(Err(_))) => saw_stopped = true,
                 Ok(IntegratedServerEvent::Stopped(Ok(()))) => panic!("invalid config unexpectedly started"),
+                Ok(IntegratedServerEvent::ShutdownAttemptFailed { attempt, error }) => panic!("invalid config save attempt {attempt} failed: {error}"),
+                Ok(IntegratedServerEvent::StoppedWithoutSaving) => panic!("invalid config was force-stopped"),
                 Ok(IntegratedServerEvent::Ready(_)) => panic!("invalid config unexpectedly became ready"),
                 Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(10)),
                 Err(TryRecvError::Disconnected) => panic!("failed worker disconnected before terminal event"),
@@ -356,5 +537,55 @@ mod tests {
         let address = wait_ready(&mut retry);
         assert!(address.ip().is_loopback());
         wait_stopped(&mut retry).expect("retry shuts down cleanly");
+    }
+
+    #[test]
+    fn dropped_controller_keeps_runtime_and_world_lock_through_repeated_save_failures() {
+        let world = TestWorld::new();
+        let mut controller = IntegratedServerController::start(config(&world)).unwrap();
+        wait_ready(&mut controller);
+
+        // Force the shutdown writer to fail after the server has initialized.
+        // The worker must keep its runtime and lock, then retry without a UI.
+        let blocker = world.0.join("dropped_items.dat");
+        if blocker.is_dir() {
+            std::fs::remove_dir_all(&blocker).unwrap();
+        } else if blocker.exists() {
+            std::fs::remove_file(&blocker).unwrap();
+        }
+        std::fs::create_dir(&blocker).unwrap();
+        let failures_before = ORPHANED_SAVE_FAILURES.load(std::sync::atomic::Ordering::SeqCst);
+        drop(controller); // closes the command and event channels
+
+        let failure_deadline = Instant::now() + Duration::from_secs(120);
+        while ORPHANED_SAVE_FAILURES.load(std::sync::atomic::Ordering::SeqCst) < failures_before + 2 {
+            assert!(Instant::now() < failure_deadline, "orphan worker did not retry a second failed save");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(ORPHANED_SAVE_FAILURES.load(std::sync::atomic::Ordering::SeqCst) >= failures_before + 2,
+            "orphan worker must observe repeated failed saves before recovery");
+        let mut contender = IntegratedServerController::start(config(&world)).unwrap();
+        let lock_error = wait_start_result(&mut contender).expect_err("orphaned server must retain the OS world lock after repeated save failures");
+        assert!(lock_error.contains("already open"), "second owner must fail specifically on the world lock: {lock_error}");
+        drop(contender);
+
+        std::fs::remove_dir(&blocker).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut recovered = loop {
+            assert!(Instant::now() < deadline, "orphaned server did not retry the repaired save and release its lock");
+            let mut candidate = IntegratedServerController::start(config(&world)).unwrap();
+            match wait_start_result(&mut candidate) {
+                Ok(address) => {
+                    assert!(address.ip().is_loopback());
+                    break candidate;
+                }
+                Err(error) if error.contains("already open") => {
+                    drop(candidate);
+                    thread::sleep(Duration::from_millis(200));
+                }
+                Err(error) => panic!("world could not be reopened after orphan retry: {error}"),
+            }
+        };
+        wait_stopped(&mut recovered).expect("reopened world saves and shuts down cleanly");
     }
 }
