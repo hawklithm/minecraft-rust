@@ -1,0 +1,303 @@
+{
+  "pinned_server_jar_sha256": "a362163eec5d1612d520772bc16e5b39c09e3b234fdc045f56bf544284ee8ae6",
+  "java_runtime_version": "25.0.5.0.2+1-LTS",
+  "values": [
+    {
+      "name": "piercing_wood_default_reference_holders",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:piercing_weapon",
+      "persistent_snbt": "{hit_sound:\"minecraft:item.spear_wood.hit\",sound:\"minecraft:item.spear_wood.attack\"}",
+      "persistent_json": {
+        "hit_sound": "minecraft:item.spear_wood.hit",
+        "sound": "minecraft:item.spear_wood.attack"
+      },
+      "hash_crc32c": -331874672,
+      "patch_wire_hex": "010026010001800c01ff0b"
+    },
+    {
+      "name": "piercing_iron_default_reference_holders",
+      "item": "minecraft:iron_spear",
+      "component": "minecraft:piercing_weapon",
+      "persistent_snbt": "{hit_sound:\"minecraft:item.spear.hit\",sound:\"minecraft:item.spear.attack\"}",
+      "persistent_json": {
+        "hit_sound": "minecraft:item.spear.hit",
+        "sound": "minecraft:item.spear.attack"
+      },
+      "hash_crc32c": -1100951558,
+      "patch_wire_hex": "010026010001fd0b01fc0b"
+    },
+    {
+      "name": "piercing_default_stone_spear",
+      "item": "minecraft:stone_spear",
+      "component": "minecraft:piercing_weapon",
+      "persistent_snbt": "{hit_sound:\"minecraft:item.spear.hit\",sound:\"minecraft:item.spear.attack\"}",
+      "persistent_json": {
+        "hit_sound": "minecraft:item.spear.hit",
+        "sound": "minecraft:item.spear.attack"
+      },
+      "hash_crc32c": -1100951558,
+      "patch_wire_hex": "010026010001fd0b01fc0b"
+    },
+    {
+      "name": "attack_range_default_stone_spear",
+      "item": "minecraft:stone_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:0.125f,max_creative_reach:6.5f,max_reach:4.5f,min_creative_reach:2.0f,min_reach:2.0f,mob_factor:0.5f}",
+      "persistent_json": {
+        "max_creative_reach": 6.5,
+        "mob_factor": 0.5,
+        "min_reach": 2.0,
+        "min_creative_reach": 2.0,
+        "max_reach": 4.5,
+        "hitbox_margin": 0.125
+      },
+      "hash_crc32c": -957880261,
+      "patch_wire_hex": "01001e40000000409000004000000040d000003e0000003f000000"
+    },
+    {
+      "name": "piercing_default_copper_spear",
+      "item": "minecraft:copper_spear",
+      "component": "minecraft:piercing_weapon",
+      "persistent_snbt": "{hit_sound:\"minecraft:item.spear.hit\",sound:\"minecraft:item.spear.attack\"}",
+      "persistent_json": {
+        "hit_sound": "minecraft:item.spear.hit",
+        "sound": "minecraft:item.spear.attack"
+      },
+      "hash_crc32c": -1100951558,
+      "patch_wire_hex": "010026010001fd0b01fc0b"
+    },
+    {
+      "name": "attack_range_default_copper_spear",
+      "item": "minecraft:copper_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:0.125f,max_creative_reach:6.5f,max_reach:4.5f,min_creative_reach:2.0f,min_reach:2.0f,mob_factor:0.5f}",
+      "persistent_json": {
+        "max_creative_reach": 6.5,
+        "mob_factor": 0.5,
+        "min_reach": 2.0,
+        "min_creative_reach": 2.0,
+        "max_reach": 4.5,
+        "hitbox_margin": 0.125
+      },
+      "hash_crc32c": -957880261,
+      "patch_wire_hex": "01001e40000000409000004000000040d000003e0000003f000000"
+    },
+    {
+      "name": "piercing_default_golden_spear",
+      "item": "minecraft:golden_spear",
+      "component": "minecraft:piercing_weapon",
+      "persistent_snbt": "{hit_sound:\"minecraft:item.spear.hit\",sound:\"minecraft:item.spear.attack\"}",
+      "persistent_json": {
+        "hit_sound": "minecraft:item.spear.hit",
+        "sound": "minecraft:item.spear.attack"
+      },
+      "hash_crc32c": -1100951558,
+      "patch_wire_hex": "010026010001fd0b01fc0b"
+    },
+    {
+      "name": "attack_range_default_golden_spear",
+      "item": "minecraft:golden_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:0.125f,max_creative_reach:6.5f,max_reach:4.5f,min_creative_reach:2.0f,min_reach:2.0f,mob_factor:0.5f}",
+      "persistent_json": {
+        "max_creative_reach": 6.5,
+        "mob_factor": 0.5,
+        "min_reach": 2.0,
+        "min_creative_reach": 2.0,
+        "max_reach": 4.5,
+        "hitbox_margin": 0.125
+      },
+      "hash_crc32c": -957880261,
+      "patch_wire_hex": "01001e40000000409000004000000040d000003e0000003f000000"
+    },
+    {
+      "name": "piercing_default_diamond_spear",
+      "item": "minecraft:diamond_spear",
+      "component": "minecraft:piercing_weapon",
+      "persistent_snbt": "{hit_sound:\"minecraft:item.spear.hit\",sound:\"minecraft:item.spear.attack\"}",
+      "persistent_json": {
+        "hit_sound": "minecraft:item.spear.hit",
+        "sound": "minecraft:item.spear.attack"
+      },
+      "hash_crc32c": -1100951558,
+      "patch_wire_hex": "010026010001fd0b01fc0b"
+    },
+    {
+      "name": "attack_range_default_diamond_spear",
+      "item": "minecraft:diamond_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:0.125f,max_creative_reach:6.5f,max_reach:4.5f,min_creative_reach:2.0f,min_reach:2.0f,mob_factor:0.5f}",
+      "persistent_json": {
+        "max_creative_reach": 6.5,
+        "mob_factor": 0.5,
+        "min_reach": 2.0,
+        "min_creative_reach": 2.0,
+        "max_reach": 4.5,
+        "hitbox_margin": 0.125
+      },
+      "hash_crc32c": -957880261,
+      "patch_wire_hex": "01001e40000000409000004000000040d000003e0000003f000000"
+    },
+    {
+      "name": "piercing_default_netherite_spear",
+      "item": "minecraft:netherite_spear",
+      "component": "minecraft:piercing_weapon",
+      "persistent_snbt": "{hit_sound:\"minecraft:item.spear.hit\",sound:\"minecraft:item.spear.attack\"}",
+      "persistent_json": {
+        "hit_sound": "minecraft:item.spear.hit",
+        "sound": "minecraft:item.spear.attack"
+      },
+      "hash_crc32c": -1100951558,
+      "patch_wire_hex": "010026010001fd0b01fc0b"
+    },
+    {
+      "name": "attack_range_default_netherite_spear",
+      "item": "minecraft:netherite_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:0.125f,max_creative_reach:6.5f,max_reach:4.5f,min_creative_reach:2.0f,min_reach:2.0f,mob_factor:0.5f}",
+      "persistent_json": {
+        "max_creative_reach": 6.5,
+        "mob_factor": 0.5,
+        "min_reach": 2.0,
+        "min_creative_reach": 2.0,
+        "max_reach": 4.5,
+        "hitbox_margin": 0.125
+      },
+      "hash_crc32c": -957880261,
+      "patch_wire_hex": "01001e40000000409000004000000040d000003e0000003f000000"
+    },
+    {
+      "name": "piercing_override_direct_and_reference_holders",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:piercing_weapon",
+      "persistent_snbt": "{deals_knockback:0b,dismounts:1b,hit_sound:\"minecraft:item.spear.hit\",sound:{range:7.25f,sound_id:\"minecraft:test.direct_attack\"}}",
+      "persistent_json": {
+        "hit_sound": "minecraft:item.spear.hit",
+        "sound": {
+          "sound_id": "minecraft:test.direct_attack",
+          "range": 7.25
+        },
+        "deals_knockback": 0,
+        "dismounts": 1
+      },
+      "hash_crc32c": -2008156497,
+      "patch_wire_hex": "010026000101001c6d696e6563726166743a746573742e6469726563745f61747461636b0140e8000001fc0b"
+    },
+    {
+      "name": "attack_range_wood_default",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:0.125f,max_creative_reach:6.5f,max_reach:4.5f,min_creative_reach:2.0f,min_reach:2.0f,mob_factor:0.5f}",
+      "persistent_json": {
+        "max_creative_reach": 6.5,
+        "mob_factor": 0.5,
+        "min_reach": 2.0,
+        "min_creative_reach": 2.0,
+        "max_reach": 4.5,
+        "hitbox_margin": 0.125
+      },
+      "hash_crc32c": -957880261,
+      "patch_wire_hex": "01001e40000000409000004000000040d000003e0000003f000000"
+    },
+    {
+      "name": "attack_range_iron_default",
+      "item": "minecraft:iron_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:0.125f,max_creative_reach:6.5f,max_reach:4.5f,min_creative_reach:2.0f,min_reach:2.0f,mob_factor:0.5f}",
+      "persistent_json": {
+        "max_creative_reach": 6.5,
+        "mob_factor": 0.5,
+        "min_reach": 2.0,
+        "min_creative_reach": 2.0,
+        "max_reach": 4.5,
+        "hitbox_margin": 0.125
+      },
+      "hash_crc32c": -957880261,
+      "patch_wire_hex": "01001e40000000409000004000000040d000003e0000003f000000"
+    },
+    {
+      "name": "attack_range_override",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:0.5f,max_creative_reach:7.0f,max_reach:6.25f,min_creative_reach:1.0f,min_reach:0.5f,mob_factor:1.5f}",
+      "persistent_json": {
+        "max_creative_reach": 7.0,
+        "mob_factor": 1.5,
+        "min_reach": 0.5,
+        "min_creative_reach": 1.0,
+        "max_reach": 6.25,
+        "hitbox_margin": 0.5
+      },
+      "hash_crc32c": -770526952,
+      "patch_wire_hex": "01001e3f00000040c800003f80000040e000003f0000003fc00000"
+    },
+    {
+      "name": "attack_range_inclusive_boundaries",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:1.0f,max_creative_reach:64.0f,max_reach:64.0f,mob_factor:2.0f}",
+      "persistent_json": {
+        "max_creative_reach": 64.0,
+        "mob_factor": 2.0,
+        "max_reach": 64.0,
+        "hitbox_margin": 1.0
+      },
+      "hash_crc32c": 2020510560,
+      "patch_wire_hex": "01001e000000004280000000000000428000003f80000040000000"
+    },
+    {
+      "name": "attack_range_zero_boundaries",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:attack_range",
+      "persistent_snbt": "{hitbox_margin:0.0f,max_creative_reach:0.0f,max_reach:0.0f,mob_factor:0.0f}",
+      "persistent_json": {
+        "max_creative_reach": 0.0,
+        "mob_factor": 0.0,
+        "max_reach": 0.0,
+        "hitbox_margin": 0.0
+      },
+      "hash_crc32c": 1122605329,
+      "patch_wire_hex": "01001e000000000000000000000000000000000000000000000000"
+    },
+    {
+      "name": "attack_range_negative_zero_rejected",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:attack_range",
+      "persistent_error": "DataResult.Error[\u0027Value must be within range [0.0;64.0]: -0.0\u0027]",
+      "hash_error": "DataResult.Error[\u0027Value must be within range [0.0;64.0]: -0.0\u0027]",
+      "patch_wire_hex": "01001e80000000404000000000000040a000003e99999a3f800000"
+    },
+    {
+      "name": "attack_range_over_max_rejected",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:attack_range",
+      "persistent_error": "DataResult.Error[\u0027Value must be within range [0.0;64.0]: 64.01\u0027]",
+      "hash_error": "DataResult.Error[\u0027Value must be within range [0.0;64.0]: 64.01\u0027]",
+      "patch_wire_hex": "01001e000000004280051f0000000040a000003e99999a3f800000"
+    }
+  ],
+  "normalization": [
+    {
+      "name": "piercing_wood_default_override_remove",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:piercing_weapon",
+      "default_addition_snbt": "{\"minecraft:piercing_weapon\":{hit_sound:\"minecraft:item.spear_wood.hit\",sound:\"minecraft:item.spear_wood.attack\"}}",
+      "default_addition_normalized_empty": true,
+      "override_addition_snbt": "{\"minecraft:piercing_weapon\":{deals_knockback:0b,dismounts:1b,hit_sound:\"minecraft:item.spear.hit\",sound:{range:7.25f,sound_id:\"minecraft:test.direct_attack\"}}}",
+      "override_addition_normalized_snbt": "{\"minecraft:piercing_weapon\":{deals_knockback:0b,dismounts:1b,hit_sound:\"minecraft:item.spear.hit\",sound:{range:7.25f,sound_id:\"minecraft:test.direct_attack\"}}}",
+      "removal_snbt": "{\"!minecraft:piercing_weapon\":{}}",
+      "removal_normalized_snbt": "{\"!minecraft:piercing_weapon\":{}}"
+    },
+    {
+      "name": "attack_range_wood_default_override_remove",
+      "item": "minecraft:wooden_spear",
+      "component": "minecraft:attack_range",
+      "default_addition_snbt": "{\"minecraft:attack_range\":{hitbox_margin:0.125f,max_creative_reach:6.5f,max_reach:4.5f,min_creative_reach:2.0f,min_reach:2.0f,mob_factor:0.5f}}",
+      "default_addition_normalized_empty": true,
+      "override_addition_snbt": "{\"minecraft:attack_range\":{hitbox_margin:0.5f,max_creative_reach:7.0f,max_reach:6.25f,min_creative_reach:1.0f,min_reach:0.5f,mob_factor:1.5f}}",
+      "override_addition_normalized_snbt": "{\"minecraft:attack_range\":{hitbox_margin:0.5f,max_creative_reach:7.0f,max_reach:6.25f,min_creative_reach:1.0f,min_reach:0.5f,mob_factor:1.5f}}",
+      "removal_snbt": "{\"!minecraft:attack_range\":{}}",
+      "removal_normalized_snbt": "{\"!minecraft:attack_range\":{}}"
+    }
+  ]
+}

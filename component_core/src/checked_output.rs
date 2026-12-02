@@ -91,6 +91,11 @@ impl Size {
                 let encoded = value.encode_wire_checked()?;
                 self.add(encoded.len())
             }
+            (PIERCING_WEAPON, Value::PiercingWeapon(value)) => {
+                let encoded = value.encode_wire_checked()?;
+                self.add(encoded.len())
+            }
+            (ATTACK_RANGE, Value::AttackRange(_)) => self.add(24),
             (USE_REMAINDER, Value::UseRemainder(template)) => self.template(template, depth + 1),
             (USE_COOLDOWN, Value::UseCooldown(group, _seconds)) => {
                 // Native STREAM_CODEC carries an unconstrained raw FLOAT; the
@@ -153,7 +158,7 @@ impl Size {
                 for colors in [&value.colors, &value.fade_colors] { self.varint(colors.len() as u32)?; self.add(colors.len().checked_mul(4).ok_or(Error::Limit)?)?; }
                 self.add(2)
             }
-            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | USE_REMAINDER | USE_COOLDOWN | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | POTION_DURATION_SCALE | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | USE_REMAINDER | USE_COOLDOWN | PIERCING_WEAPON | ATTACK_RANGE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | POTION_DURATION_SCALE | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
             _ => Err(Error::Unsupported(id)),
         }
     }
