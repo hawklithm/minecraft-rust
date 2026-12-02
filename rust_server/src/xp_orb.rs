@@ -993,6 +993,7 @@ mod tests {
     fn moving_orb_persists_server_entity_sync_phase() {
         let mut world = crate::block_interaction::BlockWorld::new(0);
         world.get_or_generate(0, 0);
+        world.register_broadcast_listener(1);
         for y in 64..=80 {
             assert!(world.set_block((0, y, 0), crate::worldgen::LAVA));
         }

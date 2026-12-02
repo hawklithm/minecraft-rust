@@ -6108,6 +6108,8 @@ mod player_projectile_packet_tests {
         world.join_vitals(22);
         world.join_player_entity(11);
         world.join_player_entity(22);
+        world.register_broadcast_listener(11);
+        world.register_broadcast_listener(22);
         let arrow = world.shoot_arrow(Some(11), (0.0, 101.0, 0.5), (0.0, 0.0, 5.0));
         let spawn = world.tick_projectiles();
         queue_projectile_outcome(&mut world, &spawn);
@@ -6195,6 +6197,7 @@ mod player_projectile_packet_tests {
             id: mob_id, entity_type: type_id as u32, category,
             x: 2.0, y: 100.0, z: 0.0, age: 0,
         });
+        world.register_broadcast_listener(1);
         let spectral_item = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
         let arrow = world.shoot_bow_projectile(
             None, (0.0, 101.0, 0.0), (3.0, 0.0, 0.0), false, false,
@@ -6226,6 +6229,7 @@ mod player_projectile_packet_tests {
             id: mob_id, entity_type: type_id as u32, category,
             x: 2.0, y: 100.0, z: 0.0, age: 0,
         });
+        world.register_broadcast_listener(1);
         let mut vitals = crate::vitals::Vitals::default();
         vitals.health = 0.25;
         world.mob_vitals.insert(mob_id, vitals);
@@ -7944,6 +7948,7 @@ mod dispatch_player_command_tests {
             let mut world = state.world.lock().unwrap();
             world.join_inventory(1);
             world.player_names.insert(1, "Viewer".into());
+            world.register_broadcast_listener(1);
         }
 
         for command in ["give stone 7", "say blocked", "whitelist on", "stop"] {

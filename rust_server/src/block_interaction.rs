@@ -13316,7 +13316,12 @@ mod tests {
         assert!(w.place_fire(pos));
         assert_eq!(w.block(pos), Some(fire));
         // The first fire tick is 30..39 ticks out, not 1.
-        let first = w.block_ticks.scheduled_tick(pos).unwrap();
+        // `set_block` can leave an older typed tick for the previous state at
+        // this position. Fire replaces only its own typed tick; inspect that
+        // entry instead of the compatibility helper's earliest tick of any type.
+        let first = w.block_ticks.saved_ticks().into_iter()
+            .find(|tick| tick.typed && tick.block_id == fire && tick.pos == pos)
+            .expect("fire owns a scheduled typed tick").trigger_tick;
         assert!(first >= w.block_ticks.ticks + 30 && first <= w.block_ticks.ticks + 39);
 
         // Force age to 15 and drive ticks until it burns out (bounded loop:
@@ -15225,8 +15230,20 @@ mod tests {
         use crate::containers::INPUT_PICKUP;
         let stone = pm_item("stone");
         let key = 142u64;
+        let token = 9702u64;
+        let uuid = [0xE3; 16];
+        let name = "E303ServerSwitch";
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_e303_server_switch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
         let pos = (16, 64, 16);
-        let mut world = BlockWorld::new(9702);
+        let mut world = BlockWorld::with_storage(9702, &dir);
+        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
+        world.commit_player_session_state(key, token, name, uuid, prepared).unwrap();
+        world.join_player_entity(key);
+        world.set_player_pos(key, (16.5, 65.0, 16.5));
 
         // --- phase 1: a chest window holds a cursor stack; player menu also has one.
         world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
@@ -15259,25 +15276,28 @@ mod tests {
             + world.open_menu(key).map(|m| m.carried.count).unwrap_or(0)
             + world.craft_state(key).carried.count;
 
-        // --- the switch: disconnect teardown, then the same player rejoins.
-        world.close_container(key);
-        // `close_container` drains the player-menu cursor as well (E297).
+        // --- the switch uses the production token-owned teardown: close the
+        // remote window, return the player-menu cursor, then persist the snapshot.
+        let cleanup = world.leave_player_session(key, token, true).expect("owning disconnect");
+        assert!(cleanup.save_error.is_none(), "disconnect snapshot must persist");
         assert_eq!(world.craft_state(key).carried.count, 0, "player cursor drained");
-        assert_eq!(
-            world.inventories.get(&key).unwrap().total_items(),
-            before,
-            "both cursors were returned to the inventory before the switch"
-        );
         assert!(world.open_menu(key).is_none(), "no block window survives the switch");
+        drop(world);
 
-        // Rejoin: the inventory is intact and no cursor is stranded.
-        world.join_inventory(key);
+        // Rejoin from the UUID snapshot in a fresh world instance.
+        let mut world = BlockWorld::with_storage(9702, &dir);
+        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
+        world.commit_player_session_state(key, token + 1, name, uuid, prepared).unwrap();
         assert_eq!(
             world.inventories.get(&key).unwrap().total_items(),
             before,
             "the rejoin sees exactly the items that existed before the switch"
         );
         assert!(world.craft_state(key).carried.is_empty(), "no stranded player cursor");
+        drop(world);
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     fn stale_container_click_is_rejected_and_preserves_authoritative_state() {
@@ -19023,6 +19043,7 @@ mod tests {
     #[test]
     fn mob_death_is_single_hit_and_cleans_up_after_twenty_world_ticks() {
         let mut world = BlockWorld::new(1234);
+        world.register_broadcast_listener(1);
         let type_id = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap() as u32;
         let category = crate::entity_types::ENTITY_TYPES.by_id(type_id as usize).unwrap().category;
         let id = world.take_entity_id();
@@ -19828,7 +19849,10 @@ mod tests {
         w.set_block((5, 70, 5), DIRT);
         w.set_block((6, 71, 5), GRASS_BLOCK);
         w.set_block((8, 80, 8), AIR);
+        let key = 1;
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
         let hit = BlockHit {
             hand: 0,
             pos: (5, 70, 5),
@@ -19864,6 +19888,7 @@ mod tests {
 // target (air) directly: the air cell at
         // (5,71,5) IS replaceable, so a hit on it places in
 // place.
+        w.set_player_pos(key, (8.5, 79.0, 8.5));
         let hit_air = BlockHit { pos: (8, 80, 8), ..hit };
         let fx = it.handle_use_item_on(&mut w, hit_air);
         assert_eq!(w.block((8, 80, 8)).unwrap(), DIRT);
@@ -19880,6 +19905,7 @@ mod tests {
         ]);
         // Non-replaceable neighbour -> no placement, but the ack still
 // records.
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         let hit_solid = BlockHit { pos: (5, 71, 5), direction: DIR_EAST, sequence: 9, ..hit };
         let fx = it.handle_use_item_on(&mut w, hit_solid);
         assert!(fx.is_empty());
@@ -20671,8 +20697,11 @@ mod e66_tests {
         let pos = (5, 70, 5);
         let mut w = BlockWorld::new(42);
         w.get_or_generate(0, 0);
+        let key = 66;
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         w.set_block(pos, crate::worldgen::DIRT);
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
         let action = |a: Action, p: Pos, d: u8, seq: u32| PlayerAction {
             action: a,
             pos: p,
@@ -20718,7 +20747,7 @@ mod e70_tests {
     fn world_with(key: u64, stack: Stack) -> BlockWorld {
         let mut w = BlockWorld::new(42);
         w.get_or_generate(0, 0);
-        w.set_player_pos(key, (8.0, 62.0, 8.0));
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         let inv = w.join_inventory(key);
         inv.set_slot(0, stack);
         inv.dirty = false;
@@ -20908,6 +20937,7 @@ mod e71_tests {
     fn world_with(key: u64, stack: Stack) -> BlockWorld {
         let mut w = BlockWorld::new(42);
         w.get_or_generate(0, 0);
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         let inv = w.join_inventory(key);
         inv.set_slot(0, stack);
         inv.dirty = false;
@@ -22358,6 +22388,8 @@ mod e71_tests {
     fn lethal_villager_closes_trade_window_returns_payments_and_rejects_stale_result() {
         let (mut w, key, villager) = merchant_world();
         let other_key = 8;
+        w.register_broadcast_listener(key);
+        w.register_broadcast_listener(other_key);
         w.open_merchant_menu(other_key, villager);
         w.selected_trades.insert(other_key, 2);
         w.join_inventory(key);
@@ -24617,7 +24649,7 @@ mod creative_mode_authority_tests {
     fn creative_world(key: u64, held: Stack) -> BlockWorld {
         let mut world = BlockWorld::new(42);
         world.get_or_generate(0, 0);
-        world.set_player_pos(key, (8.0, 62.0, 8.0));
+        world.set_player_pos(key, (5.5, 69.0, 5.5));
         world.set_player_game_mode(key, GameMode::Creative);
         world.join_inventory(key).set_slot(0, held);
         world
