@@ -889,6 +889,40 @@ pub struct ChunkGenerationJob {
     pub plan: crate::worldgen_plan::WorldgenPlan,
 }
 
+/// Outputs produced by one shared-world simulation step. The runner consumes
+/// these after releasing the world lock, preserving per-step event order while
+/// keeping packet writes outside the lock.
+#[derive(Debug, Default)]
+pub struct WorldSimulationStep {
+    pub fluid_updates: Vec<(Pos, u32)>,
+    pub spawns: crate::mob_spawn::SpawnOutcome,
+    pub ai: crate::mob_ai::AiOutcome,
+    pub projectiles: crate::projectile::ProjectileOutcome,
+    pub minecarts: Vec<(u32, Vec<crate::game_packets_extra::MinecartStep>)>,
+    pub redstone: crate::redstone_runtime::RedstoneOutcome,
+    pub block_entities: crate::block_entities::BlockEntityOutcome,
+    pub item_moves: Vec<(u32, f64)>,
+    pub pickup: crate::inventory::PickupOutcome,
+    pub gravity_updates: Vec<(Pos, u32)>,
+    pub scheduled_block_updates: Vec<(Pos, u32)>,
+    pub random_tick_updates: Vec<(Pos, u32)>,
+    pub game_time: i64,
+    pub vitals_advanced: bool,
+}
+
+/// Due simulation steps in chronological order. Each entry is a complete step,
+/// not a subsystem's independently merged catch-up batch.
+#[derive(Debug, Default)]
+pub struct WorldSimulationBatch {
+    pub steps: Vec<WorldSimulationStep>,
+    pub dropped_backlog: bool,
+}
+
+impl WorldSimulationBatch {
+    pub fn len(&self) -> usize { self.steps.len() }
+    pub fn is_empty(&self) -> bool { self.steps.is_empty() }
+}
+
 impl ChunkGenerationJob {
     pub fn generate(self) -> crate::worldgen::WorldChunk {
         self.plan.generate_chunk(self.x, self.z, self.seed)
@@ -2817,7 +2851,18 @@ impl BlockWorld {
         Some(outcome)
     }
 
+    /// Legacy world-clock-only gate for direct callers/tests. Production
+    /// runners must use `tick_simulation_at`; mixing the two lets this method
+    /// claim a world step without advancing the other phases.
     pub fn tick_world_at(&mut self, now: std::time::Instant) -> u32 {
+        self.tick_world_at_budget(now, None)
+    }
+
+    fn tick_world_at_budget(
+        &mut self,
+        now: std::time::Instant,
+        approved_budget: Option<u32>,
+    ) -> u32 {
         self.pump_generated_fluid_markers(now);
         const STEP: std::time::Duration = std::time::Duration::from_millis(50);
         const MAX_CATCH_UP: u32 = 4;
@@ -2833,16 +2878,19 @@ impl BlockWorld {
         } else {
             STEP
         };
-        let budget = if self.tick_frozen {
-            let n = self.tick_steps_remaining + self.tick_sprint_remaining;
-            if n == 0 {
-                self.last_world_tick = Some(now);
-                return 0;
+        let budget = approved_budget.unwrap_or_else(|| {
+            if self.tick_frozen {
+                self.tick_steps_remaining
+                    .saturating_add(self.tick_sprint_remaining)
+                    .min(MAX_CATCH_UP)
+            } else {
+                MAX_CATCH_UP
             }
-            n.min(MAX_CATCH_UP)
-        } else {
-            MAX_CATCH_UP
-        };
+        });
+        if budget == 0 {
+            self.last_world_tick = Some(now);
+            return 0;
+        }
         let mut ran = 0;
         // 两条 gamerule 在 tick 循环入口读一次：`ServerClockManager#tick` 与
         // `ServerLevel#advanceWeatherCycle` 分别只看 `ADVANCE_TIME` /
@@ -2939,6 +2987,131 @@ impl BlockWorld {
             last
         });
         ran
+    }
+
+    /// Advance the shared simulation clock and run every global subsystem once
+    /// per logical step. Callers must process the returned step batches after
+    /// releasing the world lock; no network writes happen here.
+    /// Non-frozen sprint is currently bounded to at most four steps per normal
+    /// tick-rate cadence; Native's cadence-free sprint scheduling is not yet
+    /// reproduced by this API.
+    pub fn tick_simulation_at(&mut self, now: std::time::Instant) -> WorldSimulationBatch {
+        const MAX_CATCH_UP: u32 = 4;
+
+        let Some(mut last) = self.last_world_tick else {
+            self.last_world_tick = Some(now);
+            self.align_simulation_clocks(now);
+            return WorldSimulationBatch::default();
+        };
+        let step_duration = if self.tick_rate.is_finite() && self.tick_rate > 0.0 {
+            std::time::Duration::from_secs_f64(1.0 / self.tick_rate as f64)
+        } else {
+            std::time::Duration::from_millis(50)
+        };
+        let sprinting = !self.tick_frozen && self.tick_sprint_remaining > 0;
+        let due_ticks = now.duration_since(last).as_nanos() / step_duration.as_nanos();
+        let budget = if self.tick_frozen {
+            self.tick_steps_remaining
+                .saturating_add(self.tick_sprint_remaining)
+                .min(MAX_CATCH_UP)
+        } else if sprinting && due_ticks > 0 {
+            // This core keeps the ordinary tick-rate cadence, then allows a
+            // bounded sprint burst of at most four steps at that cadence.
+            // It is intentionally not a claim of Native's no-cadence sprint.
+            (self.tick_sprint_remaining as u128)
+                .max(due_ticks)
+                .min(MAX_CATCH_UP as u128) as u32
+        } else {
+            MAX_CATCH_UP
+        };
+        if budget == 0 {
+            // Frozen wall time is not a simulation backlog. A later explicit
+            // step starts from the request time rather than replaying the pause.
+            self.last_world_tick = Some(now);
+            self.align_simulation_clocks(now);
+            return WorldSimulationBatch::default();
+        }
+
+        let mut batch = WorldSimulationBatch::default();
+        while (now.duration_since(last) >= step_duration
+            || (sprinting && !batch.steps.is_empty() && self.tick_sprint_remaining > 0))
+            && (batch.steps.len() as u32) < budget
+        {
+            let step_time = last + step_duration;
+            let mut step = self.tick_simulation_step_before_world();
+            let advanced = self.tick_world_at_budget(step_time, Some(1));
+            debug_assert_eq!(advanced, 1, "preflighted simulation step must advance world clock");
+            if sprinting && self.tick_sprint_remaining > 0 {
+                self.tick_sprint_remaining -= 1;
+            }
+            step.vitals_advanced = self.tick_vitals_step();
+            step.gravity_updates = self.tick_gravity_step();
+            step.scheduled_block_updates = self.tick_block_ticks();
+            step.random_tick_updates = self.tick_random_ticks();
+            step.game_time = self.clock.game_time;
+            self.align_simulation_clocks(step_time);
+            batch.steps.push(step);
+            last = step_time;
+        }
+
+        if sprinting && !batch.steps.is_empty() {
+            // Sprint may have advanced logical time beyond the wall-clock
+            // cadence. Rebase once so later callers cannot replay the burst or
+            // inherit artificial catch-up debt.
+            batch.dropped_backlog = now.duration_since(last) >= step_duration;
+            self.last_world_tick = Some(now);
+            self.align_simulation_clocks(now);
+        } else if now.duration_since(last) >= step_duration {
+            // Keep the existing bounded catch-up policy: discard excess debt so
+            // a slow frame cannot create an unbounded recovery spiral.
+            self.last_world_tick = Some(now);
+            self.align_simulation_clocks(now);
+            batch.dropped_backlog = true;
+        } else {
+            self.last_world_tick = Some(last);
+        }
+        batch
+    }
+
+    fn align_simulation_clocks(&mut self, now: std::time::Instant) {
+        self.last_world_tick = Some(now);
+        self.last_fluid_tick = Some(now);
+        self.last_spawn_tick = Some(now);
+        self.last_ai_tick = Some(now);
+        self.last_projectile_tick = Some(now);
+        self.last_minecart_tick = Some(now);
+        self.last_redstone_tick = Some(now);
+        self.last_block_entity_tick = Some(now);
+        self.last_vitals_tick = Some(now);
+        self.last_gravity_tick = Some(now);
+        self.last_item_tick = Some(now);
+        self.last_pickup_tick = Some(now);
+    }
+
+    fn tick_simulation_step_before_world(&mut self) -> WorldSimulationStep {
+        let mut step = WorldSimulationStep::default();
+        step.fluid_updates = std::mem::take(&mut self.pending_fluid_updates);
+        step.fluid_updates.extend(self.tick_fluids());
+        step.spawns = self.tick_spawns(self.difficulty != crate::food::Difficulty::Peaceful);
+        step.ai = self.tick_ai();
+        step.projectiles = self.tick_projectiles();
+        for hit in &step.projectiles.hits {
+            if hit.spectral {
+                self.apply_spectral_arrow_glowing_to_mob(hit.victim);
+            }
+        }
+        for hit in &step.projectiles.player_hits {
+            if hit.spectral {
+                self.apply_spectral_arrow_glowing_to_player(hit.victim_key);
+            }
+        }
+        step.minecarts = self.tick_minecarts_one_simulation_step();
+        self.sync_minecart_riders();
+        step.redstone = self.tick_redstone();
+        step.block_entities = self.tick_block_entities();
+        step.item_moves = self.step_items();
+        step.pickup = self.tick_pickup();
+        step
     }
 
     /// `ServerPlayer#doTick` -> `FoodData#tick`: one hunger tick for
@@ -5467,6 +5640,10 @@ impl BlockWorld {
             return false;
         }
         self.last_vitals_tick = Some(now);
+        self.tick_vitals_step()
+    }
+
+    fn tick_vitals_step(&mut self) -> bool {
         for vitals in self.vitals.values_mut() {
             vitals.tick_timers();
         }
@@ -5914,6 +6091,9 @@ impl BlockWorld {
             last += STEP;
             ran += 1;
         }
+        if ran > 0 {
+            self.last_item_tick = Some(if now.duration_since(last) >= STEP { now } else { last });
+        }
         moves
     }
 
@@ -6112,6 +6292,9 @@ impl BlockWorld {
             outcome.taken.extend(step.taken);
             last += STEP;
             ran += 1;
+        }
+        if ran > 0 {
+            self.last_pickup_tick = Some(if now.duration_since(last) >= STEP { now } else { last });
         }
         outcome
     }
@@ -9515,7 +9698,6 @@ impl BlockWorld {
 
     pub fn tick_gravity_at(&mut self, now: std::time::Instant) -> Vec<(Pos, u32)> {
         const STEP: std::time::Duration = std::time::Duration::from_millis(50);
-        const MAX: usize = 64;
         let due = match self.last_gravity_tick {
             Some(last) => now.duration_since(last) >= STEP,
             None => true,
@@ -9524,6 +9706,11 @@ impl BlockWorld {
             return Vec::new();
         }
         self.last_gravity_tick = Some(now);
+        self.tick_gravity_step()
+    }
+
+    fn tick_gravity_step(&mut self) -> Vec<(Pos, u32)> {
+        const MAX: usize = 64;
         let mut updates = Vec::new();
         let pending: Vec<Pos> = self.gravity_queue.iter().copied().take(MAX).collect();
         for pos in pending {
@@ -20714,6 +20901,192 @@ mod e71_tests {
             w.tick_world_at(t0 + std::time::Duration::from_millis(ms));
         }
         assert_eq!(w.clock.game_time, 20);
+    }
+
+    #[test]
+    fn shared_simulation_catch_up_keeps_projectile_hit_in_its_fourth_step() {
+        let mut world = BlockWorld::new(0x51_4D_00_01);
+        let mob_type = crate::entity_types::ENTITY_TYPES.id_of("wither").unwrap() as u32;
+        let category = crate::entity_types::ENTITY_TYPES.by_id(mob_type as usize).unwrap().category;
+        let mob_id = world.take_entity_id();
+        let mob_pos = (9.0, 64.0, 0.5);
+        world.mobs.insert(mob_id, crate::mob_spawn::Mob {
+            id: mob_id, entity_type: mob_type, category,
+            x: mob_pos.0, y: mob_pos.1, z: mob_pos.2, age: 0,
+        });
+        let mut vitals = crate::vitals::Vitals::default();
+        vitals.health = 1.0;
+        world.mob_vitals.insert(mob_id, vitals);
+        let mut brain = crate::mob_ai::MobBrain::new(mob_pos);
+        brain.stroll_hold = 1_000;
+        world.mob_ai.brains.insert(mob_id, brain);
+        // Keep the hostile mob inside despawn range without activating its
+        // nearby-player chase goal.
+        world.players.insert(77, (100.0, 64.0, 0.5));
+
+        let t0 = std::time::Instant::now();
+        assert!(world.tick_simulation_at(t0).is_empty(), "first call seeds the shared clock");
+        let spectral = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let arrow = world.shoot_bow_projectile(
+            None,
+            (0.5, 65.0, 0.5),
+            (2.4, 0.0, 0.0),
+            false,
+            false,
+            crate::projectile::ArrowKind::Spectral,
+            crate::inventory::Stack::of(spectral, 1),
+        );
+        // Consume the spawn-only tick. The four due simulation ticks below are
+        // the arrow's first four movement steps.
+        world.tick_projectiles();
+
+        let batch = world.tick_simulation_at(t0 + std::time::Duration::from_millis(200));
+        assert_eq!(batch.len(), 4);
+        assert!(!batch.dropped_backlog);
+        assert!(batch.steps[..3].iter().all(|step| step.projectiles.hits.is_empty()));
+        assert_eq!(batch.steps[3].projectiles.hits.len(), 1);
+        assert_eq!(batch.steps[3].projectiles.hits[0].arrow, arrow);
+        assert!(batch.steps[3].projectiles.hits[0].died);
+        assert!(batch.steps[3].projectiles.hits[0].spectral);
+        assert_eq!(batch.steps.iter().map(|step| step.game_time).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(world.mob_death_ticks.get(&mob_id), Some(&1),
+            "only the hit's own world step advances the new death timer");
+        let glowing = crate::mob_effects::MOB_EFFECTS.id_of("glowing").unwrap() as u32;
+        assert_eq!(world.mob_active_effects[&mob_id].get(glowing).unwrap().details.duration, 199,
+            "the newly applied effect advances only through the hit step");
+
+        let duplicate = world.tick_simulation_at(t0 + std::time::Duration::from_millis(200));
+        assert!(duplicate.is_empty(), "a second connection at the same instant cannot replay steps");
+        assert_eq!(world.tick_world_at(t0 + std::time::Duration::from_millis(200)), 0,
+            "the legacy gate shares the scheduler baseline and cannot consume another step");
+        assert_eq!(world.clock.game_time, 4);
+        assert_eq!(world.mob_ai.game_time, 4);
+        assert_eq!(world.fluid.ticks, 4);
+    }
+
+    #[test]
+    fn shared_simulation_third_step_hit_advances_effect_only_through_that_step() {
+        let mut world = BlockWorld::new(0x51_4D_00_04);
+        let mob_type = crate::entity_types::ENTITY_TYPES.id_of("wither").unwrap() as u32;
+        let category = crate::entity_types::ENTITY_TYPES.by_id(mob_type as usize).unwrap().category;
+        let mob_id = world.take_entity_id();
+        let mob_pos = (8.1, 64.0, 0.5);
+        world.mobs.insert(mob_id, crate::mob_spawn::Mob {
+            id: mob_id, entity_type: mob_type, category,
+            x: mob_pos.0, y: mob_pos.1, z: mob_pos.2, age: 0,
+        });
+        let mut vitals = crate::vitals::Vitals::default();
+        vitals.health = 1.0;
+        world.mob_vitals.insert(mob_id, vitals);
+        let mut brain = crate::mob_ai::MobBrain::new(mob_pos);
+        brain.stroll_hold = 1_000;
+        world.mob_ai.brains.insert(mob_id, brain);
+        world.players.insert(77, (100.0, 64.0, 0.5));
+
+        let t0 = std::time::Instant::now();
+        assert!(world.tick_simulation_at(t0).is_empty());
+        let spectral = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
+        let arrow = world.shoot_bow_projectile(
+            None, (0.5, 65.0, 0.5), (2.4, 0.0, 0.0), false, false,
+            crate::projectile::ArrowKind::Spectral,
+            crate::inventory::Stack::of(spectral, 1),
+        );
+        world.tick_projectiles();
+
+        // Tests this scheduler's projectile-before-world-step ordering only;
+        // Native entity tick ordering for a same-tick hit is not verified here.
+        let batch = world.tick_simulation_at(t0 + std::time::Duration::from_millis(150));
+        assert_eq!(batch.len(), 3);
+        assert!(batch.steps[..2].iter().all(|step| step.projectiles.hits.is_empty()));
+        assert_eq!(batch.steps[2].projectiles.hits.len(), 1);
+        assert_eq!(batch.steps[2].projectiles.hits[0].arrow, arrow);
+        assert!(batch.steps[2].projectiles.hits[0].died);
+        assert!(batch.steps[2].projectiles.hits[0].spectral);
+        assert_eq!(world.mob_death_ticks.get(&mob_id), Some(&1));
+        let glowing = crate::mob_effects::MOB_EFFECTS.id_of("glowing").unwrap() as u32;
+        assert_eq!(world.mob_active_effects[&mob_id].get(glowing).unwrap().details.duration, 199);
+        assert!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(150)).is_empty());
+    }
+
+    #[test]
+    fn shared_simulation_sprint_bursts_at_cadence_and_does_not_replay_for_other_callers() {
+        let mut world = BlockWorld::new(0x51_4D_00_05);
+        let t0 = std::time::Instant::now();
+        assert!(world.tick_simulation_at(t0).is_empty());
+        world.tick_sprint_remaining = 10;
+
+        let first = world.tick_simulation_at(t0 + std::time::Duration::from_millis(50));
+        assert_eq!(first.len(), 4, "a cadence-triggered sprint batch is bounded to four steps");
+        assert_eq!(world.tick_sprint_remaining, 6);
+        assert_eq!(world.clock.game_time, 4);
+        assert!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(50)).is_empty(),
+            "another caller at the same instant cannot consume the same sprint batch");
+        assert_eq!(world.tick_sprint_remaining, 6);
+
+        let second = world.tick_simulation_at(t0 + std::time::Duration::from_millis(100));
+        assert_eq!(second.len(), 4);
+        assert_eq!(world.tick_sprint_remaining, 2);
+        assert_eq!(world.clock.game_time, 8);
+        assert!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(125)).is_empty(),
+            "sprint retains the ordinary tick-rate cadence in this bounded implementation");
+        let third = world.tick_simulation_at(t0 + std::time::Duration::from_millis(150));
+        assert_eq!(third.len(), 2, "remaining sprint quota is exact");
+        assert_eq!(world.tick_sprint_remaining, 0);
+        assert_eq!(world.clock.game_time, 10);
+        assert!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(175)).is_empty());
+        assert_eq!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(200)).len(), 1,
+            "ordinary rate resumes after sprint quota is consumed");
+        assert_eq!(world.clock.game_time, 11);
+    }
+
+    #[test]
+    fn shared_simulation_freeze_and_step_gate_every_phase_together() {
+        let mut world = BlockWorld::new(0x51_4D_00_02);
+        let t0 = std::time::Instant::now();
+        assert!(world.tick_simulation_at(t0).is_empty());
+        world.tick_frozen = true;
+        assert!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(500)).is_empty());
+        assert_eq!(world.clock.game_time, 0);
+        assert_eq!(world.mob_ai.game_time, 0);
+        assert_eq!(world.fluid.ticks, 0);
+
+        world.tick_steps_remaining = 2;
+        let first = world.tick_simulation_at(t0 + std::time::Duration::from_millis(550));
+        assert_eq!(first.len(), 1);
+        assert_eq!(world.tick_steps_remaining, 1);
+        assert!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(550)).is_empty());
+        let second = world.tick_simulation_at(t0 + std::time::Duration::from_millis(600));
+        assert_eq!(second.len(), 1);
+        assert_eq!(world.tick_steps_remaining, 0);
+        assert!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(650)).is_empty());
+        assert_eq!(world.clock.game_time, 2);
+        assert_eq!(world.mob_ai.game_time, 2);
+        assert_eq!(world.fluid.ticks, 2);
+
+        world.tick_sprint_remaining = 2;
+        assert_eq!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(700)).len(), 1);
+        assert_eq!(world.tick_sprint_remaining, 1);
+        assert_eq!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(750)).len(), 1);
+        assert_eq!(world.tick_sprint_remaining, 0);
+        assert_eq!(world.clock.game_time, 4);
+    }
+
+    #[test]
+    fn shared_simulation_applies_one_tick_rate_and_drops_backlog_after_four_steps() {
+        let mut world = BlockWorld::new(0x51_4D_00_03);
+        world.tick_rate = 30.0;
+        let t0 = std::time::Instant::now();
+        assert!(world.tick_simulation_at(t0).is_empty());
+        assert!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(33)).is_empty());
+        assert_eq!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(34)).len(), 1);
+        assert_eq!(world.clock.game_time, 1);
+
+        let delayed = world.tick_simulation_at(t0 + std::time::Duration::from_millis(534));
+        assert_eq!(delayed.len(), 4, "the shared scheduler keeps the bounded catch-up cap");
+        assert!(delayed.dropped_backlog);
+        assert_eq!(world.clock.game_time, 5);
+        assert!(world.tick_simulation_at(t0 + std::time::Duration::from_millis(534)).is_empty(),
+            "discarded backlog cannot replay on another connection");
     }
 
     #[test]

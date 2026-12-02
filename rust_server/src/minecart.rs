@@ -479,37 +479,48 @@ impl BlockWorld {
             self.last_minecart_tick = Some(now);
             return out;
         };
-        let interval = crate::entity_types::update_interval_of("minecart");
         let mut ran = 0;
         while now.duration_since(last) >= STEP && ran < MAX_CATCH_UP {
-            // `ServerEntity.tickCount` is per entity, so carts spawned on
-            // different ticks flush their accumulated steps on different phases.
-            let mut due_ids = std::collections::BTreeSet::new();
-            for id in self.minecarts.keys().copied() {
-                let ticks = self.minecart_sync_ticks.entry(id).or_insert(0);
-                if interval != u32::MAX && (interval == 1 || *ticks % interval == 0) {
-                    due_ids.insert(id);
-                }
-                *ticks = ticks.wrapping_add(1);
-            }
-            for (id, step) in self.tick_minecarts() {
-                self.minecart_pending_steps.entry(id).or_default().push(step);
-            }
-            for id in due_ids {
-                if let Some(steps) = self.minecart_pending_steps.remove(&id) {
-                    match out.iter_mut().find(|(existing, _)| *existing == id) {
-                        Some((_, merged)) => merged.extend(steps),
-                        None => out.push((id, steps)),
-                    }
+            let step = self.tick_minecarts_one_simulation_step();
+            for (id, steps) in step {
+                match out.iter_mut().find(|(existing, _)| *existing == id) {
+                    Some((_, merged)) => merged.extend(steps),
+                    None => out.push((id, steps)),
                 }
             }
-            self.minecart_sync_ticks.retain(|id, _| self.minecarts.contains_key(id));
             last += STEP;
             ran += 1;
         }
         if ran > 0 {
             self.last_minecart_tick = Some(last);
         }
+        out
+    }
+
+    /// Advance minecarts and their per-entity movement-sync cadence once.
+    /// Shared-world simulation calls this exactly once inside each logical tick.
+    pub(crate) fn tick_minecarts_one_simulation_step(
+        &mut self,
+    ) -> Vec<(u32, Vec<MinecartStep>)> {
+        let interval = crate::entity_types::update_interval_of("minecart");
+        let mut due_ids = std::collections::BTreeSet::new();
+        for id in self.minecarts.keys().copied() {
+            let ticks = self.minecart_sync_ticks.entry(id).or_insert(0);
+            if interval != u32::MAX && (interval == 1 || *ticks % interval == 0) {
+                due_ids.insert(id);
+            }
+            *ticks = ticks.wrapping_add(1);
+        }
+        for (id, step) in self.tick_minecarts() {
+            self.minecart_pending_steps.entry(id).or_default().push(step);
+        }
+        let mut out = Vec::new();
+        for id in due_ids {
+            if let Some(steps) = self.minecart_pending_steps.remove(&id) {
+                out.push((id, steps));
+            }
+        }
+        self.minecart_sync_ticks.retain(|id, _| self.minecarts.contains_key(id));
         out
     }
 
