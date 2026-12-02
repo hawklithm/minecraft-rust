@@ -712,6 +712,22 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
         &mut sections, &sampler, chunk_x, chunk_z, sampler.height(),
     ).expect("pinned Nether Wastes material noises must evaluate");
 
+    let mut ocean_floor_height_cache = std::collections::HashMap::new();
+    crate::feature_placement::apply_nether_ore_gravel_halo(
+        &mut sections, chunk_x, chunk_z, seed as i64,
+        |x, y, z| Ok(nether_ore_gravel_biome_allowed(sample_nether_biome_at(&sampler, x, y, z)?)),
+        |x, z| {
+            if let Some(height) = ocean_floor_height_cache.get(&(x, z)) {
+                return Ok(*height);
+            }
+            let height = sample_nether_ocean_floor_height(
+                &sampler, x, z, bedrock_floor_factory, bedrock_roof_factory, noise_top_y,
+            )?;
+            ocean_floor_height_cache.insert((x, z), height);
+            Ok(height)
+        },
+    ).expect("pinned Nether ore_gravel_nether biome samples must evaluate");
+
     let heightmaps = compute_heightmaps_for_min_y(
         &sections, profile.min_y, &std::collections::HashMap::new(),
     );
@@ -834,6 +850,59 @@ fn resolve_nether_biome(temperature: f32, humidity: f32) -> &'static str {
         }
     }
     best
+}
+
+fn sample_nether_biome_at(
+    sampler: &crate::density_dag::NetherDensitySampler,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Result<&'static str, String> {
+    use crate::density_dag::DensityVolume;
+
+    let volume = DensityVolume::new(
+        1, 1, 1,
+        x.div_euclid(4) * 4,
+        y.div_euclid(4) * 4,
+        z.div_euclid(4) * 4,
+        4, 4, 4,
+    )?;
+    let temperature = sampler.sample_volume("temperature", &volume)?
+        .into_iter().next().ok_or_else(|| "empty Nether temperature sample".to_string())?;
+    let humidity = sampler.sample_volume("vegetation", &volume)?
+        .into_iter().next().ok_or_else(|| "empty Nether vegetation sample".to_string())?;
+    Ok(resolve_nether_biome(temperature, humidity))
+}
+
+fn nether_ore_gravel_biome_allowed(biome: &str) -> bool {
+    // The pinned Nether preset lists ore_gravel_nether in these four biome
+    // feature sets; basalt_deltas is the only preset biome that omits it.
+    matches!(biome,
+        "nether_wastes" | "soul_sand_valley" | "crimson_forest" | "warped_forest")
+}
+
+// shortcut: Native FEATURES sees OCEAN_FLOOR_WG after carvers, but this Nether
+// producer does not run carvers; carved source windows can therefore differ.
+fn sample_nether_ocean_floor_height(
+    sampler: &crate::density_dag::NetherDensitySampler,
+    x: i32,
+    z: i32,
+    bedrock_floor_factory: i64,
+    bedrock_roof_factory: i64,
+    noise_top_y: i32,
+) -> Result<i32, String> {
+    for y in (sampler.min_y()..sampler.max_y_exclusive()).rev() {
+        let bedrock = legacy_vertical_gradient(
+            bedrock_floor_factory, x, y, z, sampler.min_y(), sampler.min_y() + 5,
+        ) || !legacy_vertical_gradient(
+            bedrock_roof_factory, x, y, z, noise_top_y - 5, noise_top_y,
+        );
+        if bedrock || crate::terrain::is_solid_density(sampler.sample_final_density(x, y, z)?) {
+            // Surface replacement changes only solid-to-solid blocks in this range.
+            return Ok(y + 1);
+        }
+    }
+    Ok(sampler.min_y())
 }
 
 /// The former bounded L6 terrain source, kept as a regression reference and a
@@ -1808,6 +1877,16 @@ mod tests {
     }
 
     #[test]
+    fn ore_gravel_feature_membership_matches_all_nether_preset_biomes() {
+        for biome in ["nether_wastes", "soul_sand_valley", "crimson_forest", "warped_forest"] {
+            assert!(nether_ore_gravel_biome_allowed(biome),
+                "ore_gravel_nether is present in {biome}'s Native feature list");
+        }
+        assert!(!nether_ore_gravel_biome_allowed("basalt_deltas"),
+            "basalt_deltas omits ore_gravel_nether");
+    }
+
+    #[test]
     fn nether_wastes_gravel_matches_native_surface_oracle_and_negative_samples() {
         let gravel = block_id("gravel").unwrap();
         let local = |world: i32, chunk: i32| {
@@ -1840,14 +1919,10 @@ mod tests {
             "material rules remain limited to the 0..128 noise range");
     }
 
-    // These Native outputs are retained as an explicit unimplemented boundary.
-    // The pinned jar places minecraft:ore_gravel_nether at Nether Wastes feature
-    // step 7; its ore feature replaces netherrack at y=5..41, after the surface
-    // material pass. The sampled columns have no air above y=33..35, so these
-    // gravel blocks cannot be explained by the Wastes floor material rule.
+    // Finite saved-chunk samples for ore_gravel_nether through the production
+    // entry point. These do not establish full Nether decoration parity.
     #[test]
-    #[ignore = "requires the Native ore_gravel_nether feature stage, outside the surface-material slice"]
-    fn native_gravel_feature_oracle_requires_ore_gravel_nether() {
+    fn native_production_ore_gravel_matches_two_seed_saved_samples() {
         let gravel = block_id("gravel").unwrap();
         let local = |world: i32, chunk: i32| {
             usize::try_from(world - chunk * 16).expect("oracle coordinate belongs to fixture chunk")
@@ -1861,6 +1936,15 @@ mod tests {
             "Native negative gravel sample at (160,32,-152)");
         assert_ne!(second.block_at(local(164, 10), 31, local(-152, -10)), gravel,
             "Native negative gravel sample at (164,31,-152)");
+
+        // A second Native save (seed 42) supplies a negative-coordinate source
+        // attempt at (-13,21,21); these target-chunk blocks are in its exact
+        // size-33 candidate volume and are present as gravel in the saved MCA.
+        let first = generate_nether_chunk(-1, 1, 42);
+        for (x, y, z) in [(-12, 19, 18), (-12, 19, 19), (-11, 19, 18), (-11, 19, 19)] {
+            assert_eq!(first.block_at(local(x, -1), y, local(z, 1)), gravel,
+                "Native seed 42 gravel at ({x},{y},{z})");
+        }
     }
 
     #[test]

@@ -170,6 +170,268 @@ pub fn feature_seed(decoration: i64, index: i32, step: i32) -> i64 {
         .wrapping_add(10_000i64.wrapping_mul(step as i64))
 }
 
+// Native FeatureSorter over the five pinned Nether preset biomes places this
+// feature at sorted step-7 index 17 (verified by the retained Native probe).
+const NETHER_ORE_GRAVEL_FEATURE_INDEX: i32 = 17;
+const NETHER_ORE_GRAVEL_STEP: i32 = 7;
+
+/// `WorldgenRandom` wraps an `XoroshiroRandomSource` but inherits
+/// `BitRandomSource` methods from `LegacyRandomSource`; do not use the wrapped
+/// Xoroshiro's bounded-int/long/double methods directly for placed features.
+#[derive(Clone)]
+struct NativeWorldgenRandom {
+    source: Xoroshiro128PlusPlus,
+}
+
+impl NativeWorldgenRandom {
+    fn new(seed: i64) -> Self {
+        Self { source: Xoroshiro128PlusPlus::new(seed) }
+    }
+
+    fn set_seed(&mut self, seed: i64) {
+        self.source = Xoroshiro128PlusPlus::new(seed);
+    }
+
+    fn next_bits(&mut self, bits: u32) -> u32 {
+        (self.source.next_long() as u64 >> (64 - bits)) as u32
+    }
+
+    fn next_long(&mut self) -> i64 {
+        let upper = self.next_bits(32) as i32 as i64;
+        let lower = self.next_bits(32) as i32 as i64;
+        upper.wrapping_shl(32).wrapping_add(lower)
+    }
+
+    fn next_int_bounded(&mut self, bound: i32) -> i32 {
+        assert!(bound > 0, "Bound must be positive");
+        if bound & (bound - 1) == 0 {
+            return ((bound as i64 * self.next_bits(31) as i64) >> 31) as i32;
+        }
+        loop {
+            let bits = self.next_bits(31) as i32;
+            let value = bits % bound;
+            if bits.wrapping_sub(value).wrapping_add(bound - 1) >= 0 {
+                return value;
+            }
+        }
+    }
+
+    fn next_float(&mut self) -> f32 {
+        self.next_bits(24) as f32 * 5.960_464_5e-8f32
+    }
+
+    fn next_double(&mut self) -> f64 {
+        let bits = ((self.next_bits(26) as u64) << 27) + self.next_bits(27) as u64;
+        bits as f64 * 1.110_223_024_625_156_5e-16
+    }
+}
+
+fn native_worldgen_decoration_seed(seed: i64, block_x: i32, block_z: i32) -> i64 {
+    let mut random = NativeWorldgenRandom::new(seed);
+    random.set_seed(seed);
+    let x_scale = random.next_long() | 1;
+    let z_scale = random.next_long() | 1;
+    (block_x as i64)
+        .wrapping_mul(x_scale)
+        .wrapping_add((block_z as i64).wrapping_mul(z_scale))
+        ^ seed
+}
+
+// `Mth.sin((double)(PI_F * (i / 33.0F)))` values from the pinned 26.3
+// Mth lookup table. OreFeature's size-33 spheres use exactly these inputs.
+const NETHER_GRAVEL_SIN_PI_FRACTION_BITS: [u32; 33] = [
+    0, 1036155961, 1044493285, 1049637962, 1052655690, 1055560496, 1057645341,
+    1058945991, 1060152723, 1061254608, 1062241666, 1063104959, 1063836667,
+    1064430164, 1064880074, 1065182323, 1065334174, 1065334250, 1065182552,
+    1064880453, 1064430690, 1063837335, 1063105763, 1062242599, 1061255661,
+    1060153887, 1058947255, 1057646694, 1055563356, 1052658677, 1049641049,
+    1044499603, 1036168770,
+];
+
+/// Place the Native Nether Wastes `ore_gravel_nether` feature into one output
+/// chunk. `biome_at` samples the source attempt's quart biome. Neighboring
+/// source chunks are read in deterministic z/x order; writes are clipped to
+/// `destination_chunk` so generation never mutates an already published chunk.
+/// This implements only this placed feature, not the rest of decoration step 7.
+pub fn apply_nether_ore_gravel_halo<F, H>(
+    sections: &mut [WorldSection],
+    destination_chunk_x: i32,
+    destination_chunk_z: i32,
+    seed: i64,
+    mut biome_at: F,
+    mut ocean_floor_height_at: H,
+) -> Result<usize, String>
+where
+    F: FnMut(i32, i32, i32) -> Result<bool, String>,
+    H: FnMut(i32, i32) -> Result<i32, String>,
+{
+    let origin_x = destination_chunk_x.checked_mul(16)
+        .ok_or_else(|| "Nether destination chunk x overflows block coordinates".to_string())?;
+    let origin_z = destination_chunk_z.checked_mul(16)
+        .ok_or_else(|| "Nether destination chunk z overflows block coordinates".to_string())?;
+    let end_x = origin_x.checked_add(15)
+        .ok_or_else(|| "Nether destination chunk x bounds overflow".to_string())?;
+    let end_z = origin_z.checked_add(15)
+        .ok_or_else(|| "Nether destination chunk z bounds overflow".to_string())?;
+    let Some(netherrack) = block_id("netherrack") else {
+        return Err("Native Nether netherrack block is not registered".into());
+    };
+    let Some(gravel) = block_id("gravel") else {
+        return Err("Native Nether gravel block is not registered".into());
+    };
+
+    let mut placed = 0;
+    for dz in -1..=1 {
+        let source_z = destination_chunk_z.checked_add(dz)
+            .ok_or_else(|| "Nether halo source chunk z overflows".to_string())?;
+        let source_origin_z = source_z.checked_mul(16)
+            .ok_or_else(|| "Nether halo source block z overflows".to_string())?;
+        for dx in -1..=1 {
+            let source_x = destination_chunk_x.checked_add(dx)
+                .ok_or_else(|| "Nether halo source chunk x overflows".to_string())?;
+            let source_origin_x = source_x.checked_mul(16)
+                .ok_or_else(|| "Nether halo source block x overflows".to_string())?;
+            let decoration = native_worldgen_decoration_seed(seed, source_origin_x, source_origin_z);
+            let mut rng = NativeWorldgenRandom::new(feature_seed(
+                decoration,
+                NETHER_ORE_GRAVEL_FEATURE_INDEX,
+                NETHER_ORE_GRAVEL_STEP,
+            ));
+
+            for _ in 0..2 {
+                let wx = source_origin_x + rng.next_int_bounded(16);
+                let wz = source_origin_z + rng.next_int_bounded(16);
+                let y = 5 + rng.next_int_bounded(37);
+                if biome_at(wx, y, wz)? && nether_gravel_height_preflight(
+                    wx, y, wz, &mut ocean_floor_height_at,
+                )? {
+                    placed += place_nether_gravel_vein(
+                        sections, origin_x, end_x, origin_z, end_z,
+                        &mut rng, wx, y, wz, netherrack, gravel,
+                    );
+                }
+            }
+        }
+    }
+    Ok(placed)
+}
+
+fn nether_gravel_height_preflight<F>(
+    wx: i32,
+    y: i32,
+    wz: i32,
+    height_at: &mut F,
+) -> Result<bool, String>
+where
+    F: FnMut(i32, i32) -> Result<i32, String>,
+{
+    // OreFeature(place) uses ceil(spread)=5 and ceil(radius bound)=3,
+    // probing x/z in [-8,+8] and comparing against y-2-3.
+    let min_x = wx.checked_sub(8).ok_or_else(|| "ore_gravel height window x underflows".to_string())?;
+    let max_x = wx.checked_add(8).ok_or_else(|| "ore_gravel height window x overflows".to_string())?;
+    let min_z = wz.checked_sub(8).ok_or_else(|| "ore_gravel height window z underflows".to_string())?;
+    let max_z = wz.checked_add(8).ok_or_else(|| "ore_gravel height window z overflows".to_string())?;
+    let min_height = y - 5;
+    for x in min_x..=max_x {
+        for z in min_z..=max_z {
+            if min_height <= height_at(x, z)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn place_nether_gravel_vein(
+    sections: &mut [WorldSection],
+    min_x: i32,
+    max_x: i32,
+    min_z: i32,
+    max_z: i32,
+    rng: &mut NativeWorldgenRandom,
+    wx: i32,
+    y: i32,
+    wz: i32,
+    netherrack: u32,
+    gravel: u32,
+) -> usize {
+    const SIZE: usize = 33;
+    let dir = rng.next_float() * std::f32::consts::PI;
+    let spread = SIZE as f32 / 8.0;
+    let dir_sin = (dir as f64).sin();
+    let dir_cos = (dir as f64).cos();
+    let (x0, x1) = (wx as f64 + dir_sin * spread as f64, wx as f64 - dir_sin * spread as f64);
+    let (z0, z1) = (wz as f64 + dir_cos * spread as f64, wz as f64 - dir_cos * spread as f64);
+    let (y0, y1) = (
+        (y + rng.next_int_bounded(3) - 2) as f64,
+        (y + rng.next_int_bounded(3) - 2) as f64,
+    );
+
+    let mut spheres = Vec::with_capacity(SIZE);
+    for i in 0..SIZE {
+        let t = i as f32 / SIZE as f32;
+        let td = t as f64;
+        let xx = x0 + (x1 - x0) * td;
+        let yy = y0 + (y1 - y0) * td;
+        let zz = z0 + (z1 - z0) * td;
+        let radius_scale = rng.next_double() * SIZE as f64 / 16.0;
+        let mth_sin = f32::from_bits(NETHER_GRAVEL_SIN_PI_FRACTION_BITS[i]);
+        let radius = (((mth_sin + 1.0) as f64 * radius_scale) + 1.0) / 2.0;
+        spheres.push((xx, yy, zz, radius));
+    }
+
+    for i in 0..spheres.len() {
+        if spheres[i].3 <= 0.0 { continue; }
+        for j in i + 1..spheres.len() {
+            if spheres[j].3 <= 0.0 { continue; }
+            let (dx, dy, dz, dr) = (
+                spheres[i].0 - spheres[j].0,
+                spheres[i].1 - spheres[j].1,
+                spheres[i].2 - spheres[j].2,
+                spheres[i].3 - spheres[j].3,
+            );
+            if dr * dr > dx * dx + dy * dy + dz * dz {
+                if dr > 0.0 {
+                    spheres[j].3 = -1.0;
+                } else {
+                    spheres[i].3 = -1.0;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut changed = 0;
+    for (cx, cy, cz, radius) in spheres {
+        if radius <= 0.0 { continue; }
+        let x_min = (cx - radius).floor() as i32;
+        let x_max = (cx + radius).floor() as i32;
+        let y_min = (cy - radius).floor() as i32;
+        let y_max = (cy + radius).floor() as i32;
+        let z_min = (cz - radius).floor() as i32;
+        let z_max = (cz + radius).floor() as i32;
+        for by in y_min.max(0)..=y_max.min(255) {
+            for bx in x_min.max(min_x)..=x_max.min(max_x) {
+                for bz in z_min.max(min_z)..=z_max.min(max_z) {
+                    let dx = (bx as f64 + 0.5 - cx) / radius;
+                    let dy = (by as f64 + 0.5 - cy) / radius;
+                    let dz = (bz as f64 + 0.5 - cz) / radius;
+                    if dx * dx + dy * dy + dz * dz >= 1.0 { continue; }
+                    let lx = (bx - min_x) as usize;
+                    let lz = (bz - min_z) as usize;
+                    let yi = by as usize;
+                    let Some(section) = sections.get_mut(yi / 16) else { continue; };
+                    if section.get(lx, yi % 16, lz) == netherrack {
+                        section.set(lx, yi % 16, lz, gravel);
+                        changed += 1;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// `RandomSpreadStructurePlacement.getPotentialStructureChunk` for the 26.3
 /// igloo set (spacing 32, separation 8, linear spread, salt 14357618).
 pub fn igloo_candidate_chunk(seed: i64, source_chunk_x: i32, source_chunk_z: i32) -> (i32, i32) {
@@ -621,6 +883,192 @@ mod tests {
                 s
             })
             .collect()
+    }
+
+    fn netherrack_nether_sections() -> Vec<WorldSection> {
+        let netherrack = block_id("netherrack").unwrap();
+        (0..16)
+            .map(|i| {
+                let mut s = WorldSection::empty(i as i8);
+                for z in 0..16 {
+                    for x in 0..16 {
+                        for y in 0..16 {
+                            s.set(x, y, z, netherrack);
+                        }
+                    }
+                }
+                s
+            })
+            .collect()
+    }
+
+    fn nether_chunk_block(sections: &[WorldSection], chunk_x: i32, chunk_z: i32, x: i32, y: i32, z: i32) -> u32 {
+        assert!((0..16).contains(&(x - chunk_x * 16)));
+        assert!((0..16).contains(&(z - chunk_z * 16)));
+        sections[y as usize / 16].get((x - chunk_x * 16) as usize, y as usize % 16, (z - chunk_z * 16) as usize)
+    }
+
+    #[test]
+    fn native_worldgen_random_matches_decoration_and_attempt_fixtures() {
+        // Values were captured from the pinned Native WorldgenRandom wrapper,
+        // not directly from its wrapped XoroshiroRandomSource.
+        let fixtures = [
+            (
+                -987_654_321i64, 10, -10, -7_082_119_761_046_385_649i64,
+                [(162, 11, -159, 4_600_151_038_568_680_364u64),
+                 (165, 34, -150, 4_601_749_096_899_935_514u64)],
+            ),
+            (
+                42i64, -1, 1, -8_655_074_068_013_443_926i64,
+                [(-13, 21, 21, 4_600_800_440_629_337_454u64),
+                 (-10, 37, 25, 4_602_843_688_448_339_690u64)],
+            ),
+            (
+                -987_654_321i64, 9, -10, -518_005_961_347_761_761i64,
+                [(159, 16, -146, 4_604_033_837_847_006_241u64),
+                 (145, 15, -148, 4_606_036_043_865_024_225u64)],
+            ),
+        ];
+
+        for (seed, chunk_x, chunk_z, expected_decoration, attempts) in fixtures {
+            let block_x = chunk_x * 16;
+            let block_z = chunk_z * 16;
+            let decoration = native_worldgen_decoration_seed(seed, block_x, block_z);
+            assert_eq!(decoration, expected_decoration,
+                "Native setDecorationSeed for seed {seed}, chunk ({chunk_x},{chunk_z})");
+            let mut rng = NativeWorldgenRandom::new(feature_seed(
+                decoration, NETHER_ORE_GRAVEL_FEATURE_INDEX, NETHER_ORE_GRAVEL_STEP,
+            ));
+            for (attempt_index, (expected_x, expected_y, expected_z, expected_first_radius))
+                in attempts.into_iter().enumerate()
+            {
+                let x = block_x + rng.next_int_bounded(16);
+                let z = block_z + rng.next_int_bounded(16);
+                let y = 5 + rng.next_int_bounded(37);
+                assert_eq!((x, y, z), (expected_x, expected_y, expected_z),
+                    "Native placed attempt {attempt_index} for seed {seed}, chunk ({chunk_x},{chunk_z})");
+
+                // OreFeature consumes the angle and both vertical offsets
+                // before sampling the first of its 33 sphere radii.
+                let _angle = rng.next_float() * std::f32::consts::PI;
+                let _y0 = rng.next_int_bounded(3) - 2;
+                let _y1 = rng.next_int_bounded(3) - 2;
+                assert_eq!(rng.next_double().to_bits(), expected_first_radius,
+                    "Native first sphere-radius draw for attempt {attempt_index}, seed {seed}");
+                for _ in 1..33 {
+                    let _ = rng.next_double();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_nether_gravel_feature_matches_two_seed_geometry_and_clips_to_output_chunk() {
+        let gravel = block_id("gravel").unwrap();
+        let netherrack = block_id("netherrack").unwrap();
+        let mut sections = netherrack_nether_sections();
+        let mut biome_checks = 0;
+        let changed = apply_nether_ore_gravel_halo(
+            &mut sections, 10, -10, -987_654_321,
+            |_, _, _| { biome_checks += 1; Ok(true) },
+            |_, _| Ok(256),
+        ).unwrap();
+        assert_eq!(biome_checks, 18, "3x3 sources each have two placed attempts");
+        assert!(changed > 0);
+        for (x, y) in [(160, 33), (160, 34), (164, 32), (164, 33), (164, 34), (164, 35)] {
+            assert_eq!(nether_chunk_block(&sections, 10, -10, x, y, -152), gravel,
+                "Native seed -987654321 candidate at ({x},{y},-152)");
+        }
+        for (x, y) in [(160, 32), (164, 31)] {
+            assert_eq!(nether_chunk_block(&sections, 10, -10, x, y, -152), netherrack,
+                "Native seed -987654321 non-candidate at ({x},{y},-152)");
+        }
+        assert!(sections.iter().flat_map(|s| s.blocks.iter()).all(|id| *id == netherrack || *id == gravel),
+            "halo placement may change only destination-chunk netherrack to gravel");
+
+        let mut negative_chunk = netherrack_nether_sections();
+        let mut biome_checks = 0;
+        apply_nether_ore_gravel_halo(
+            &mut negative_chunk, -1, 1, 42,
+            |_, _, _| { biome_checks += 1; Ok(true) },
+            |_, _| Ok(256),
+        ).unwrap();
+        assert_eq!(biome_checks, 18);
+        assert_eq!(nether_chunk_block(&negative_chunk, -1, 1, -11, 19, 18), gravel,
+            "Native seed 42 source (-1,1) attempt-1 candidate");
+    }
+
+    #[test]
+    fn native_nether_gravel_feature_biome_filter_and_target_block_are_strict() {
+        let gravel = block_id("gravel").unwrap();
+        let mut sections = netherrack_nether_sections();
+        let mut biome_checks = 0;
+        let changed = apply_nether_ore_gravel_halo(
+            &mut sections, 10, -10, -987_654_321,
+            |_, _, _| { biome_checks += 1; Ok(false) },
+            |_, _| unreachable!("biome rejection must skip Native height checks"),
+        ).unwrap();
+        assert_eq!(biome_checks, 18);
+        assert_eq!(changed, 0);
+        assert!(!sections.iter().flat_map(|s| s.blocks.iter()).any(|id| *id == gravel));
+
+        let stone = block_id("stone").unwrap();
+        let mut non_netherrack: Vec<_> = (0..16).map(|i| {
+            let mut s = WorldSection::empty(i as i8);
+            for z in 0..16 { for x in 0..16 { for y in 0..16 { s.set(x, y, z, stone); } } }
+            s
+        }).collect();
+        let changed = apply_nether_ore_gravel_halo(
+            &mut non_netherrack, 10, -10, -987_654_321, |_, _, _| Ok(true),
+            |_, _| Ok(256),
+        ).unwrap();
+        assert_eq!(changed, 0);
+        assert!(non_netherrack.iter().flat_map(|s| s.blocks.iter()).all(|id| *id == stone));
+    }
+
+    #[test]
+    fn native_ore_height_preflight_preserves_skip_rng_boundary() {
+        let mut calls = 0;
+        assert!(!nether_gravel_height_preflight(100, 20, -100, &mut |x, z| {
+            calls += 1;
+            assert!((92..=108).contains(&x));
+            assert!((-108..=-92).contains(&z));
+            Ok(14)
+        }).unwrap());
+        assert_eq!(calls, 17 * 17);
+
+        let mut calls = 0;
+        assert!(nether_gravel_height_preflight(100, 20, -100, &mut |_, _| {
+            calls += 1;
+            Ok(15)
+        }).unwrap());
+        assert_eq!(calls, 1, "Native returns on the first column that passes y-5");
+    }
+
+    #[test]
+    fn native_nether_gravel_halo_crosses_chunk_edges_without_wrapping_neighbor_writes() {
+        let gravel = block_id("gravel").unwrap();
+        let netherrack = block_id("netherrack").unwrap();
+        let mut east = netherrack_nether_sections();
+        apply_nether_ore_gravel_halo(
+            &mut east, 10, -10, -987_654_321,
+            |x, y, z| Ok((x, y, z) == (159, 16, -146)),
+            |_, _| Ok(256),
+        ).unwrap();
+        assert_eq!(nether_chunk_block(&east, 10, -10, 160, 16, -146), gravel,
+            "source chunk (9,-10) attempt reaches the east edge of chunk (10,-10)");
+
+        // Source z=31 and destination z=32 straddle an Anvil region boundary.
+        let mut across_region = netherrack_nether_sections();
+        apply_nether_ore_gravel_halo(
+            &mut across_region, 0, 32, 42,
+            |x, y, z| Ok((x, y, z) == (6, 14, 509)),
+            |_, _| Ok(256),
+        ).unwrap();
+        assert_eq!(nether_chunk_block(&across_region, 0, 32, 7, 13, 512), gravel,
+            "source chunk (0,31) attempt reaches destination region chunk (0,32)");
+        assert!(across_region.iter().flat_map(|s| s.blocks.iter()).all(|id| *id == netherrack || *id == gravel),
+            "source halo writes only into the supplied destination chunk sections");
     }
 
     #[test]
