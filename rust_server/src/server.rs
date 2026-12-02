@@ -684,11 +684,7 @@ pub fn uuid_hex(uuid: &[u8; 16]) -> String {
         u16::from_be_bytes([uuid[4], uuid[5]]),
         u16::from_be_bytes([uuid[6], uuid[7]]),
         u16::from_be_bytes([uuid[8], uuid[9]]),
-        u64::from_be_bytes({
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&uuid[10..16]);
-            b
-        })
+        u64::from_be_bytes([0, 0, uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]])
     )
 }
 
@@ -733,6 +729,13 @@ mod tests {
         server.access_directory = root.to_path_buf();
         server.access = std::sync::RwLock::new(access);
         state
+    }
+
+    #[test]
+    fn uuid_hex_formats_six_byte_suffix_without_slice_overrun() {
+        assert_eq!(uuid_hex(&[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ]), "00010203-0405-0607-0809-0a0b0c0d0e0f");
     }
 
     #[test]
@@ -810,6 +813,69 @@ mod tests {
         assert!(resolved.starts_with(&temp), "test cleanup escaped temp: {}", resolved.display());
         let name = resolved.file_name().unwrap().to_string_lossy();
         let _ = std::fs::remove_file(resolved.parent().unwrap().join(format!(".{name}.rust-local-server.lock")));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn owning_disconnect_removes_online_entity_but_keeps_failed_uuid_save_for_world_save_retry() {
+        let root = worldset_test_dir("disconnect_save_retry");
+        let state = player_session_test_state(&root);
+        let uuid = [0xD7; 16];
+        let runtime_key = 0xD15C_0A;
+        let name = "DisconnectedRetry";
+        let profile = GameProfile { uuid, name: name.into() };
+        let peer = "127.0.0.1:25565".parse().unwrap();
+        let mut lease = state.new_player_session(uuid, runtime_key);
+        let prepared = state.world.lock().unwrap()
+            .prepare_player_session_state(uuid, name).unwrap();
+        lease.bind_prepared_dimension(prepared.dimension).unwrap();
+        let token = lease.token;
+        state.activate_player_session(&lease, &profile, peer, move |world| {
+            world.commit_player_session_state(runtime_key, token, name, uuid, prepared)?;
+            world.join_player_entity(runtime_key);
+            let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+            world.inventories.get_mut(&runtime_key).unwrap()
+                .set_slot(0, crate::inventory::Stack::of(stone, 11));
+            world.player_stats.get_mut(&runtime_key).unwrap().increment_item_used("minecraft:apple");
+            assert_eq!(world.test_newly_known_recipe_ids(
+                runtime_key,
+                vec!["minecraft:iron_ingot_from_smelting_raw_iron"],
+            ), vec!["minecraft:iron_ingot_from_smelting_raw_iron"]);
+            Ok(())
+        }).unwrap();
+
+        let playerdata = root.join("playerdata");
+        if playerdata.is_dir() { std::fs::remove_dir_all(&playerdata).unwrap(); }
+        else if playerdata.exists() { std::fs::remove_file(&playerdata).unwrap(); }
+        std::fs::write(&playerdata, b"injected playerdata directory blocker").unwrap();
+        let cleanup = state.finish_player_session(&lease, |world, active| {
+            assert!(active);
+            Some(world.leave_player_session(runtime_key, lease.token, true)
+                .expect("only owning token leaves the player"))
+        }).expect("owning connection cleanup").expect("active cleanup result");
+        assert!(cleanup.save_error.is_some());
+        assert_eq!(state.player_count(), 0, "failed save does not leave a fake online profile");
+        assert!(state.player_session_dimension(&lease).is_none());
+        assert!(!state.world.lock().unwrap().player_entity_ids.contains_key(&runtime_key),
+            "failed persistence still removes the gameplay entity");
+
+        std::fs::remove_file(playerdata).unwrap();
+        state.save_worlds().expect("explicit/shutdown path retries detached UUID snapshot");
+        drop(state);
+        let mut cold = crate::storage::WorldStorage::open(&root);
+        let restored = cold.load_player_uuid_checked(&uuid).unwrap().unwrap();
+        assert_eq!(restored.inventory.total_items(), 11);
+        assert_eq!(cold.load_player_stats_uuid_checked(&uuid).unwrap()
+            .value("minecraft:used", "minecraft:apple"), 1);
+        assert!(cold.load_recipe_advancement_progress(&uuid)
+            .contains_key("minecraft:recipes/misc/iron_ingot_from_smelting_raw_iron"));
+        drop(cold);
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp));
+        let world_name = resolved.file_name().unwrap().to_string_lossy();
+        let _ = std::fs::remove_file(resolved.parent().unwrap()
+            .join(format!(".{world_name}.rust-local-server.lock")));
         std::fs::remove_dir_all(resolved).unwrap();
     }
 

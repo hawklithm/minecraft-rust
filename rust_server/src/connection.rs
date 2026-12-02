@@ -1477,8 +1477,8 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     });
     if let Some(Some(cleanup)) = cleanup {
         if let Some(error) = cleanup.save_error {
-            println!("[playerdata] save failed for {player_key}: {error}");
-            conn.cleanup_error = Some(format!("playerdata save failed for {player_key}: {error}"));
+            eprintln!("[player-save] component save failed for {player_key}: {error}");
+            conn.cleanup_error = Some(format!("player component save failed for {player_key}: {error}"));
         }
     }
     result
@@ -7821,13 +7821,18 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 w.save_world()
             };
             match saved {
-                Ok(()) => println!("[world] saved before shutdown"),
-                Err(e) => println!("[world] save failed: {e}"),
+                Ok(()) => {
+                    println!("[world] saved before shutdown");
+                    state.stop_requested
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    "Stopping the server".into()
+                }
+                Err(e) => {
+                    let message = format!("Stop cancelled; the server is still running because the world save failed: {e}");
+                    eprintln!("[world] {message}");
+                    message
+                }
             }
-            state
-                .stop_requested
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            "Stopping the server".into()
         }
         // E65: `setblock <x> <y> <z> <block>` / `getblock <x> <y> <z>` —
         // the vanilla `SetBlockCommand` / `DataCommands.getBlock` surface,

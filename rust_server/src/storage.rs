@@ -1502,10 +1502,63 @@ fn parse_advancement_timestamp(timestamp: &str) -> Option<i64> {
         .checked_mul(1000)
 }
 
+const MAX_ADVANCEMENT_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a UUID advancement document without collapsing an existing bad file
+/// into an empty one. `None` is reserved for a genuinely absent primary.
+fn read_advancement_root(
+    path: &Path,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+    use std::io::Read;
+    let backup = path.with_extension("json_old");
+    let primary_exists = regular_file_exists(path)?;
+    let backup_exists = regular_file_exists(&backup)?;
+    if !primary_exists && backup_exists {
+        return Err(format!(
+            "advancements primary {} is missing while backup {} exists; refusing to treat the record as new",
+            path.display(), backup.display()
+        ));
+    }
+    if !primary_exists {
+        return Ok(None);
+    }
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return Err(format!("open advancements {}: {error}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_ADVANCEMENT_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read advancements {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_ADVANCEMENT_JSON_BYTES {
+        return Err(format!(
+            "advancements {} exceeds {MAX_ADVANCEMENT_JSON_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse advancements {}: {error}", path.display()))?;
+    let root = value.as_object().cloned()
+        .ok_or_else(|| format!("advancements {} root must be a JSON object", path.display()))?;
+    Ok(Some(root))
+}
+
 /// Install only a fully encoded component-bearing snapshot. The current file
 /// remains in place until rename; a failed write/backup/rename retains it.
 fn install_component_file(path:&Path,bytes:&[u8],backup:Option<&Path>)->Result<(),String>{
     use std::io::Write;
+    let primary_exists = regular_file_exists(path)?;
+    let backup_exists = match backup {
+        Some(backup) => regular_file_exists(backup)?,
+        None => false,
+    };
+    if !primary_exists && backup_exists {
+        let backup = backup.expect("backup exists only when a backup path was provided");
+        return Err(format!(
+            "{} is missing while backup {} exists; refusing unsafe save",
+            path.display(), backup.display()
+        ));
+    }
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
     let n=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
     let file_name=path.file_name().ok_or("component file has no filename")?.to_string_lossy();
@@ -1514,7 +1567,7 @@ fn install_component_file(path:&Path,bytes:&[u8],backup:Option<&Path>)->Result<(
     let result=(||{
         file.write_all(bytes).map_err(|e|format!("write {}: {e}",temp.display()))?;
         file.sync_all().map_err(|e|format!("sync {}: {e}",temp.display()))?;drop(file);
-        if path.exists(){if let Some(backup)=backup{std::fs::copy(path,backup).map_err(|e|format!("backup {}: {e}",path.display()))?;}}
+        if primary_exists {if let Some(backup)=backup{std::fs::copy(path,backup).map_err(|e|format!("backup {}: {e}",path.display()))?;}}
         std::fs::rename(&temp,path).map_err(|e|format!("install {}: {e}",path.display()))
     })();
     if result.is_err(){let _=std::fs::remove_file(&temp);} // only our create_new file
@@ -1989,6 +2042,18 @@ impl WorldStorage {
         uuid: &[u8; 16],
     ) -> Result<crate::player_stats::PlayerStats, String> {
         let path = self.stats_uuid_path(uuid);
+        let backup = path.with_extension("json_old");
+        let primary_exists = regular_file_exists(&path)?;
+        let backup_exists = regular_file_exists(&backup)?;
+        if !primary_exists && backup_exists {
+            return Err(format!(
+                "statistics primary {} is missing while backup {} exists; refusing to treat the record as new",
+                path.display(), backup.display()
+            ));
+        }
+        if !primary_exists {
+            return Ok(crate::player_stats::PlayerStats::default());
+        }
         let bytes = match std::fs::metadata(&path) {
             Ok(metadata) => {
                 const MAX_STATS_BYTES: u64 = 16 * 1024 * 1024;
@@ -1996,9 +2061,6 @@ impl WorldStorage {
                     return Err(format!("statistics file {} exceeds {MAX_STATS_BYTES} bytes", path.display()));
                 }
                 std::fs::read(&path).map_err(|error| format!("read statistics {}: {error}", path.display()))?
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(crate::player_stats::PlayerStats::default());
             }
             Err(error) => return Err(format!("stat metadata {}: {error}", path.display())),
         };
@@ -2014,9 +2076,21 @@ impl WorldStorage {
 
     fn load_player_at(&mut self, identity: &str, path: PathBuf) -> Result<Option<StoredPlayer>, String> {
         let result = (|| {
+            let file_name = path.file_name().ok_or("player path has no filename")?.to_string_lossy();
+            let backup = path.with_file_name(format!("{file_name}_old"));
+            let primary_exists = regular_file_exists(&path)?;
+            let backup_exists = regular_file_exists(&backup)?;
+            if !primary_exists && backup_exists {
+                return Err(format!(
+                    "playerdata primary {} is missing while backup {} exists; refusing to treat the record as new",
+                    path.display(), backup.display()
+                ));
+            }
+            if !primary_exists {
+                return Ok(None);
+            }
             let raw = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(format!("read {}: {error}", path.display())),
             };
             let decoder = flate2::read::GzDecoder::new(&raw[..]);
@@ -2078,69 +2152,61 @@ impl WorldStorage {
         let dir = self.root.join("advancements");
         std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         let path = self.advancements_path(uuid);
-        let mut root = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|value| value.as_object().cloned())
-            .unwrap_or_default();
+        let backup = path.with_extension("json_old");
+        let mut root = read_advancement_root(&path)?.unwrap_or_default();
         for (advancement, obtained_at_ms) in progress {
             let obtained = format_advancement_timestamp(*obtained_at_ms)
                 .ok_or_else(|| format!("invalid advancement timestamp {obtained_at_ms}"))?;
-            let value = root
-                .entry(advancement.clone())
+            let value = root.entry(advancement.clone())
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if !value.is_object() {
-                *value = serde_json::Value::Object(serde_json::Map::new());
-            }
-            let value = value.as_object_mut().expect("advancement progress compound");
-            let criteria = value
-                .entry("criteria".to_string())
+            let value = value.as_object_mut().ok_or_else(|| format!(
+                "advancement {advancement} in {} must be a JSON object",
+                path.display()
+            ))?;
+            let criteria = value.entry("criteria".to_string())
                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            if !criteria.is_object() {
-                *criteria = serde_json::Value::Object(serde_json::Map::new());
-            }
-            criteria
-                .as_object_mut()
-                .expect("advancement criteria compound")
-                .insert("has_the_recipe".to_string(), serde_json::Value::String(obtained));
+            let criteria = criteria.as_object_mut().ok_or_else(|| format!(
+                "advancement {advancement} criteria in {} must be a JSON object",
+                path.display()
+            ))?;
+            criteria.insert("has_the_recipe".to_string(), serde_json::Value::String(obtained));
             value.insert("done".to_string(), serde_json::Value::Bool(true));
         }
         let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(root))
             .map_err(|e| format!("encode player advancements: {e}"))?;
-        let temp = path.with_extension("json.tmp");
-        let backup = path.with_extension("json_old");
-        std::fs::write(&temp, bytes).map_err(|e| format!("write {}: {e}", temp.display()))?;
-        if path.exists() {
-            std::fs::rename(&path, &backup)
-                .map_err(|e| format!("backup {}: {e}", path.display()))?;
-        }
-        if let Err(error) = std::fs::rename(&temp, &path) {
-            if backup.exists() {
-                let _ = std::fs::rename(&backup, &path);
-            }
-            let _ = std::fs::remove_file(&temp);
-            return Err(format!("write {}: {error}", path.display()));
-        }
-        Ok(())
+        install_component_file(&path, &bytes, Some(&backup))
     }
 
     /// Read completed recipe-unlock criteria from the vanilla UUID file.
+    pub fn load_recipe_advancement_progress_checked(
+        &self,
+        uuid: &[u8; 16],
+    ) -> Result<BTreeMap<String, i64>, String> {
+        let path = self.advancements_path(uuid);
+        let Some(root) = read_advancement_root(&path)? else { return Ok(BTreeMap::new()) };
+        let mut progress = BTreeMap::new();
+        for (advancement, value) in &root {
+            let Some(criteria) = value.get("criteria").and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            let Some(timestamp) = criteria.get("has_the_recipe") else { continue };
+            let timestamp = timestamp.as_str().ok_or_else(|| format!(
+                "advancement {advancement} has invalid has_the_recipe in {}",
+                path.display()
+            ))?;
+            let timestamp = parse_advancement_timestamp(timestamp).ok_or_else(|| format!(
+                "advancement {advancement} has invalid recipe timestamp in {}",
+                path.display()
+            ))?;
+            progress.insert(advancement.clone(), timestamp);
+        }
+        Ok(progress)
+    }
+
+    /// Compatibility wrapper for older callers; live session paths must use
+    /// `load_recipe_advancement_progress_checked` and propagate errors.
     pub fn load_recipe_advancement_progress(&self, uuid: &[u8; 16]) -> BTreeMap<String, i64> {
-        let Ok(bytes) = std::fs::read(self.advancements_path(uuid)) else {
-            return BTreeMap::new();
-        };
-        let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return BTreeMap::new();
-        };
-        let Some(entries) = root.as_object() else { return BTreeMap::new() };
-        entries
-            .iter()
-            .filter_map(|(advancement, value)| {
-                let criteria = value.get("criteria")?.as_object()?;
-                let timestamp = criteria.get("has_the_recipe")?.as_str()?;
-                Some((advancement.clone(), parse_advancement_timestamp(timestamp)?))
-            })
-            .collect()
+        self.load_recipe_advancement_progress_checked(uuid).unwrap_or_default()
     }
 
     /// Probe diagnostic: `(loaded, saved)` player files.
@@ -5133,9 +5199,111 @@ mod tests {
             "saving recipe criteria must preserve unrelated advancement progress"
         );
 
-        let restored = storage.load_recipe_advancement_progress(&uuid);
+        let restored = storage.load_recipe_advancement_progress_checked(&uuid).unwrap();
         assert_eq!(restored.get(&advancement), Some(&1_700_000_123_000));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advancement_checked_load_rejects_bad_sources_without_touching_primary_or_backup() {
+        let dir = temp_dir("advancement_bad_source");
+        let storage = WorldStorage::open(&dir);
+        let uuid = [0xA9; 16];
+        let path = storage.advancements_path(&uuid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let backup = path.with_extension("json_old");
+        let mut progress = BTreeMap::new();
+        progress.insert("minecraft:recipes/test/item".to_string(), 1_700_000_000_000);
+        assert_eq!(storage.load_recipe_advancement_progress_checked(&uuid), Ok(BTreeMap::new()));
+
+        for (index, invalid) in [b"{".as_slice(), b"[]".as_slice(), b"null".as_slice()].iter().enumerate() {
+            let original = invalid.to_vec();
+            let backup_original = format!("backup-{index}").into_bytes();
+            std::fs::write(&path, &original).unwrap();
+            std::fs::write(&backup, &backup_original).unwrap();
+            assert!(storage.load_recipe_advancement_progress_checked(&uuid).is_err());
+            assert!(storage.save_recipe_advancement_progress(&uuid, &progress).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(std::fs::read(&backup).unwrap(), backup_original);
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let backup_original = b"io-backup";
+        std::fs::write(&backup, backup_original).unwrap();
+        assert!(storage.load_recipe_advancement_progress_checked(&uuid).is_err());
+        assert!(storage.save_recipe_advancement_progress(&uuid, &progress).is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_original);
+        drop(storage);
+        remove_test_dir_safely(&dir);
+    }
+
+    #[test]
+    fn advancement_save_preserves_unknown_json_and_rejects_bad_target_shape() {
+        let dir = temp_dir("advancement_unknown_fields");
+        let storage = WorldStorage::open(&dir);
+        let uuid = [0xAA; 16];
+        let path = storage.advancements_path(&uuid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let advancement = "minecraft:recipes/test/item";
+        let source = serde_json::json!({
+            "minecraft:story/mine_stone": {
+                "criteria": {"mine_stone": "2023-11-14 22:15:23 +0000", "future": {"v": 7}},
+                "done": true,
+                "future_advancement_field": [1, 2, 3]
+            },
+            "future:unknown_root_item": {"opaque": {"array": [true, null, "x"]}},
+            "minecraft:recipes/test/item": {
+                "criteria": {"has_raw_iron": "2023-11-14 22:15:24 +0000"},
+                "done": false,
+                "future_recipe_field": "keep"
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&source).unwrap()).unwrap();
+        let mut progress = BTreeMap::new();
+        progress.insert(advancement.to_string(), 1_700_000_123_456);
+        storage.save_recipe_advancement_progress(&uuid, &progress).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["future:unknown_root_item"], source["future:unknown_root_item"]);
+        assert_eq!(saved["minecraft:story/mine_stone"], source["minecraft:story/mine_stone"]);
+        assert_eq!(saved[advancement]["future_recipe_field"], "keep");
+        assert_eq!(saved[advancement]["criteria"]["has_raw_iron"], "2023-11-14 22:15:24 +0000");
+        assert_eq!(saved[advancement]["criteria"]["has_the_recipe"], "2023-11-14 22:15:23 +0000");
+
+        let original = serde_json::json!({ (advancement): {"criteria": ["wrong type"]} });
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let original_bytes = std::fs::read(&path).unwrap();
+        let backup = path.with_extension("json_old");
+        let backup_original = b"prior backup";
+        std::fs::write(&backup, backup_original).unwrap();
+        assert!(storage.save_recipe_advancement_progress(&uuid, &progress).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_original);
+        drop(storage);
+        remove_test_dir_safely(&dir);
+    }
+
+    #[test]
+    fn advancement_install_failure_retains_primary_and_existing_backup() {
+        let dir = temp_dir("advancement_install_failure");
+        let storage = WorldStorage::open(&dir);
+        let uuid = [0xAB; 16];
+        let path = storage.advancements_path(&uuid);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let primary = br#"{"future:unknown":{"keep":true}}"#;
+        std::fs::write(&path, primary).unwrap();
+        let backup = path.with_extension("json_old");
+        std::fs::create_dir(&backup).unwrap();
+        let backup_marker = backup.join("marker");
+        std::fs::write(&backup_marker, b"unchanged").unwrap();
+        let mut progress = BTreeMap::new();
+        progress.insert("minecraft:recipes/test/item".to_string(), 1_700_000_000_000);
+        assert!(storage.save_recipe_advancement_progress(&uuid, &progress).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), primary);
+        assert_eq!(std::fs::read(backup_marker).unwrap(), b"unchanged");
+        drop(storage);
+        remove_test_dir_safely(&dir);
     }
 
     #[test]
@@ -5316,6 +5484,67 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), rejected_dat);
         assert_eq!(std::fs::read(&backup).unwrap(), old_backup);
         assert_ne!(rejected_dat, old_dat);
+    }
+
+    #[test]
+    fn missing_uuid_component_primary_with_backup_fails_closed_on_load_and_repeated_save() {
+        let dir = temp_dir("uuid_component_missing_primary_backup");
+        let uuid = [0xA7; 16];
+        let mut storage = WorldStorage::open(&dir);
+
+        // An absent primary and absent backup is a genuinely new record.
+        assert!(storage.load_player_uuid_checked(&uuid).unwrap().is_none());
+        assert_eq!(
+            storage.load_player_stats_uuid_checked(&uuid).unwrap().to_json_bytes().unwrap(),
+            crate::player_stats::PlayerStats::default().to_json_bytes().unwrap()
+        );
+        assert!(storage.load_recipe_advancement_progress_checked(&uuid).unwrap().is_empty());
+
+        // Create a primary and its rollback for each component using the real
+        // install path, then simulate a missing primary without touching backup.
+        storage.save_player_uuid(&uuid, &StoredPlayer::default()).unwrap();
+        storage.save_player_uuid(&uuid, &StoredPlayer::default()).unwrap();
+        let player_path = storage.player_uuid_path(&uuid);
+        let player_backup = player_path.with_file_name(format!(
+            "{}_old",
+            player_path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::remove_file(&player_path).unwrap();
+        let player_backup_bytes = std::fs::read(&player_backup).unwrap();
+        assert!(storage.load_player_uuid_checked(&uuid).is_err());
+        assert!(storage.save_player_uuid(&uuid, &StoredPlayer::default()).is_err());
+        assert!(storage.save_player_uuid(&uuid, &StoredPlayer::default()).is_err());
+        assert!(!player_path.exists());
+        assert_eq!(std::fs::read(&player_backup).unwrap(), player_backup_bytes);
+
+        let stats = crate::player_stats::PlayerStats::default();
+        storage.save_player_stats_uuid(&uuid, &stats).unwrap();
+        storage.save_player_stats_uuid(&uuid, &stats).unwrap();
+        let stats_path = storage.stats_uuid_path(&uuid);
+        let stats_backup = stats_path.with_extension("json_old");
+        std::fs::remove_file(&stats_path).unwrap();
+        let stats_backup_bytes = std::fs::read(&stats_backup).unwrap();
+        assert!(storage.load_player_stats_uuid_checked(&uuid).is_err());
+        assert!(storage.save_player_stats_uuid(&uuid, &stats).is_err());
+        assert!(storage.save_player_stats_uuid(&uuid, &stats).is_err());
+        assert!(!stats_path.exists());
+        assert_eq!(std::fs::read(&stats_backup).unwrap(), stats_backup_bytes);
+
+        let progress = BTreeMap::from([("minecraft:adventure/root".to_string(), 1_900_000_000_000)]);
+        storage.save_recipe_advancement_progress(&uuid, &progress).unwrap();
+        storage.save_recipe_advancement_progress(&uuid, &progress).unwrap();
+        let advancement_path = storage.advancements_path(&uuid);
+        let advancement_backup = advancement_path.with_extension("json_old");
+        std::fs::remove_file(&advancement_path).unwrap();
+        let advancement_backup_bytes = std::fs::read(&advancement_backup).unwrap();
+        assert!(storage.load_recipe_advancement_progress_checked(&uuid).is_err());
+        assert!(storage.save_recipe_advancement_progress(&uuid, &progress).is_err());
+        assert!(storage.save_recipe_advancement_progress(&uuid, &progress).is_err());
+        assert!(!advancement_path.exists());
+        assert_eq!(std::fs::read(&advancement_backup).unwrap(), advancement_backup_bytes);
+
+        drop(storage);
+        remove_test_dir_safely(&dir);
     }
 
     #[test]

@@ -859,6 +859,19 @@ pub(crate) struct PlayerSessionCleanup {
     pub save_error: Option<String>,
 }
 
+/// Detached persistence state for a UUID whose live session has already ended.
+/// It is deliberately not a player entity and carries no network/session state.
+/// shortcut: process-local retry only; add a durable journal before claiming crash recovery.
+#[derive(Debug, Clone)]
+struct PendingUuidPlayerSave {
+    uuid: [u8; 16],
+    source_token: u64,
+    generation: u64,
+    stored: crate::storage::StoredPlayer,
+    stats: crate::player_stats::PlayerStats,
+    recipe_unlock_advancement_progress: std::collections::BTreeMap<String, i64>,
+}
+
 /// One successfully resolved `LivingEntity.randomTeleport` produced while the
 /// world lock is held. The owning connection drains this in order and performs
 /// socket I/O only after releasing the world lock.
@@ -1193,6 +1206,9 @@ pub struct BlockWorld {
     player_session_tokens: std::collections::BTreeMap<u64, u64>,
     /// Dimension committed from the same admitted player snapshot as the token.
     player_dimensions: std::collections::BTreeMap<u64, crate::storage::DimensionKey>,
+    /// Detached UUID snapshots awaiting all three player component files.
+    pending_uuid_player_saves: std::collections::BTreeMap<[u8; 16], PendingUuidPlayerSave>,
+    next_player_save_generation: u64,
     /// E127: selected offer index in the open trade window (SB 52).
     pub selected_trades: std::collections::BTreeMap<u64, u32>,
     /// E127: RCON `trade <id> <profession>` override.
@@ -1404,6 +1420,8 @@ impl BlockWorld {
             player_uuids: std::collections::BTreeMap::new(),
             player_session_tokens: std::collections::BTreeMap::new(),
             player_dimensions: std::collections::BTreeMap::new(),
+            pending_uuid_player_saves: std::collections::BTreeMap::new(),
+            next_player_save_generation: 0,
             selected_trades: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
             merchants: std::collections::BTreeMap::new(),
@@ -1556,6 +1574,15 @@ impl BlockWorld {
         newly_known
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_newly_known_recipe_ids(
+        &mut self,
+        key: u64,
+        recipes: Vec<&'static str>,
+    ) -> Vec<&'static str> {
+        self.newly_known_recipe_ids(key, recipes)
+    }
+
     /// Load and snapshot the persisted recipe-book state for initial sync.
     pub fn recipe_book_state(
         &mut self,
@@ -1625,6 +1652,7 @@ impl BlockWorld {
         if let Some(error) = &self.component_storage_error {
             return Err(error.clone());
         }
+        self.retry_pending_uuid_player_save(uuid)?;
         let stored = match self.storage.as_mut() {
             Some(storage) => storage.load_player_uuid_checked(&uuid)?,
             None => None,
@@ -1633,9 +1661,10 @@ impl BlockWorld {
             Some(storage) => storage.load_player_stats_uuid_checked(&uuid)?,
             None => crate::player_stats::PlayerStats::default(),
         };
-        let recipe_unlock_advancement_progress = self.storage.as_ref()
-            .map(|storage| storage.load_recipe_advancement_progress(&uuid))
-            .unwrap_or_default();
+        let recipe_unlock_advancement_progress = match self.storage.as_ref() {
+            Some(storage) => storage.load_recipe_advancement_progress_checked(&uuid)?,
+            None => std::collections::BTreeMap::new(),
+        };
         let stored = stored.unwrap_or_else(|| {
             let mut stored = crate::storage::StoredPlayer::default();
             stored.vitals.set_game_mode(self.default_game_mode);
@@ -1651,6 +1680,97 @@ impl BlockWorld {
         })
     }
 
+    fn capture_session_player_save(&mut self, key: u64) -> Result<PendingUuidPlayerSave, String> {
+        let source_token = self.player_session_tokens.get(&key).copied()
+            .ok_or_else(|| "cannot snapshot a player without an active session token".to_string())?;
+        let uuid = self.player_uuids.get(&key).copied()
+            .ok_or_else(|| "active player session is missing its authenticated UUID".to_string())?;
+        if self.pending_uuid_player_saves.contains_key(&uuid) {
+            return Err("UUID already has a detached player save; refusing to replace it".into());
+        }
+        let dimension = self.player_dimensions.get(&key).copied()
+            .ok_or_else(|| "active player session is missing its committed dimension".to_string())?;
+        let inventory = self.inventories.get(&key).cloned()
+            .ok_or_else(|| "active player session is missing its inventory".to_string())?;
+        let stats = self.player_stats.get(&key).cloned()
+            .ok_or_else(|| "active player session is missing its statistics snapshot".to_string())?;
+        let vitals = self.vitals.get(&key).copied()
+            .ok_or_else(|| "active player session is missing its vitals snapshot".to_string())?;
+        let (pos, rotation, last_death) = self.stored_pose(key);
+        let respawn = self.bed_respawn.get(&key).map(|(pos, yaw, pitch)| {
+            (pos.0, pos.1, pos.2, *yaw, *pitch, false)
+        });
+        let stored = crate::storage::StoredPlayer {
+            dimension,
+            inventory,
+            vitals,
+            active_effects: self.player_active_effects.get(&key).cloned().unwrap_or_default(),
+            pos,
+            rotation,
+            last_death,
+            respawn,
+            recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
+            recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
+            recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
+        };
+        let generation = self.next_player_save_generation.checked_add(1)
+            .ok_or_else(|| "player save generation exhausted".to_string())?;
+        self.next_player_save_generation = generation;
+        Ok(PendingUuidPlayerSave {
+            uuid,
+            source_token,
+            generation,
+            stored,
+            stats,
+            recipe_unlock_advancement_progress: self
+                .recipe_unlock_advancement_progress
+                .get(&key)
+                .cloned()
+                .unwrap_or_default(),
+        })
+    }
+
+    fn persist_uuid_player_save(&mut self, snapshot: &PendingUuidPlayerSave) -> Result<(), String> {
+        if let Some(error) = &self.component_storage_error { return Err(error.clone()); }
+        let Some(storage) = self.storage.as_mut() else {
+            return Err("UUID player save has no storage backend; detached snapshot remains pending".into());
+        };
+        storage.save_player_uuid(&snapshot.uuid, &snapshot.stored)?;
+        storage.save_player_stats_uuid(&snapshot.uuid, &snapshot.stats)?;
+        storage.save_recipe_advancement_progress(
+            &snapshot.uuid,
+            &snapshot.recipe_unlock_advancement_progress,
+        )?;
+        Ok(())
+    }
+
+    fn retry_pending_uuid_player_save(&mut self, uuid: [u8; 16]) -> Result<bool, String> {
+        let Some(snapshot) = self.pending_uuid_player_saves.get(&uuid).cloned() else {
+            return Ok(false);
+        };
+        self.persist_uuid_player_save(&snapshot)?;
+        if self.pending_uuid_player_saves.get(&uuid)
+            .is_some_and(|current| current.generation == snapshot.generation
+                && current.source_token == snapshot.source_token)
+        {
+            self.pending_uuid_player_saves.remove(&uuid);
+        }
+        Ok(true)
+    }
+
+    fn retry_pending_uuid_player_saves(&mut self) -> Result<(), String> {
+        let uuids: Vec<_> = self.pending_uuid_player_saves.keys().copied().collect();
+        let mut failures = Vec::new();
+        for uuid in uuids {
+            if let Err(error) = self.retry_pending_uuid_player_save(uuid) {
+                failures.push(format!("{}: {error}", crate::server::uuid_hex(&uuid)));
+            }
+        }
+        if failures.is_empty() { Ok(()) } else {
+            Err(format!("pending UUID player saves failed: {}", failures.join("; ")))
+        }
+    }
+
     /// Atomically seed every persistent player map from an isolated snapshot.
     /// All checks happen before the first shared-map mutation.
     pub(crate) fn commit_player_session_state(
@@ -1663,6 +1783,9 @@ impl BlockWorld {
     ) -> Result<(), String> {
         if prepared.name != name || prepared.uuid != uuid {
             return Err("prepared player identity changed before commit".to_string());
+        }
+        if self.pending_uuid_player_saves.contains_key(&uuid) {
+            return Err("UUID detached player save must drain before session commit".into());
         }
         if prepared.dimension != crate::storage::DimensionKey::Overworld
             || prepared.stored.dimension != prepared.dimension
@@ -1732,7 +1855,19 @@ impl BlockWorld {
             return None;
         }
         self.close_container(key);
-        let save_error = if save { self.save_player_state(key).err() } else { None };
+        let save_error = if save {
+            match self.capture_session_player_save(key) {
+                Ok(snapshot) => {
+                    let uuid = snapshot.uuid;
+                    self.pending_uuid_player_saves.insert(uuid, snapshot);
+                    match self.retry_pending_uuid_player_save(uuid) {
+                        Ok(_) => None,
+                        Err(error) => Some(error),
+                    }
+                }
+                Err(error) => Some(error),
+            }
+        } else { None };
         self.remove_player_pos(key);
         self.leave_inventory(key);
         self.player_rot.remove(&key);
@@ -1811,13 +1946,10 @@ impl BlockWorld {
         let player_uuid = player_uuid.or_else(|| {
             (!active_session).then(|| self.player_names.get(&key).map(|name| crate::crypt::offline_player_uuid(name))).flatten()
         });
-        let recipe_unlock_advancement_progress = player_uuid
-            .and_then(|uuid| {
-                self.storage
-                    .as_ref()
-                    .map(|storage| storage.load_recipe_advancement_progress(&uuid))
-            })
-            .unwrap_or_default();
+        let recipe_unlock_advancement_progress = match (player_uuid, self.storage.as_ref()) {
+            (Some(uuid), Some(storage)) => storage.load_recipe_advancement_progress_checked(&uuid)?,
+            _ => std::collections::BTreeMap::new(),
+        };
         let mut stats = match (player_uuid, self.storage.as_ref()) {
             (Some(uuid), Some(storage)) => storage.load_player_stats_uuid_checked(&uuid)?,
             _ => crate::player_stats::PlayerStats::default(),
@@ -5370,6 +5502,9 @@ impl BlockWorld {
         if active_session && player_uuid.is_none() {
             return Err("active player session is missing its authenticated UUID".to_string());
         }
+        if active_session && player_uuid.is_some_and(|uuid| self.pending_uuid_player_saves.contains_key(&uuid)) {
+            return Err("active player UUID still has an undrained detached save".into());
+        }
         let Some(name) = self.player_names.get(&key).cloned() else {
             return if active_session { Err("active player session is missing its name".to_string()) } else { Ok(()) };
         };
@@ -5414,12 +5549,12 @@ impl BlockWorld {
         if let (Some(storage), Some(uuid)) = (self.storage.as_mut(), stats_uuid) {
             let stats = self.player_stats.get(&key).cloned().unwrap_or_default();
             storage.save_player_stats_uuid(&uuid, &stats)?;
-            self.player_stats_persistence_dirty.remove(&key);
         }
         let advancement_uuid = player_uuid.or(legacy_advancement_uuid);
         if let (Some(storage), Some(uuid)) = (self.storage.as_mut(), advancement_uuid) {
             storage.save_recipe_advancement_progress(&uuid, &recipe_unlock_advancement_progress)?;
         }
+        self.player_stats_persistence_dirty.remove(&key);
         self.recipe_book_dirty.remove(&key);
         Ok(())
     }
@@ -7730,6 +7865,7 @@ impl BlockWorld {
     pub fn save_world(&mut self) -> Result<(), String> {
         let mut cleared_native_import_chunks = Vec::new();
         if let Some(error)=&self.component_storage_error{return Err(error.clone());}
+        self.retry_pending_uuid_player_saves()?;
         let light_updates = self.take_light_updates();
         self.pending_light_updates.extend(light_updates);
         let keys: Vec<(i32, i32)> = self.dirty_chunks.iter().copied().collect();
@@ -7973,7 +8109,6 @@ impl BlockWorld {
                 if let Some(uuid) = stats_uuid {
                     let stats = self.player_stats.get(&key).cloned().unwrap_or_default();
                     storage.save_player_stats_uuid(&uuid, &stats)?;
-                    self.player_stats_persistence_dirty.remove(&key);
                 }
                 let advancement_uuid = player_uuid.or_else(|| {
                     (!active_session).then(|| crate::crypt::offline_player_uuid(&name))
@@ -7986,6 +8121,7 @@ impl BlockWorld {
                         .unwrap_or_default();
                     storage.save_recipe_advancement_progress(&uuid, &advancement_progress)?;
                 }
+                self.player_stats_persistence_dirty.remove(&key);
                 self.recipe_book_dirty.remove(&key);
             }
         }
@@ -8003,7 +8139,8 @@ impl BlockWorld {
                 && !self.furnaces_dirty
                 && !self.brewing_stands_dirty
                 && self.recipe_book_dirty.is_empty()
-                && self.player_stats_persistence_dirty.is_empty())
+                && self.player_stats_persistence_dirty.is_empty()
+                && self.pending_uuid_player_saves.is_empty())
         {
             return Ok(false);
         }
@@ -22413,6 +22550,250 @@ mod creative_mode_authority_tests {
         assert_eq!(world.player_vitals(key).unwrap().exhaustion, exhaustion_before);
         assert!(world.dropped_items.is_empty());
         assert!(!effects.iter().any(|effect| matches!(effect, Effect::SpawnItem { .. })));
+    }
+
+    fn player_save_test_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "re_minecraft_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ))
+    }
+
+    fn block_player_save_parent(root: &std::path::Path, parent: &str) {
+        let path = root.join(parent);
+        if path.is_dir() { std::fs::remove_dir_all(&path).unwrap(); }
+        else if path.exists() { std::fs::remove_file(&path).unwrap(); }
+        std::fs::write(path, b"injected directory blocker").unwrap();
+    }
+
+    fn remove_player_save_parent_blocker(root: &std::path::Path, parent: &str) {
+        let path = root.join(parent);
+        if path.is_file() { std::fs::remove_file(path).unwrap(); }
+    }
+
+    fn committed_test_player(
+        world: &mut BlockWorld,
+        root: &std::path::Path,
+        key: u64,
+        token: u64,
+        uuid: [u8; 16],
+        name: &str,
+    ) {
+        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
+        world.commit_player_session_state(key, token, name, uuid, prepared).unwrap();
+        world.join_player_entity(key);
+        world.set_player_pos(key, (8.5, 71.0, -3.5));
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(stone, 9));
+        world.crafting.entry(key).or_default().carried = crate::inventory::Stack::of(stone, 5);
+        world.player_stats.get_mut(&key).unwrap().increment_item_used("minecraft:apple");
+        world.recipe_unlock_advancement_progress.entry(key).or_default()
+            .insert("minecraft:recipes/building_blocks/stone".into(), 1_700_000_000_000);
+        assert!(root.exists());
+    }
+
+    #[test]
+    fn failed_disconnect_save_detaches_and_retries_complete_uuid_snapshot_before_reopen() {
+        for (index, failing_parent) in ["playerdata", "stats", "advancements"].into_iter().enumerate() {
+            let dir = player_save_test_dir(&format!("uuid_retry_{index}"));
+            let uuid = [0xA0 + index as u8; 16];
+            let key = 0xD15C_0000 + index as u64;
+            let token = 500 + index as u64;
+            let name = format!("RetryPlayer{index}");
+            let mut world = BlockWorld::with_storage(42, &dir);
+            committed_test_player(&mut world, &dir, key, token, uuid, &name);
+            block_player_save_parent(&dir, failing_parent);
+
+            let cleanup = world.leave_player_session(key, token, true).expect("owning token cleans up");
+            assert!(cleanup.save_error.is_some(), "{failing_parent} failure is reported");
+            assert!(!world.player_entity_ids.contains_key(&key), "failed save must not leave a ghost entity");
+            assert!(!world.player_session_tokens.contains_key(&key));
+            assert!(!world.inventories.contains_key(&key));
+            assert_eq!(world.pending_uuid_player_saves.len(), 1, "detached immutable snapshot remains retryable");
+            let pending = &world.pending_uuid_player_saves[&uuid];
+            assert_eq!(pending.source_token, token);
+            assert_eq!(pending.stored.inventory.total_items(), 14,
+                "player-menu cursor was returned before snapshot capture");
+            assert_eq!(pending.stats.value("minecraft:used", "minecraft:apple"), 1);
+            assert_eq!(pending.recipe_unlock_advancement_progress.len(), 1);
+            assert!(world.save_world().is_err(), "explicit/shutdown save reports pending component failure");
+            assert_eq!(world.pending_uuid_player_saves.len(), 1,
+                "failed shutdown save does not discard the detached snapshot");
+
+            assert!(world.prepare_player_session_state(uuid, &name).is_err(),
+                "same UUID admission fails closed while its snapshot cannot drain");
+            assert_eq!(world.pending_uuid_player_saves.len(), 1);
+            remove_player_save_parent_blocker(&dir, failing_parent);
+            let prepared = world.prepare_player_session_state(uuid, &name)
+                .expect("admission drains the detached snapshot before loading");
+            assert!(world.pending_uuid_player_saves.is_empty());
+            assert_eq!(prepared.stored.inventory.total_items(), 14);
+            assert_eq!(prepared.stats.value("minecraft:used", "minecraft:apple"), 1);
+            let replacement_token = token + 100;
+            world.commit_player_session_state(key, replacement_token, &name, uuid, prepared).unwrap();
+            world.join_player_entity(key);
+            world.set_player_pos(key, (12.5, 73.0, 4.5));
+            let dirt = crate::items::item_registry().id_of("dirt").unwrap() as u32;
+            world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(dirt, 3));
+            world.player_stats.get_mut(&key).unwrap().increment_item_used("minecraft:apple");
+            assert!(world.leave_player_session(key, token, true).is_none(),
+                "old disconnect token cannot save over a newly admitted session");
+            assert!(world.player_entity_ids.contains_key(&key));
+            assert_eq!(world.inventories[&key].slot(0).count, 3);
+            assert_eq!(world.player_stats[&key].value("minecraft:used", "minecraft:apple"), 2);
+            let replacement_cleanup = world.leave_player_session(key, replacement_token, true).unwrap();
+            assert!(replacement_cleanup.save_error.is_none());
+            drop(world);
+
+            let mut cold_storage = crate::storage::WorldStorage::open(&dir);
+            let stored = cold_storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
+            assert_eq!(stored.inventory.total_items(), 3);
+            assert_eq!(stored.pos, Some((12.5, 73.0, 4.5)));
+            let stats = cold_storage.load_player_stats_uuid_checked(&uuid).unwrap();
+            assert_eq!(stats.value("minecraft:used", "minecraft:apple"), 2);
+            assert_eq!(cold_storage.load_recipe_advancement_progress(&uuid)
+                .get("minecraft:recipes/building_blocks/stone"), Some(&1_700_000_000_000));
+            drop(cold_storage);
+            let resolved = std::fs::canonicalize(&dir).unwrap();
+            assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+            std::fs::remove_dir_all(resolved).unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_recipe_advancement_source_rejects_uuid_and_legacy_load_without_writes() {
+        for legacy in [false, true] {
+            let dir = player_save_test_dir(if legacy { "bad_adv_legacy" } else { "bad_adv_uuid" });
+            std::fs::create_dir_all(&dir).unwrap();
+            let name = "BadAdvSource";
+            let uuid = if legacy { crate::crypt::offline_player_uuid(name) } else { [0xC7; 16] };
+            let mut storage = crate::storage::WorldStorage::open(&dir);
+            if legacy {
+                storage.save_player(name, &crate::storage::StoredPlayer::default()).unwrap();
+            } else {
+                storage.save_player_uuid(&uuid, &crate::storage::StoredPlayer::default()).unwrap();
+            }
+            storage.save_player_stats_uuid(&uuid, &crate::player_stats::PlayerStats::default()).unwrap();
+
+            let uuid_hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+            let uuid_text = format!("{}-{}-{}-{}-{}", &uuid_hex[0..8], &uuid_hex[8..12],
+                &uuid_hex[12..16], &uuid_hex[16..20], &uuid_hex[20..32]);
+            let advancement_path = dir.join("advancements").join(format!("{uuid_text}.json"));
+            std::fs::create_dir_all(advancement_path.parent().unwrap()).unwrap();
+            let malformed_advancements = b"{ malformed advancement json";
+            std::fs::write(&advancement_path, malformed_advancements).unwrap();
+
+            let player_path = if legacy {
+                dir.join("playerdata").join(format!("{name}.dat"))
+            } else {
+                dir.join("playerdata").join(format!("{uuid_text}.dat"))
+            };
+            let stats_path = dir.join("stats").join(format!("{uuid_text}.json"));
+            let player_bytes = std::fs::read(&player_path).unwrap();
+            let stats_bytes = std::fs::read(&stats_path).unwrap();
+            let advancement_bytes = std::fs::read(&advancement_path).unwrap();
+
+            let mut world = BlockWorld::with_storage(42, &dir);
+            let result = if legacy {
+                world.prepare_player_storage(77, name)
+            } else {
+                world.prepare_player_session_state(uuid, name).map(|_| ())
+            };
+            let error = result.expect_err("malformed advancement source must fail closed before admission");
+            assert!(error.contains("advancement"), "unexpected checked-loader error: {error}");
+            assert_eq!(std::fs::read(&player_path).unwrap(), player_bytes,
+                "rejected load must preserve the player primary bytes");
+            assert_eq!(std::fs::read(&stats_path).unwrap(), stats_bytes,
+                "rejected load must preserve statistics bytes");
+            assert_eq!(std::fs::read(&advancement_path).unwrap(), advancement_bytes,
+                "rejected load must preserve malformed advancement source bytes");
+            assert!(!world.inventories.contains_key(&77), "failed legacy prepare must not join a partial player");
+            if legacy {
+                assert!(!world.player_names.contains_key(&77), "failed legacy prepare restores the prior identity map");
+            }
+
+            drop(world);
+            drop(storage);
+            let resolved = std::fs::canonicalize(&dir).unwrap();
+            assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+            std::fs::remove_dir_all(resolved).unwrap();
+        }
+    }
+
+    #[test]
+    fn pending_player_save_retries_on_autosave_with_existing_failure_backoff() {
+        let dir = player_save_test_dir("uuid_retry_autosave");
+        let uuid = [0xB6; 16];
+        let key = 0xA070_5A; let token = 601; let name = "RetryAutosave";
+        let mut world = BlockWorld::with_storage(42, &dir);
+        committed_test_player(&mut world, &dir, key, token, uuid, name);
+        block_player_save_parent(&dir, "advancements");
+        let cleanup = world.leave_player_session(key, token, true).unwrap();
+        assert!(cleanup.save_error.is_some());
+        let attempt = std::time::Instant::now();
+        world.last_save = Some(attempt - std::time::Duration::from_secs(300));
+        assert!(world.maybe_autosave(attempt).is_err());
+        assert!(world.pending_uuid_player_saves.contains_key(&uuid));
+        assert_eq!(world.maybe_autosave(attempt + std::time::Duration::from_secs(299)), Ok(false));
+        remove_player_save_parent_blocker(&dir, "advancements");
+        assert_eq!(world.maybe_autosave(attempt + std::time::Duration::from_secs(300)), Ok(true));
+        assert!(!world.pending_uuid_player_saves.contains_key(&uuid));
+        drop(world);
+        let mut reopened = crate::storage::WorldStorage::open(&dir);
+        assert_eq!(reopened.load_player_uuid_checked(&uuid).unwrap().unwrap().inventory.total_items(), 14);
+        assert_eq!(reopened.load_player_stats_uuid_checked(&uuid).unwrap()
+            .value("minecraft:used", "minecraft:apple"), 1);
+        drop(reopened);
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn pending_uuid_player_save_is_not_discarded_without_storage_backend() {
+        let dir = player_save_test_dir("uuid_retry_no_backend");
+        let uuid = [0xB7; 16];
+        let key = 0xA070_5B;
+        let token = 602;
+        let name = "RetryWithoutBackend";
+        let mut world = BlockWorld::new(42);
+        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
+        world.commit_player_session_state(key, token, name, uuid, prepared).unwrap();
+        world.join_player_entity(key);
+        world.set_player_pos(key, (6.5, 71.0, -4.5));
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        world.inventories.get_mut(&key).unwrap()
+            .set_slot(0, crate::inventory::Stack::of(stone, 4));
+
+        let cleanup = world.leave_player_session(key, token, true).unwrap();
+        assert!(cleanup.save_error.as_deref().is_some_and(|error| error.contains("no storage backend")),
+            "disconnect must report that its UUID snapshot was not persisted");
+        assert!(!world.player_entity_ids.contains_key(&key),
+            "the failed persistence must still remove the departed live entity");
+        assert_eq!(world.pending_uuid_player_saves[&uuid].stored.inventory.total_items(), 4,
+            "the detached snapshot remains intact for later retry");
+        assert!(world.save_world().is_err(), "world save cannot report success without a backend");
+        assert!(world.pending_uuid_player_saves.contains_key(&uuid),
+            "a failed explicit save cannot discard the detached snapshot");
+
+        std::fs::create_dir_all(&dir).unwrap();
+        world.storage = Some(crate::storage::WorldStorage::open(&dir));
+        let reopened_state = world.prepare_player_session_state(uuid, name)
+            .expect("admission drains the pending snapshot after a backend becomes available");
+        assert!(world.pending_uuid_player_saves.is_empty());
+        assert_eq!(reopened_state.stored.inventory.total_items(), 4);
+        assert_eq!(reopened_state.stored.pos, Some((6.5, 71.0, -4.5)));
+        drop(world);
+
+        let mut cold = crate::storage::WorldStorage::open(&dir);
+        let saved = cold.load_player_uuid_checked(&uuid).unwrap().unwrap();
+        assert_eq!(saved.inventory.total_items(), 4);
+        assert_eq!(saved.pos, Some((6.5, 71.0, -4.5)));
+        drop(cold);
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]
