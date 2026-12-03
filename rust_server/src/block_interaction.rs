@@ -1018,6 +1018,13 @@ pub struct BlockWorld {
     /// Last SB_PLAYER_INPUT shift bit for each live player connection. This is
     /// input state only; it does not by itself establish a resolved entity pose.
     player_shift_key_down: std::collections::BTreeSet<u64>,
+    /// Pose changes requiring an unavailable collision resolver fail closed.
+    player_pose_unknown: std::collections::BTreeSet<u64>,
+    /// Last fluid interaction state, refreshed only on logical world ticks.
+    player_water_trackers: std::collections::BTreeMap<u64, PlayerWaterTracker>,
+    /// ServerPlayer sprint input, needed only to conservatively detect the
+    /// unsupported swimming pose after a water sample.
+    player_sprinting: std::collections::BTreeSet<u64>,
     /// 原生 `LivingEntity.sleepingPos` / `Player.sleepCounter`（26.3）。
     /// `Some(head_pos)` 即正在睡觉；计数器每 tick +1，封顶 100，
     /// 达到 100 才算 deep sleeper（可跳过夜晚）。
@@ -1357,6 +1364,48 @@ pub(crate) struct PlayerWaterSample {
     pub eye_in_water: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlayerWaterKnowledge {
+    Known(PlayerWaterSample),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlayerPoseKnowledge {
+    Standing,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlayerWaterTracker {
+    pub knowledge: PlayerWaterKnowledge,
+    pub pose: PlayerPoseKnowledge,
+    /// `None` is a new Native EntityFluidInteraction with empty trackers.
+    pub sampled_game_time: Option<i64>,
+}
+
+impl PlayerWaterTracker {
+    fn native_empty() -> Self {
+        Self {
+            knowledge: PlayerWaterKnowledge::Known(PlayerWaterSample {
+                body_in_water: false,
+                eye_in_water: false,
+            }),
+            pose: PlayerPoseKnowledge::Standing,
+            sampled_game_time: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayerWaterSampleResult {
+    Known(PlayerWaterSample),
+    /// Native resets its previous trackers before the missing-chunk gate.
+    ResetDry,
+    /// Dynamic support or invalid state can't be assigned a safe water result.
+    Unknown,
+}
+
 impl BlockWorld {
     pub fn min_y(&self) -> i32 { self.worldgen_plan.profile().min_y }
     pub fn max_y(&self) -> i32 { self.min_y() + HEIGHT }
@@ -1390,6 +1439,9 @@ impl BlockWorld {
             spawner: crate::mob_spawn::MobSpawner::new(seed),
             players: std::collections::BTreeMap::new(),
             player_shift_key_down: std::collections::BTreeSet::new(),
+            player_pose_unknown: std::collections::BTreeSet::new(),
+            player_water_trackers: std::collections::BTreeMap::new(),
+            player_sprinting: std::collections::BTreeSet::new(),
             player_entity_ids: std::collections::BTreeMap::new(),
             player_teleport_rng: std::collections::BTreeMap::new(),
             player_teleport_intents: std::collections::BTreeMap::new(),
@@ -1549,12 +1601,21 @@ impl BlockWorld {
         }
         let id = self.take_entity_id();
         self.player_entity_ids.insert(key, id);
+        self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_sprinting.remove(&key);
+        self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         id
     }
 
     /// E153: forget a disconnected player's entity id and remove stale tracking.
     pub fn leave_player_entity(&mut self, key: u64) -> Option<u32> {
-        let id = self.player_entity_ids.remove(&key)?;
+        let id = self.player_entity_ids.remove(&key);
+        self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_water_trackers.remove(&key);
+        self.player_sprinting.remove(&key);
+        let id = id?;
         self.player_latency_ms.remove(&key);
         self.entity_seen_by.remove(&id);
         self.entity_equipment.remove(&id);
@@ -1886,6 +1947,9 @@ impl BlockWorld {
             return Err("runtime player key is already present in World".to_string());
         }
         self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_sprinting.remove(&key);
+        self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         let crate::storage::StoredPlayer {
             dimension: _,
             inventory,
@@ -1961,6 +2025,8 @@ impl BlockWorld {
         } else { None };
         self.remove_player_pos(key);
         self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_water_trackers.remove(&key);
         self.leave_inventory(key);
         self.player_rot.remove(&key);
         self.restored_pose.remove(&key);
@@ -2990,6 +3056,9 @@ impl BlockWorld {
                 self.player_latency_tick_count = 0;
                 self.player_latency_update_due = true;
             }
+            // `Entity.baseTick` refreshes fluid interaction before the
+            // ServerPlayer post-super work (effects and FoodData).
+            self.tick_player_fluid_interactions();
             // `LivingEntity#baseTick` 的越界伤害（`ServerLevel.players` 每个实体
             // 每 tick 判定一次）。
             self.tick_all_border_damage();
@@ -5666,6 +5735,9 @@ impl BlockWorld {
             return false;
         }
         self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_sprinting.remove(&key);
+        self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         // Respawn replaces the Native ServerPlayer entity; stale intents and its
         // Entity.random stream must not cross that entity boundary.
         self.clear_player_teleport_runtime(key);
@@ -5718,13 +5790,43 @@ impl BlockWorld {
     pub fn set_player_shift_key_down(&mut self, key: u64, down: bool) {
         if down {
             self.player_shift_key_down.insert(key);
+            // The input bit is not the resolved pose. Without native collision
+            // fitting we cannot safely infer when the replacement box stands up.
+            self.mark_player_pose_unknown(key);
         } else {
             self.player_shift_key_down.remove(&key);
         }
     }
 
+    pub(crate) fn mark_player_pose_unknown(&mut self, key: u64) {
+        self.player_pose_unknown.insert(key);
+        let previous = self.player_water_trackers.get(&key).copied();
+        self.player_water_trackers.insert(key, PlayerWaterTracker {
+            knowledge: previous.map(|tracker| tracker.knowledge)
+                .unwrap_or(PlayerWaterKnowledge::Unknown),
+            pose: PlayerPoseKnowledge::Unknown,
+            sampled_game_time: previous.and_then(|tracker| tracker.sampled_game_time),
+        });
+    }
+
+    pub(crate) fn player_water_tracker(&self, key: u64) -> PlayerWaterTracker {
+        self.player_water_trackers.get(&key).copied().unwrap_or(PlayerWaterTracker {
+            knowledge: PlayerWaterKnowledge::Unknown,
+            pose: PlayerPoseKnowledge::Unknown,
+            sampled_game_time: None,
+        })
+    }
+
     pub fn player_shift_key_down(&self, key: u64) -> bool {
         self.player_shift_key_down.contains(&key)
+    }
+
+    pub(crate) fn set_player_sprinting(&mut self, key: u64, sprinting: bool) {
+        if sprinting {
+            self.player_sprinting.insert(key);
+        } else {
+            self.player_sprinting.remove(&key);
+        }
     }
 
     pub fn take_damage_events(&mut self, key: u64) -> Vec<PendingDamage> {
@@ -10448,9 +10550,129 @@ impl BlockWorld {
         })
     }
 
+    /// Refresh each live player's EntityFluidInteraction snapshot once per
+    /// logical server tick. This is deliberately separate from packet handling:
+    /// checkMovementStatistics reads the preceding entity-tick observation.
+    fn tick_player_fluid_interactions(&mut self) {
+        let keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
+        for key in keys {
+            let pose_latched_unknown = self.player_pose_unknown.contains(&key)
+                || self.player_shift_key_down.contains(&key);
+            let sleeping = self.sleeping_pos.contains_key(&key);
+            let passenger = self.cart_ridden_by(key).is_some();
+            let Some(&(x, y, z)) = self.players.get(&key) else {
+                self.player_water_trackers.insert(key, PlayerWaterTracker {
+                    knowledge: PlayerWaterKnowledge::Unknown,
+                    pose: PlayerPoseKnowledge::Unknown,
+                    sampled_game_time: Some(self.clock.game_time),
+                });
+                continue;
+            };
+            let dimension = self.player_dimensions.get(&key).copied();
+            if dimension != Some(crate::storage::DimensionKey::Overworld) {
+                self.player_water_trackers.insert(key, PlayerWaterTracker {
+                    knowledge: PlayerWaterKnowledge::Unknown,
+                    pose: PlayerPoseKnowledge::Unknown,
+                    sampled_game_time: Some(self.clock.game_time),
+                });
+                continue;
+            }
+
+            // Native's loaded gate resets trackers even when the prior tick was
+            // wet. For poses that change the horizontal interaction box (sleep
+            // and vehicles here), do not guess which chunks Native would test.
+            let unsupported_pose = pose_latched_unknown || sleeping || passenger;
+            let sample_result = if sleeping || passenger {
+                PlayerWaterSampleResult::Unknown
+            } else {
+                self.player_water_sample_for_tick(x, y, z, y + 1.62)
+            };
+            let (knowledge, pose) = match sample_result {
+                PlayerWaterSampleResult::ResetDry => (
+                    PlayerWaterKnowledge::Known(PlayerWaterSample {
+                        body_in_water: false,
+                        eye_in_water: false,
+                    }),
+                    if unsupported_pose { PlayerPoseKnowledge::Unknown } else { PlayerPoseKnowledge::Standing },
+                ),
+                PlayerWaterSampleResult::Unknown => {
+                    (PlayerWaterKnowledge::Unknown, PlayerPoseKnowledge::Unknown)
+                }
+                PlayerWaterSampleResult::Known(_) if unsupported_pose => {
+                    (PlayerWaterKnowledge::Unknown, PlayerPoseKnowledge::Unknown)
+                }
+                PlayerWaterSampleResult::Known(sample) => {
+                    let swimming_may_be_active = self.player_sprinting.contains(&key)
+                        && (sample.body_in_water || sample.eye_in_water);
+                    (
+                        PlayerWaterKnowledge::Known(sample),
+                        if swimming_may_be_active { PlayerPoseKnowledge::Unknown }
+                        else { PlayerPoseKnowledge::Standing },
+                    )
+                }
+            };
+            self.player_water_trackers.insert(key, PlayerWaterTracker {
+                knowledge,
+                pose,
+                sampled_game_time: Some(self.clock.game_time),
+            });
+        }
+    }
+
+    /// `hasFluidAndLoaded` only needs the one-block horizontal margin for its
+    /// chunk gate. `Some(false)` means Native resets the interaction tracker;
+    /// `None` means the box coordinates cannot be represented safely.
+    fn player_fluid_chunks_loaded(&self, x: f64, y: f64, z: f64) -> Option<bool> {
+        const HALF_WIDTH: f64 = 0.3;
+        const DEFLATE: f64 = 0.001;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let floor_i32 = |value: f64| -> Option<i32> {
+            (value >= i32::MIN as f64 && value < i32::MAX as f64)
+                .then(|| value.floor() as i32)
+        };
+        let ceil_last_i32 = |value: f64| -> Option<i32> {
+            (value > i32::MIN as f64 && value <= i32::MAX as f64)
+                .then(|| value.ceil() as i32 - 1)
+        };
+        let x0 = floor_i32(x - HALF_WIDTH + DEFLATE)?;
+        let x1 = ceil_last_i32(x + HALF_WIDTH - DEFLATE)?;
+        let z0 = floor_i32(z - HALF_WIDTH + DEFLATE)?;
+        let z1 = ceil_last_i32(z + HALF_WIDTH - DEFLATE)?;
+        let cx0 = x0.checked_sub(1)? >> 4;
+        let cx1 = x1.checked_add(1)? >> 4;
+        let cz0 = z0.checked_sub(1)? >> 4;
+        let cz1 = z1.checked_add(1)? >> 4;
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                if self.chunks.get(&(cx, cz)).is_none() {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
+
+    fn player_water_sample_for_tick(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        eye_y: f64,
+    ) -> PlayerWaterSampleResult {
+        match self.player_fluid_chunks_loaded(x, y, z) {
+            Some(false) => PlayerWaterSampleResult::ResetDry,
+            None => PlayerWaterSampleResult::Unknown,
+            Some(true) => self.sample_player_water(x, y, z, eye_y)
+                .map(PlayerWaterSampleResult::Known)
+                .unwrap_or(PlayerWaterSampleResult::Unknown),
+        }
+    }
+
     /// Sample the modeled standing-player fluid interaction box without
-    /// loading chunks. `None` means some required block or surface neighbor is
-    /// unavailable, so callers must skip water-dependent movement accounting.
+    /// loading chunks. `None` means a dynamic/invalid support or unavailable
+    /// required block, so callers must skip water-dependent accounting.
     /// The current player model has no authoritative pose; dimensions and the
     /// supplied eye height therefore represent standing only.
     pub(crate) fn sample_player_water(
@@ -10499,7 +10721,9 @@ impl BlockWorld {
         for bx in x0..=x1 {
             for by in y0..=y1 {
                 for bz in z0..=z1 {
-                    self.block((bx, by, bz))?;
+                    if by >= self.min_y() && by < self.max_y() {
+                        self.block((bx, by, bz))?;
+                    }
                 }
             }
         }
@@ -10518,7 +10742,9 @@ impl BlockWorld {
                     let mut fluid_top = own_height;
                     if body_min >= own_height {
                         let above = (bx, by + 1, bz);
-                        self.block(above)?;
+                        if above.1 >= self.min_y() && above.1 < self.max_y() {
+                            self.block(above)?;
+                        }
                         if self.fluid_occupancy_state(above)
                             .is_some_and(|other| other.kind == crate::fluids::FluidKind::Water)
                         {
@@ -10546,7 +10772,7 @@ impl BlockWorld {
         let mut eye_in_water = false;
         let mut eye_unknown = false;
         for by in first_eye_cell_y..=eye_cell_y {
-            if by < y0 || by > y1 {
+            if by < y0 || by > y1 || by < self.min_y() || by >= self.max_y() {
                 continue;
             }
             let pos = (eye_x, by, eye_z);
@@ -10568,7 +10794,9 @@ impl BlockWorld {
                 continue;
             }
             let above = (eye_x, by + 1, eye_z);
-            self.block(above)?;
+            if above.1 >= self.min_y() && above.1 < self.max_y() {
+                self.block(above)?;
+            }
             if self.fluid_occupancy_state(above)
                 .is_some_and(|other| other.kind == crate::fluids::FluidKind::Water)
             {
@@ -11190,6 +11418,9 @@ impl BlockWorld {
     /// 原生 `Player#stopSleepInBed`：清除睡眠位姿与计数器。返回是否确实在睡。
     pub fn stop_sleeping(&mut self, key: u64, forceful: bool) -> bool {
         let Some(head) = self.sleeping_pos.remove(&key) else { return false };
+        // Stop-sleeping changes the resolved box; until collision fitting is
+        // modeled, movement classification must not assume standing.
+        self.mark_player_pose_unknown(key);
         self.sleep_counter.insert(key, if forceful { 0 } else { 100 });
         if let Some(id) = self.block(head) {
             let name = crate::worldgen::block_name(id);
@@ -19276,6 +19507,136 @@ mod tests {
         assert_eq!(world.chunks.len(), loaded_chunks, "sampling must not generate or load chunks");
         assert!(!world.fluid.has_scheduled_tick((8, 64, 8), crate::fluids::FluidKind::Water),
             "unknown sampling must leave the fluid scheduler untouched");
+    }
+
+    #[test]
+    fn player_fluid_tracker_updates_once_for_each_frozen_logical_step() {
+        let mut world = BlockWorld::new(99709);
+        world.get_or_generate(0, 0);
+        let key = 8901;
+        world.join_player_entity(key);
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.players.insert(key, (8.5, 70.0, 8.5));
+        let start = std::time::Instant::now();
+        assert!(world.tick_simulation_at_with(start, |_, _| {}).steps.is_empty());
+        assert_eq!(world.player_water_tracker(key).sampled_game_time, None,
+            "new entity tracker starts empty until its first BaseTick");
+
+        world.tick_frozen = true;
+        world.tick_steps_remaining = 2;
+        let mut samples = Vec::new();
+        let batch = world.tick_simulation_at_with(
+            start + std::time::Duration::from_millis(100),
+            |world, _| samples.push(world.player_water_tracker(key).sampled_game_time),
+        );
+        assert_eq!(batch.steps.len(), 2, "the frozen step request advances two logical ticks");
+        assert_eq!(samples, vec![Some(1), Some(2)],
+            "each actual logical step refreshes the player tracker exactly once");
+        assert_eq!(world.player_water_tracker(key).sampled_game_time, Some(2));
+    }
+
+    #[test]
+    fn player_fluid_tracker_loaded_gate_resets_wet_state_to_dry() {
+        let mut world = BlockWorld::new(99710);
+        world.get_or_generate(0, 0);
+        world.get_or_generate(1, 0);
+        let key = 8902;
+        world.join_player_entity(key);
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.players.insert(key, (14.8, 63.2, 8.5));
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        assert!(world.set_block_with_props((15, 64, 8), sign, &[
+            ("facing", "north"), ("waterlogged", "true"),
+        ]));
+
+        world.tick_player_fluid_interactions();
+        assert_eq!(world.player_water_tracker(key).knowledge,
+            PlayerWaterKnowledge::Known(PlayerWaterSample { body_in_water: true, eye_in_water: false }));
+
+        world.chunks.remove(&(1, 0));
+        let loaded_chunks = world.chunks.len();
+        world.tick_player_fluid_interactions();
+        assert_eq!(world.player_water_tracker(key).knowledge,
+            PlayerWaterKnowledge::Known(PlayerWaterSample { body_in_water: false, eye_in_water: false }),
+            "Native resets all trackers before hasFluidAndLoaded returns false");
+        assert_eq!(world.chunks.len(), loaded_chunks, "the loaded gate must not load the missing chunk");
+        assert!(!world.fluid.has_scheduled_tick((15, 64, 8), crate::fluids::FluidKind::Water),
+            "sampling does not mutate the fluid tick scheduler");
+    }
+
+    #[test]
+    fn player_water_sample_treats_build_height_as_native_void_air_and_empty_fluid() {
+        let mut world = BlockWorld::new(99713);
+        world.get_or_generate(0, 0);
+        let water = crate::worldgen::WATER;
+        let max_y = world.max_y();
+        assert!(world.set_block((8, max_y - 1, 8), water));
+        let sample = world.sample_player_water(8.5, max_y as f64 - 1.62, 8.5, max_y as f64)
+            .expect("out-of-world cells are Native VOID_AIR/EMPTY, not missing chunks");
+        assert!(sample.body_in_water, "player body still overlaps the in-range source");
+        assert!(!sample.eye_in_water, "the eye at maxY is above the 8/9 source surface");
+    }
+
+    #[test]
+    fn player_fluid_tracker_dynamic_and_unresolved_pose_are_unknown_without_side_effects() {
+        let mut world = BlockWorld::new(99711);
+        world.get_or_generate(0, 0);
+        let key = 8903;
+        world.join_player_entity(key);
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.players.insert(key, (8.5, 63.27, 8.5));
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        let powder_snow = block_registry().id_of("powder_snow").expect("dynamic block") as u32;
+        assert!(world.set_block_with_props((8, 64, 8), sign, &[
+            ("facing", "north"), ("waterlogged", "true"),
+        ]));
+        assert!(world.set_block((8, 65, 8), powder_snow));
+        let pos_before = world.players[&key];
+        let chunks_before = world.chunks.len();
+        world.tick_player_fluid_interactions();
+        assert_eq!(world.player_water_tracker(key).knowledge, PlayerWaterKnowledge::Unknown,
+            "dynamic camera support cannot be called dry");
+        assert_eq!(world.player_water_tracker(key).pose, PlayerPoseKnowledge::Unknown);
+        assert_eq!(world.players[&key], pos_before, "tracker update never changes position");
+        assert_eq!(world.chunks.len(), chunks_before, "Unknown sampling never loads chunks");
+        assert!(!world.fluid.has_scheduled_tick((8, 64, 8), crate::fluids::FluidKind::Water));
+
+        // A shift press does not become a pose. Its unresolved latch survives
+        // release until a supported pose/collision resolver exists.
+        world.set_block((8, 65, 8), crate::worldgen::AIR);
+        world.set_player_shift_key_down(key, true);
+        world.set_player_shift_key_down(key, false);
+        world.tick_player_fluid_interactions();
+        assert_eq!(world.player_water_tracker(key).pose, PlayerPoseKnowledge::Unknown);
+        assert_eq!(world.player_water_tracker(key).knowledge, PlayerWaterKnowledge::Unknown);
+    }
+
+    #[test]
+    fn player_fluid_tracker_resets_on_respawn_and_only_owner_leave_clears_it() {
+        let mut world = BlockWorld::new(99712);
+        world.get_or_generate(0, 0);
+        let key = 8904;
+        world.join_player_entity(key);
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.players.insert(key, (8.5, 70.0, 8.5));
+        world.vitals.insert(key, crate::vitals::Vitals::default());
+        world.player_session_tokens.insert(key, 77);
+        world.set_player_shift_key_down(key, true);
+        assert!(world.respawn_player(key));
+        assert_eq!(world.player_water_tracker(key), PlayerWaterTracker::native_empty(),
+            "replacement EntityFluidInteraction starts with empty trackers");
+        assert!(!world.player_shift_key_down(key));
+
+        world.player_water_trackers.insert(key, PlayerWaterTracker {
+            knowledge: PlayerWaterKnowledge::Known(PlayerWaterSample { body_in_water: true, eye_in_water: true }),
+            pose: PlayerPoseKnowledge::Standing,
+            sampled_game_time: Some(42),
+        });
+        assert!(world.leave_player_session(key, 76, false).is_none(), "stale lease cannot clear owner state");
+        assert_eq!(world.player_water_tracker(key).sampled_game_time, Some(42));
+        assert!(world.leave_player_session(key, 77, false).is_some());
+        assert_eq!(world.player_water_tracker(key).knowledge, PlayerWaterKnowledge::Unknown,
+            "the owner disconnect removes its runtime tracker");
     }
 
     #[test]

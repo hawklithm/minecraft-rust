@@ -81,6 +81,22 @@ fn movement_kind_for_water_sample(
     })
 }
 
+fn movement_kind_for_player_tracker(
+    tracker: crate::block_interaction::PlayerWaterTracker,
+    on_ground: bool,
+    sprinting: bool,
+    is_passenger: bool,
+    sleeping: bool,
+    shift_key_down: bool,
+) -> Option<crate::food::MovementKind> {
+    let sample = match (tracker.pose, tracker.knowledge) {
+        (crate::block_interaction::PlayerPoseKnowledge::Standing,
+         crate::block_interaction::PlayerWaterKnowledge::Known(sample)) => Some(sample),
+        _ => None,
+    };
+    movement_kind_for_water_sample(sample, on_ground, sprinting, is_passenger, sleeping, shift_key_down)
+}
+
 #[cfg(test)]
 mod player_water_movement_tests {
     use super::*;
@@ -107,6 +123,28 @@ mod player_water_movement_tests {
             "held shift leaves the resolved player pose unknown");
         assert_eq!(movement_kind_for_water_sample(Some(sample), true, false, false, true, false), None,
             "native sleeping movement skips statistics");
+    }
+
+    #[test]
+    fn accepted_movement_uses_the_previous_tick_tracker_snapshot() {
+        let tracker = crate::block_interaction::PlayerWaterTracker {
+            knowledge: crate::block_interaction::PlayerWaterKnowledge::Known(
+                crate::block_interaction::PlayerWaterSample { body_in_water: true, eye_in_water: false },
+            ),
+            pose: crate::block_interaction::PlayerPoseKnowledge::Standing,
+            sampled_game_time: Some(12),
+        };
+        // The movement handler passes its snapshot captured before applying p;
+        // the classifier has no candidate-position parameter to re-sample.
+        let kind = movement_kind_for_player_tracker(tracker, true, false, false, false, false);
+        assert_eq!(kind, Some(crate::food::MovementKind::InWater));
+        assert_eq!(tracker.sampled_game_time, Some(12));
+        assert_eq!(movement_kind_for_player_tracker(crate::block_interaction::PlayerWaterTracker {
+            knowledge: crate::block_interaction::PlayerWaterKnowledge::Unknown,
+            pose: crate::block_interaction::PlayerPoseKnowledge::Standing,
+            sampled_game_time: Some(13),
+        }, true, false, false, false, false), None,
+            "Unknown suppresses movement accounting, not accepted position application");
     }
 }
 
@@ -2975,13 +3013,12 @@ async fn configuration_stage(
                         let is_passenger = world.cart_ridden_by(player_key).is_some();
                         let sleeping = world.sleeping_pos.contains_key(&player_key);
                         let shift_key_down = world.player_shift_key_down(player_key);
-                        let water_sample = if is_passenger || sleeping || shift_key_down {
-                            None
-                        } else {
-                            world.sample_player_water(p.x, p.y, p.z, p.y + 1.62)
-                        };
-                        if let Some(kind) = movement_kind_for_water_sample(
-                            water_sample, on_ground, player.sprinting, is_passenger, sleeping, shift_key_down,
+                        // Native reads the snapshot last refreshed by
+                        // Entity.baseTick; it does not sample this packet's
+                        // candidate position inside checkMovementStatistics.
+                        let tracker = world.player_water_tracker(player_key);
+                        if let Some(kind) = movement_kind_for_player_tracker(
+                            tracker, on_ground, player.sprinting, is_passenger, sleeping, shift_key_down,
                         ) {
                             let exhaustion = crate::food::movement_exhaustion(kind, dx, dy, dz);
                             if exhaustion > 0.0 {
@@ -4049,6 +4086,15 @@ async fn configuration_stage(
                         1 => player.sprinting = true,
                         2 => player.sprinting = false,
                         _ => {}
+                    }
+                    if action == 1 || action == 2 {
+                        state.world.lock().unwrap_or_else(|e| e.into_inner())
+                            .set_player_sprinting(player_key, action == 1);
+                    } else if action == 6 {
+                        // START_FALL_FLYING changes dimensions; no collider/pose
+                        // resolver exists yet, so keep fluid classification Unknown.
+                        state.world.lock().unwrap_or_else(|e| e.into_inner())
+                            .mark_player_pose_unknown(player_key);
                     }
                 }
             }
