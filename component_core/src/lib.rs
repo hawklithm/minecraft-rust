@@ -12,6 +12,7 @@ pub mod identifier;
 pub mod registry_context;
 pub mod persistent;
 pub mod voxel;
+pub mod sturdy_faces;
 pub mod login_crypto;
 pub mod minecraft_math;
 mod consumable;

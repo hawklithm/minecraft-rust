@@ -10568,22 +10568,22 @@ impl BlockWorld {
                 continue;
             }
             let above = (eye_x, by + 1, eye_z);
-            let Some(above_block) = self.block(above) else { return None };
+            self.block(above)?;
             if self.fluid_occupancy_state(above)
                 .is_some_and(|other| other.kind == crate::fluids::FluidKind::Water)
             {
                 eye_in_water = local_eye_y <= 1.0;
                 if eye_in_water { break; }
             } else if fluid.source {
-                // Native getHeightForCamera extends a source over a sturdy
-                // lower face. Only stone and air are exact in this model.
-                match above_block {
-                    crate::worldgen::AIR => {}
-                    crate::worldgen::STONE => {
+                // Native camera height extends source fluid only for a FULL
+                // sturdy DOWN face; dynamic states remain Unknown.
+                match component_core::sturdy_faces::table().ok()?.full_down(self.state_at(above)) {
+                    Some(true) => {
                         eye_in_water = true;
                         break;
                     }
-                    _ => eye_unknown = true,
+                    Some(false) => {}
+                    None => eye_unknown = true,
                 }
             }
         }
@@ -19265,10 +19265,10 @@ mod tests {
         world.get_or_generate(0, 0);
         let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
         assert!(world.set_block_with_props((8, 64, 8), sign, &[("facing", "north"), ("waterlogged", "true")]));
-        let unknown_face = block_registry().id_of("oak_slab").expect("oak slab") as u32;
-        assert!(world.set_block_with_props((8, 65, 8), unknown_face, &[("type", "bottom"), ("waterlogged", "false")]));
-        assert_eq!(world.sample_player_water(8.5, 63.27, 8.5, 63.27 + 1.62), None,
-            "unsupported face-sturdiness states must not guess camera height");
+        let unknown_face = block_registry().id_of("powder_snow").expect("dynamic powder snow") as u32;
+        assert!(world.set_block((8, 65, 8), unknown_face));
+        assert_eq!(world.sample_player_water(8.5, 63.27, 8.5, 64.95), None,
+            "dynamic support shapes must remain Unknown rather than guessing camera height");
 
         let loaded_chunks = world.chunks.len();
         assert_eq!(world.sample_player_water(14.8, 63.0, 8.5, 64.62), None,
@@ -19276,6 +19276,67 @@ mod tests {
         assert_eq!(world.chunks.len(), loaded_chunks, "sampling must not generate or load chunks");
         assert!(!world.fluid.has_scheduled_tick((8, 64, 8), crate::fluids::FluidKind::Water),
             "unknown sampling must leave the fluid scheduler untouched");
+    }
+
+    #[test]
+    fn player_water_sampler_matches_pinned_sturdy_face_fixtures() {
+        let fixture = include_str!("../../component_core/data/sturdy_faces_26_3_fixture.tsv");
+        assert_eq!(fixture.lines().count(), 8);
+        for row in fixture.lines() {
+            let fields: Vec<_> = row.split('\t').collect();
+            assert_eq!(fields.len(), 5, "malformed Native fixture row: {row}");
+            let state_id: u32 = fields[1].parse().unwrap();
+            let native_label = fields[0];
+            let block_name = native_label.split('[').next().unwrap();
+            assert!(block_name.starts_with("minecraft:"), "fixture must name a Native block: {row}");
+            let native_state = if fields[2] == "-" {
+                block_name.to_owned()
+            } else {
+                format!("{block_name}[{}]", fields[2])
+            };
+            let (fixture_block, reconstructed_state) = crate::state_props::parse_native_state_name(&native_state)
+                .unwrap_or_else(|error| panic!("invalid fixture state {native_state}: {error}"));
+            assert_eq!(reconstructed_state, state_id,
+                "fixture block name and all properties must reconstruct its Java state ID: {row}");
+            assert_eq!(crate::block_states::block_of_state(state_id), Some(fixture_block),
+                "fixture state ID must belong to its named block: {row}");
+            let fixture_props: std::collections::BTreeMap<_, _> = if fields[2] == "-" {
+                std::collections::BTreeMap::new()
+            } else {
+                fields[2].split(',').map(|pair| pair.split_once('=').expect("fixture property pair"))
+                    .collect()
+            };
+            let rust_props: std::collections::BTreeMap<_, _> = crate::state_props::state_values(state_id)
+                .map(|(_, props)| props.into_iter().collect()).unwrap_or_default();
+            assert_eq!(fixture_props, rust_props, "fixture must include every Native state property: {row}");
+            if let Some((_, selector)) = native_label.split_once('[') {
+                let selector = selector.strip_suffix(']').expect("closed fixture selector");
+                if !matches!(selector, "default" | "dynamic") {
+                    for pair in selector.split(',') {
+                        let (name, value) = pair.split_once('=').expect("fixture selector pair");
+                        assert_eq!(fixture_props.get(name).copied(), Some(value),
+                            "fixture selector must agree with full Native properties: {row}");
+                    }
+                }
+            }
+            let dynamic: bool = fields[3] == "1";
+            let native_value: u8 = fields[4].parse().unwrap();
+            let expected = match native_value { 0 => None, 1 => Some(false), 2 => Some(true), _ => panic!("bad fixture") };
+            assert_eq!(component_core::sturdy_faces::table().unwrap().full_down(state_id), expected,
+                "table differs from pinned Java fixture {}", fields[0]);
+            assert_eq!(dynamic, native_value == 0, "dynamic states are exported as Unknown: {}", fields[0]);
+
+            let mut world = BlockWorld::new(99708);
+            world.get_or_generate(0, 0);
+            let sign = block_registry().id_of("oak_wall_sign").expect("built-in wall sign") as u32;
+            assert!(world.set_block_with_props((8, 64, 8), sign, &[("facing", "north"), ("waterlogged", "true")]));
+            let fixture_block = crate::block_states::block_of_state(state_id).expect("Native fixture block ID");
+            assert!(world.set_block((8, 65, 8), fixture_block));
+            assert!(world.set_chunk_state_exact((8, 65, 8), state_id), "fixture state is placed above the source");
+            let sample = world.sample_player_water(8.5, 63.27, 8.5, 64.95);
+            assert_eq!(sample.map(|sample| sample.eye_in_water), expected,
+                "sampler disagrees with Native source camera height for {} [{}]", fields[0], fields[2]);
+        }
     }
 
     #[test]

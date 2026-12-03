@@ -1,0 +1,8 @@
+minecraft:air	0	-	0	1
+minecraft:stone	1	-	0	2
+minecraft:stone_slab[type=bottom]	15252	type=bottom,waterlogged=false	0	2
+minecraft:stone_slab[type=top]	15250	type=top,waterlogged=false	0	1
+minecraft:oak_slab[type=bottom]	15180	type=bottom,waterlogged=false	0	2
+minecraft:oak_slab[type=top]	15178	type=top,waterlogged=false	0	1
+minecraft:oak_stairs[default]	5474	facing=north,half=bottom,shape=straight,waterlogged=false	0	2
+minecraft:powder_snow[dynamic]	30519	-	1	0
