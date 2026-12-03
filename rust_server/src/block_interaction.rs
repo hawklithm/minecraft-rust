@@ -1194,6 +1194,10 @@ pub struct BlockWorld {
     last_vitals_tick: Option<std::time::Instant>,
     /// E75: last death position per player (CB 75 `lastDeathLocation`).
     pub last_death_pos: std::collections::BTreeMap<u64, (i32, i32, i32)>,
+    /// Vanilla `LivingEntity#die` returns early once `this.dead` is set, so
+    /// death loot/experience drops exactly once per death. This per-player
+    /// marker mirrors that guard and is cleared on respawn/session commit.
+    pub player_death_loot_dropped: std::collections::BTreeSet<u64>,
     /// E76: world clock (gameTime + overworld totalTicks).
     pub clock: crate::worldclock::WorldClock,
     clock_saved_data: crate::clock_saved_data::WorldClocksSavedData,
@@ -1503,6 +1507,7 @@ impl BlockWorld {
             pending_damage: Vec::new(),
             last_vitals_tick: None,
             last_death_pos: std::collections::BTreeMap::new(),
+            player_death_loot_dropped: std::collections::BTreeSet::new(),
             clock: crate::worldclock::WorldClock::default(),
             clock_saved_data: crate::clock_saved_data::WorldClocksSavedData::fresh(),
             weather: crate::worldclock::Weather::default(),
@@ -1949,6 +1954,7 @@ impl BlockWorld {
         self.player_shift_key_down.remove(&key);
         self.player_pose_unknown.remove(&key);
         self.player_sprinting.remove(&key);
+        self.player_death_loot_dropped.remove(&key);
         self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         let crate::storage::StoredPlayer {
             dimension: _,
@@ -4744,14 +4750,47 @@ impl BlockWorld {
             key,
             (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
         );
-        // `GameRules.KEEP_INVENTORY`: death still records the location and emits
-        // the death event, but the inventory is neither cleared nor dropped.
+        // The death position is part of the persisted player data; force the
+        // next playerdata autosave to write it (vanilla saves players on every
+        // autosave regardless of dirty state).
+        self.player_stats_persistence_dirty.insert(key);
+        // Vanilla `ServerPlayer#die` calls `dropAllDeathLoot` only for
+        // non-spectators; a spectator drops neither items nor experience.
+        let spectator = self.vitals.get(&key)
+            .is_some_and(|vitals| vitals.game_mode == crate::vitals::GameMode::Spectator);
+        if spectator {
+            return Vec::new();
+        }
+        // `GameRules.KEEP_INVENTORY`: `Player#dropEquipment` skips the
+        // inventory and `Player#getBaseExperienceReward` returns 0, so neither
+        // items nor experience orbs drop. The death location is still recorded.
         let keep_inventory = matches!(
             self.game_rules.get("minecraft:keep_inventory"),
             Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(true)))
         );
         if keep_inventory {
             return Vec::new();
+        }
+        // Repeated death notifications are guarded by vanilla's
+        // `LivingEntity#die` `if (isRemoved() || this.dead) return;`. Mirror
+        // that with a per-player marker set when loot is actually dropped and
+        // cleared on respawn, so a second lethal damage event cannot award a
+        // second set of orbs or drop the inventory twice.
+        if self.player_death_loot_dropped.contains(&key) {
+            return Vec::new();
+        }
+        self.player_death_loot_dropped.insert(key);
+        // Pinned 26.3 `Player#getBaseExperienceReward(ServerLevel)`: a player
+        // drops `min(experienceLevel * 7, 100)` experience orbs. The player's
+        // own XP is NOT reset on death — vanilla only clears it inside
+        // `Player#giveExperiencePoints` when a level is spent down.
+        let xp_reward = self
+            .vitals
+            .get(&key)
+            .map(|vitals| (i64::from(vitals.xp_level.max(0)) * 7).min(100) as i32)
+            .unwrap_or(0);
+        if xp_reward > 0 {
+            self.award_experience_at(pos, xp_reward);
         }
         let Some(inv) = self.inventories.get(&key) else {
             return Vec::new();
@@ -5739,6 +5778,7 @@ impl BlockWorld {
         self.player_shift_key_down.remove(&key);
         self.player_pose_unknown.remove(&key);
         self.player_sprinting.remove(&key);
+        self.player_death_loot_dropped.remove(&key);
         self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         // Respawn replaces the Native ServerPlayer entity; stale intents and its
         // Entity.random stream must not cross that entity boundary.
@@ -22236,6 +22276,92 @@ mod e71_tests {
         w.set_player_pos(key, (1.0, 64.0, 1.0));
         assert!(w.record_death(key).is_empty());
         assert_eq!(w.death_position(key), Some((1, 64, 1)));
+    }
+
+    #[test]
+    fn death_awards_min_level_times_seven_xp_orbs_and_keeps_player_xp() {
+        // Pinned 26.3 `Player#getBaseExperienceReward`: `min(level * 7, 100)`.
+        // The player's own XP is not reset on death.
+        let key = 61;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 1));
+        {
+            let vitals = w.join_vitals(key);
+            vitals.xp_level = 20;
+            vitals.xp_progress = 0.5;
+            vitals.xp_total = 500;
+        }
+        w.record_death(key);
+        let orb_total: i32 = w.xp_orbs.values().map(|o| o.value * o.count).sum();
+        assert_eq!(orb_total, 100, "level 20 caps the reward at 100");
+        let vitals = w.player_vitals(key).expect("vitals exist");
+        assert_eq!(vitals.xp_level, 20, "vanilla does not reset player XP on death");
+        assert_eq!(vitals.xp_progress, 0.5);
+        assert_eq!(vitals.xp_total, 500);
+
+        // Below the cap the reward is exactly `level * 7`.
+        let key2 = 62;
+        let mut w2 = world_with(key2, Stack::of(item_id("dirt"), 1));
+        w2.join_vitals(key2).xp_level = 5;
+        w2.record_death(key2);
+        let orb_total2: i32 = w2.xp_orbs.values().map(|o| o.value * o.count).sum();
+        assert_eq!(orb_total2, 35, "level 5 awards 5 * 7");
+    }
+
+    #[test]
+    fn keep_inventory_suppresses_death_xp_orbs() {
+        let key = 63;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 1));
+        w.join_vitals(key).xp_level = 10;
+        w.apply_game_rule("keep_inventory", Some("true")).unwrap();
+        w.record_death(key);
+        assert!(w.xp_orbs.is_empty(), "keep_inventory suppresses the XP reward");
+        assert_eq!(w.player_vitals(key).unwrap().xp_level, 10);
+        assert_eq!(w.death_position(key), Some((5, 69, 5)), "death location still recorded");
+    }
+
+    #[test]
+    fn spectator_death_drops_no_xp_and_no_items() {
+        // `ServerPlayer#die` skips `dropAllDeathLoot` entirely for spectators.
+        let key = 64;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 3));
+        w.join_vitals(key).set_game_mode(crate::vitals::GameMode::Spectator);
+        w.join_vitals(key).xp_level = 12;
+        assert!(w.record_death(key).is_empty());
+        assert!(w.xp_orbs.is_empty(), "spectators drop no experience");
+        assert!(w.dropped_items.is_empty(), "spectators drop no items");
+        assert_eq!(
+            w.inventories[&key].slot(0).count, 3,
+            "spectator inventory is retained"
+        );
+        assert_eq!(w.death_position(key), Some((5, 69, 5)));
+    }
+
+    #[test]
+    fn repeated_death_notification_does_not_double_drop() {
+        // Vanilla `LivingEntity#die` returns early once `dead` is set; the
+        // per-player marker must prevent a second lethal event from awarding
+        // a second set of orbs or dropping the inventory twice.
+        let key = 65;
+        let mut w = world_with(key, Stack::of(item_id("dirt"), 4));
+        w.join_vitals(key).xp_level = 10;
+        let first = w.record_death(key);
+        assert_eq!(first.len(), 1, "first death drops the inventory");
+        let orb_total: i32 = w.xp_orbs.values().map(|o| o.value * o.count).sum();
+        assert_eq!(orb_total, 70);
+
+        let second = w.record_death(key);
+        assert!(second.is_empty(), "the repeated death notification is a no-op");
+        let orb_total_after: i32 = w.xp_orbs.values().map(|o| o.value * o.count).sum();
+        assert_eq!(orb_total_after, 70, "no second set of experience orbs");
+        assert_eq!(w.dropped_items.len(), 1, "no second set of item drops");
+
+        // A respawn clears the guard so a later death drops again.
+        assert!(w.respawn_player(key));
+        w.join_inventory(key).set_slot(0, Stack::of(item_id("dirt"), 2));
+        assert_eq!(
+            w.record_death(key).len(), 1,
+            "a later death drops again after respawn"
+        );
     }
 
     #[test]
