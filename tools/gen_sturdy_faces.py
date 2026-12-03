@@ -157,9 +157,3 @@ def main() -> int:
     print(f"states={len(values)} unknown={values.count(0)} no={values.count(1)} yes={values.count(2)} fixtures={len(fixture_rows)}")
     return 0
 if __name__ == "__main__": raise SystemExit(main())
-
-
-
-
-
-
