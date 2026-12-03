@@ -544,32 +544,86 @@ pub fn entity_type_id() -> u32 {
     })
 }
 
-/// `EntityFluidInteraction#update` eye test for an experience orb, reduced to
-/// the source/flowing water states represented by `BlockWorld`.
-fn eye_is_in_water(world: &crate::block_interaction::BlockWorld, orb: &ExperienceOrb) -> bool {
-    let entity_type = crate::entity_types::ENTITY_TYPES
-        .by_id(entity_type_id() as usize)
-        .expect("experience_orb entity registry row");
+/// `EntityFluidInteraction#update` eye test for an experience orb. `None` is
+/// marks unsupported samples (including support states the pinned table marks
+/// Unknown); missing chunk neighborhoods follow Native's reset-then-return-false
+/// tracker behavior.
+fn eye_is_in_water(world: &crate::block_interaction::BlockWorld, orb: &ExperienceOrb) -> Option<bool> {
+    eye_is_in_water_with_table(world, orb, component_core::sturdy_faces::table().ok())
+}
+
+fn eye_is_in_water_with_table(
+    world: &crate::block_interaction::BlockWorld,
+    orb: &ExperienceOrb,
+    sturdy_table: Option<&component_core::sturdy_faces::SturdyFaceTable>,
+) -> Option<bool> {
+    const DEFLATE: f64 = 0.001;
+    let entity_type = crate::entity_types::ENTITY_TYPES.by_id(entity_type_id() as usize)?;
+    let width = entity_type.width as f64;
+    let height = entity_type.height as f64;
     let eye_height = entity_type.eye_height.unwrap_or(entity_type.height * 0.85) as f64;
     let eye_y = orb.y + eye_height;
-    let pos = (orb.x.floor() as i32, eye_y.floor() as i32, orb.z.floor() as i32);
-    let Some(fluid) = world.fluid_occupancy_state(pos) else {
-        return false;
+    let (min_x, max_x) = (orb.x - width * 0.5 + DEFLATE, orb.x + width * 0.5 - DEFLATE);
+    let (min_y, max_y) = (orb.y + DEFLATE, orb.y + height - DEFLATE);
+    let (min_z, max_z) = (orb.z - width * 0.5 + DEFLATE, orb.z + width * 0.5 - DEFLATE);
+    let floor_cell = |value: f64| -> Option<i32> {
+        (value.is_finite() && value >= i32::MIN as f64 && value < i32::MAX as f64)
+            .then(|| value.floor() as i32)
     };
-    if fluid.kind != crate::fluids::FluidKind::Water {
-        return false;
+    let ceil_last_cell = |value: f64| -> Option<i32> {
+        (value.is_finite() && value > i32::MIN as f64 && value <= i32::MAX as f64)
+            .then(|| value.ceil() as i32 - 1)
+    };
+    let (x0, x1) = (floor_cell(min_x)?, ceil_last_cell(max_x)?);
+    let (y0, y1) = (floor_cell(min_y)?, ceil_last_cell(max_y)?);
+    let (z0, z1) = (floor_cell(min_z)?, ceil_last_cell(max_z)?);
+
+    // Native calls hasFluidAndLoaded with x/z expanded by one block and uses
+    // getChunk(FULL, false). Missing chunks clear the trackers before this gate,
+    // so the observable eye-water state is false for that tick.
+    let (cx0, cx1) = (x0.checked_sub(1)? >> 4, x1.checked_add(1)? >> 4);
+    let (cz0, cz1) = (z0.checked_sub(1)? >> 4, z1.checked_add(1)? >> 4);
+    for cx in cx0..=cx1 {
+        for cz in cz0..=cz1 {
+            if world.chunk(cx, cz).is_none() {
+                return Some(false);
+            }
+        }
     }
-    // FlowingFluid#getHeight: the fluid reaches the top of the cell when the
-    // same fluid occupies the block above; otherwise use amount / 9.
-    let height = if world.fluid_occupancy_state((pos.0, pos.1 + 1, pos.2))
-        .map(|above| above.kind)
-        == Some(crate::fluids::FluidKind::Water)
-    {
-        1.0
-    } else {
-        fluid.own_height() as f64
-    };
-    eye_y <= pos.1 as f64 + height
+
+    let eye_x = floor_cell(orb.x)?;
+    let eye_z = floor_cell(orb.z)?;
+    let mut eye_unknown = false;
+    for by in y0..=y1 {
+        if eye_x < x0 || eye_x > x1 || eye_z < z0 || eye_z > z1 || eye_y < by as f64 {
+            continue;
+        }
+        let pos = (eye_x, by, eye_z);
+        let Some(fluid) = world.fluid_occupancy_state(pos)
+            .filter(|fluid| fluid.kind == crate::fluids::FluidKind::Water)
+        else { continue };
+        let own_top = by as f64 + fluid.own_height() as f64;
+        // EntityFluidInteraction includes the exact surface (`eyeY <= fluidTop`).
+        if eye_y <= own_top {
+            return Some(true);
+        }
+
+        let above = (eye_x, by + 1, eye_z);
+        if world.fluid_occupancy_state(above)
+            .is_some_and(|above_fluid| above_fluid.kind == crate::fluids::FluidKind::Water)
+        {
+            if eye_y <= by as f64 + 1.0 {
+                return Some(true);
+            }
+        } else if fluid.source && eye_y <= by as f64 + 1.0 {
+            match sturdy_table?.full_down(world.state_at(above)) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => eye_unknown = true,
+            }
+        }
+    }
+    if eye_unknown { None } else { Some(false) }
 }
 
 /// CB 78 `remove_entities` body.
@@ -649,6 +703,12 @@ impl BlockWorld {
         let players: Vec<(u64, (f64, f64, f64))> =
             self.players.iter().map(|(k, p)| (*k, *p)).collect();
         let ids: Vec<u32> = self.xp_orbs.keys().copied().collect();
+        // Freeze the fluid-support classification for this tick. Unknown orbs
+        // must not participate in another orb's merge scan either.
+        let water_samples: std::collections::BTreeMap<u32, Option<bool>> = ids
+            .iter()
+            .filter_map(|id| self.xp_orbs.get(id).map(|orb| (*id, eye_is_in_water(self, orb))))
+            .collect();
         if !ids.is_empty() {
             // Age/motion changes each world tick; pickups, merges and expiry
             // also mutate the saved list during this pass.
@@ -685,13 +745,21 @@ impl BlockWorld {
                 let name = crate::worldgen::block_name(id);
                 Some(BlockCollisionBox::for_block_state(&name, self.state_at(pos)))
             };
-            let underwater = eye_is_in_water(self, &orb);
+            let underwater = *water_samples.get(&id).expect("orb fluid sample for tick");
             let block_pos = (orb.x.floor() as i32, orb.y.floor() as i32, orb.z.floor() as i32);
             let lava_jitter = self
                 .fluid_state(block_pos)
                 .filter(|fluid| fluid.block_id() == crate::worldgen::LAVA)
                 .map(|_| lava_jitter_for_orb(self.seed, orb.id, orb.age));
-            orb.tick_motion(eye, underwater, lava_jitter, &collision_box);
+            match underwater {
+                Some(underwater) => orb.tick_motion(eye, underwater, lava_jitter, &collision_box),
+                None => {
+                    // Non-native conservative fallback for a dynamic support
+                    // shape or invalid pinned table: preserve motion state,
+                    // but keep entity age and its ordinary non-motion tick work advancing.
+                    orb.age += 1;
+                }
+            }
             if orb.age >= LIFETIME {
                 // `Entity#discard()`: the orb leaves the level in the same tick
                 // it expires. Leaving it in the map would re-queue CB 78 on
@@ -701,12 +769,13 @@ impl BlockWorld {
                 continue;
             }
             // `scanForMerges` every 20 ticks: same value + same `id % 40`.
-            if orb.age % 20 == 1 {
+            if underwater.is_some() && orb.age % 20 == 1 {
                 let group = i32::try_from(orb.id).unwrap_or(i32::MAX);
                 let other = self
                     .xp_orbs
                     .values()
                     .find(|o| o.id != orb.id && o.can_merge(group, orb.value)
+                        && matches!(water_samples.get(&o.id), Some(Some(_)))
                         && o.distance_sqr(orb.pos()) <= 0.25)
                     .map(|o| o.id);
                 if let Some(other_id) = other {
@@ -748,6 +817,12 @@ impl BlockWorld {
                 );
             }
             self.xp_orbs.insert(id, orb);
+            if underwater.is_none() {
+                // Dynamic camera support is outside the pinned model. Keep
+                // age/expiry and sync phase moving, but don't use the retained
+                // position for pickup or merging this tick.
+                continue;
+            }
             // `playerTouch`: the orb is inside the player's 0.6 box.
             let pickup = players.iter().find(|(key, pos)| {
                 let dist = orb.distance_sqr((pos.0, pos.1 + 0.9, pos.2));
@@ -805,6 +880,17 @@ impl BlockWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn world_with_orb_fluid_halo(seed: u64) -> crate::block_interaction::BlockWorld {
+        let mut world = crate::block_interaction::BlockWorld::new(seed);
+        // Orb tests use x/z=0.5, whose native one-block halo touches chunk -1.
+        for cx in -1..=0 {
+            for cz in -1..=0 {
+                world.get_or_generate(cx, cz);
+            }
+        }
+        world
+    }
 
     #[test]
     fn experience_value_thresholds_match_vanilla() {
@@ -1062,8 +1148,7 @@ mod tests {
 
     #[test]
     fn an_experience_orb_in_water_uses_buoyancy_before_gravity() {
-        let mut world = crate::block_interaction::BlockWorld::new(0);
-        world.get_or_generate(0, 0);
+        let mut world = world_with_orb_fluid_halo(0);
         assert!(world.set_block((0, 64, 0), crate::worldgen::WATER));
         let mut orb = ExperienceOrb::new(88, (0.5, 64.0, 0.5), 1);
         orb.vx = 0.1;
@@ -1096,8 +1181,7 @@ mod tests {
 
     #[test]
     fn experience_orb_water_eye_obeys_flow_height_and_same_fluid_above() {
-        let mut world = crate::block_interaction::BlockWorld::new(0);
-        world.get_or_generate(0, 0);
+        let mut world = world_with_orb_fluid_halo(0);
         assert!(world.set_fluid_raw(
             (0, 64, 0),
             crate::fluid_dynamics::FluidState::flowing(
@@ -1109,23 +1193,21 @@ mod tests {
 
         let inside_partial_flow = ExperienceOrb::new(89, (0.5, 64.1, 0.5), 1);
         let above_partial_flow = ExperienceOrb::new(90, (0.5, 64.3, 0.5), 1);
-        assert!(eye_is_in_water(&world, &inside_partial_flow));
-        assert!(!eye_is_in_water(&world, &above_partial_flow));
+        assert_eq!(eye_is_in_water(&world, &inside_partial_flow), Some(true));
+        assert_eq!(eye_is_in_water(&world, &above_partial_flow), Some(false));
 
         assert!(world.set_block((0, 65, 0), crate::worldgen::WATER));
         let extended_source = ExperienceOrb::new(91, (0.5, 64.5, 0.5), 1);
-        assert!(
-            eye_is_in_water(&world, &extended_source),
+        assert_eq!(
+            eye_is_in_water(&world, &extended_source), Some(true),
             "same water above raises the source fluid surface to the cell top"
         );
     }
 
     #[test]
     fn experience_orb_eye_samples_waterlogged_stair_fluid_height() {
-        let mut world = crate::block_interaction::BlockWorld::new(0);
-        world.get_or_generate(0, 0);
-        let mut dry_world = crate::block_interaction::BlockWorld::new(0);
-        dry_world.get_or_generate(0, 0);
+        let mut world = world_with_orb_fluid_halo(0);
+        let mut dry_world = world_with_orb_fluid_halo(0);
         let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
         let pos = (0, 64, 0);
         assert!(dry_world.set_block_with_props(pos, stairs, &[
@@ -1137,17 +1219,198 @@ mod tests {
 
         let eye_below_source_surface = ExperienceOrb::new(92, (0.5, 64.3, 0.5), 1);
         let eye_above_source_surface = ExperienceOrb::new(93, (0.5, 64.5, 0.5), 1);
-        assert!(!eye_is_in_water(&dry_world, &eye_below_source_surface), "dry stair has no fluid state");
-        assert!(eye_is_in_water(&world, &eye_below_source_surface));
-        assert!(!eye_is_in_water(&world, &eye_above_source_surface),
+        assert_eq!(eye_is_in_water(&dry_world, &eye_below_source_surface), Some(false), "dry stair has no fluid state");
+        assert_eq!(eye_is_in_water(&world, &eye_below_source_surface), Some(true));
+        assert_eq!(eye_is_in_water(&world, &eye_above_source_surface), Some(false),
             "source water in a waterlogged stair has 8/9 height without same fluid above");
         assert!(world.fluid_state(pos).is_none(), "the fluid tick map remains separate");
 
         assert!(world.set_block_with_props((0, 65, 0), stairs, &[
             ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
         ]));
-        assert!(eye_is_in_water(&world, &eye_above_source_surface),
+        assert_eq!(eye_is_in_water(&world, &eye_above_source_surface), Some(true),
             "same water above extends the lower source surface to the cell top");
+    }
+
+    #[test]
+    fn experience_orb_camera_height_uses_full_down_support_table() {
+        let fixtures = [
+            ("air", crate::worldgen::AIR, None, Some(false)),
+            ("stone", crate::worldgen::STONE, None, Some(true)),
+            ("stone_slab_bottom", crate::worldgen::block_id("stone_slab").unwrap(), Some("bottom"), Some(true)),
+            ("stone_slab_top", crate::worldgen::block_id("stone_slab").unwrap(), Some("top"), Some(false)),
+        ];
+        let support = component_core::sturdy_faces::table().expect("pinned sturdy table");
+        for (index, (label, above_id, slab_type, expected)) in fixtures.into_iter().enumerate() {
+            let mut world = world_with_orb_fluid_halo(0x8910 + index as u64);
+            let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+            assert!(world.set_block_with_props((0, 64, 0), stairs, &[
+                ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+            ]));
+            if let Some(kind) = slab_type {
+                assert!(world.set_block_with_props((0, 65, 0), above_id, &[("type", kind), ("waterlogged", "false")]));
+            } else {
+                assert!(world.set_block((0, 65, 0), above_id));
+            }
+            let orb = ExperienceOrb::new(100 + index as u32, (0.5, 64.5, 0.5), 1);
+            assert_eq!(
+                eye_is_in_water_with_table(&world, &orb, Some(support)),
+                expected,
+                "camera FULL/DOWN result for {label}",
+            );
+        }
+    }
+
+    #[test]
+    fn experience_orb_same_water_above_precedes_support_answer_and_unknowns_fail_closed() {
+        let mut world = world_with_orb_fluid_halo(0x8915);
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+        let slab = crate::worldgen::block_id("stone_slab").expect("stone slab");
+        assert!(world.set_block_with_props((0, 64, 0), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+        ]));
+        assert!(world.set_block_with_props((0, 65, 0), slab, &[("type", "top"), ("waterlogged", "true")]));
+        let orb = ExperienceOrb::new(110, (0.5, 64.5, 0.5), 1);
+        let table = component_core::sturdy_faces::table().expect("pinned sturdy table");
+        let upper_state = world.state_at((0, 65, 0));
+        assert_eq!(table.full_down(upper_state), Some(false), "top slab is not full-sturdy DOWN");
+        assert_eq!(eye_is_in_water(&world, &orb), Some(true),
+            "same water above extends height before the sturdy-face query");
+        assert!(world.fluid_state((0, 65, 0)).is_none(), "waterlogged occupancy stays outside fluid ticking");
+
+        assert!(world.set_block((0, 65, 0), crate::worldgen::block_id("powder_snow").unwrap()));
+        assert_eq!(eye_is_in_water(&world, &orb), None,
+            "dynamic sturdy states are Unknown rather than dry");
+
+        assert!(world.set_block((0, 65, 0), crate::worldgen::STONE));
+        assert_eq!(eye_is_in_water_with_table(&world, &orb, None), None,
+            "a missing or invalid sturdy table is Unknown when camera height needs it");
+    }
+
+    #[test]
+    fn experience_orb_eye_surface_comparison_is_inclusive_and_checks_integer_top_cell() {
+        let mut world = world_with_orb_fluid_halo(0x8916);
+        let water = crate::worldgen::block_id("water").expect("water");
+        assert!(world.set_block((0, 64, 0), water));
+        assert!(world.set_block((0, 65, 0), crate::worldgen::AIR));
+        let eye_height = (0.5_f32 * 0.85_f32) as f64;
+        let surface = 64.0 + crate::fluids::own_height(8) as f64;
+        let exactly_at_surface = ExperienceOrb::new(111, (0.5, surface - eye_height, 0.5), 1);
+        assert_eq!(eye_is_in_water(&world, &exactly_at_surface), Some(true),
+            "Native compares eyeY <= fluidTop");
+
+        let at_cell_top = ExperienceOrb::new(112, (0.5, 65.0 - eye_height, 0.5), 1);
+        assert_eq!(eye_is_in_water(&world, &at_cell_top), Some(false),
+            "floor(eyeY) selects y=65, while lower source ends at 8/9");
+        assert!(world.set_block((0, 65, 0), water));
+        assert_eq!(eye_is_in_water(&world, &at_cell_top), Some(true),
+            "the lower fluid cell is included at the exact integer top when water continues above");
+    }
+
+    #[test]
+    fn experience_orb_unloaded_margin_matches_native_reset_to_dry() {
+        let mut world = crate::block_interaction::BlockWorld::new(0x8917);
+        world.get_or_generate(0, 0);
+        assert!(world.set_block((14, 64, 8), crate::worldgen::WATER));
+        assert!(world.set_block((14, 65, 8), crate::worldgen::STONE));
+        let orb = ExperienceOrb::new(113, (14.8, 64.5, 8.5), 1);
+        let loaded_chunks = world.chunks.len();
+        assert_eq!(eye_is_in_water(&world, &orb), Some(false),
+            "Native resets the prior tracker before missing hasFluidAndLoaded returns");
+        assert_eq!(world.chunks.len(), loaded_chunks, "sampler must not load the missing margin chunk");
+    }
+
+    #[test]
+    fn experience_orb_height_limits_match_void_air_and_empty_fluid() {
+        let mut world = world_with_orb_fluid_halo(0x8919);
+        let eye_height = (0.5_f32 * 0.85_f32) as f64;
+        let min_y = world.min_y();
+        let max_y = world.max_y();
+        assert!(world.set_block((0, min_y, 0), crate::worldgen::WATER));
+        let orb_at_bottom = ExperienceOrb::new(115, (0.5, min_y as f64 - eye_height, 0.5), 1);
+        assert_eq!(eye_is_in_water(&world, &orb_at_bottom), Some(true),
+            "the in-range cell at min build height still exposes its water fluid state");
+
+        assert!(world.set_block((0, max_y - 1, 0), crate::worldgen::WATER));
+        let orb_at_top = ExperienceOrb::new(116, (0.5, max_y as f64 - eye_height, 0.5), 1);
+        assert_eq!(eye_is_in_water(&world, &orb_at_top), Some(false),
+            "the above cell is outside build height: Native returns VOID_AIR/EMPTY (the horizontal halo is loaded), so it is neither water nor FULL/DOWN-sturdy");
+    }
+
+    #[test]
+    fn unknown_dynamic_camera_support_preserves_orb_motion_in_real_world_tick() {
+        let mut world = world_with_orb_fluid_halo(0x8918);
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+        let powder_snow = crate::worldgen::block_id("powder_snow").expect("dynamic powder snow");
+        assert!(world.set_block_with_props((0, 64, 0), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+        ]));
+        assert!(world.set_block((0, 65, 0), powder_snow));
+        let mut orb = ExperienceOrb::new(114, (0.5, 64.5, 0.5), 1);
+        orb.vx = 0.2;
+        orb.vy = 0.3;
+        orb.vz = -0.4;
+        let initial = (orb.pos(), orb.vx, orb.vy, orb.vz, orb.on_ground);
+        assert_eq!(eye_is_in_water(&world, &orb), None);
+        world.xp_orbs.insert(orb.id, orb);
+
+        world.tick_xp_orbs();
+
+        let ticked = world.xp_orbs.get(&orb.id).expect("orb remains in the world");
+        assert_eq!((ticked.pos(), ticked.vx, ticked.vy, ticked.vz, ticked.on_ground), initial,
+            "Unknown support preserves position and motion state");
+        assert_eq!(ticked.age, 1, "entity age still advances while the motion fallback is isolated");
+        assert_eq!(ticked.sync_ticks, 1, "entity tracking tick still advances");
+    }
+
+    #[test]
+    fn unknown_dynamic_camera_support_does_not_pick_up_at_retained_position() {
+        let mut world = world_with_orb_fluid_halo(0x8920);
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+        let powder_snow = crate::worldgen::block_id("powder_snow").expect("dynamic powder snow");
+        assert!(world.set_block_with_props((0, 64, 0), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+        ]));
+        assert!(world.set_block((0, 65, 0), powder_snow));
+        world.players.insert(1, (0.5, 64.0, 0.5));
+        world.vitals.insert(1, crate::vitals::Vitals::default());
+        world.player_take_xp_delay.insert(1, 0);
+        let orb = ExperienceOrb::new(120, (0.5, 64.5, 0.5), 7);
+        assert_eq!(eye_is_in_water(&world, &orb), None);
+        world.xp_orbs.insert(orb.id, orb);
+
+        let outcome = world.tick_xp_orbs();
+
+        assert!(outcome.taken.is_empty(), "Unknown position must not cause playerTouch");
+        assert_eq!(world.vitals[&1].xp_total, 0, "no experience is awarded at the retained position");
+        assert_eq!(world.player_take_xp_delay[&1], 0, "pickup cooldown is unchanged");
+        assert_eq!(world.xp_orbs[&120].count, 1, "the orb remains available");
+    }
+
+    #[test]
+    fn known_orb_does_not_merge_into_unknown_dynamic_camera_orb() {
+        let mut world = world_with_orb_fluid_halo(0x8921);
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+        let powder_snow = crate::worldgen::block_id("powder_snow").expect("dynamic powder snow");
+        assert!(world.set_block_with_props((0, 64, 0), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+        ]));
+        assert!(world.set_block((0, 65, 0), powder_snow));
+        let unknown = ExperienceOrb::new(120, (0.6, 64.5, 0.5), 7);
+        let known = ExperienceOrb::new(160, (1.05, 64.5, 0.5), 7);
+        assert_eq!(eye_is_in_water(&world, &unknown), None);
+        assert_eq!(eye_is_in_water(&world, &known), Some(false));
+        world.xp_orbs.insert(unknown.id, unknown);
+        world.xp_orbs.insert(known.id, known);
+
+        let outcome = world.tick_xp_orbs();
+
+        assert!(outcome.removed.is_empty(), "a known orb cannot consume an Unknown-position orb");
+        assert_eq!(world.xp_orbs.len(), 2);
+        assert_eq!(world.xp_orbs[&120].count, 1);
+        assert_eq!(world.xp_orbs[&160].count, 1);
+        assert_eq!(world.xp_orbs[&120].age, 1);
+        assert_eq!(world.xp_orbs[&160].age, 1);
     }
 
     #[test]
