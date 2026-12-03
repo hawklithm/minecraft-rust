@@ -918,6 +918,20 @@ pub struct WorldSimulationBatch {
     pub dropped_backlog: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SimulationPhaseTimings {
+    pub preflight_us: u64,
+    pub world_us: u64,
+    pub vitals_us: u64,
+    pub gravity_us: u64,
+    pub block_ticks_us: u64,
+    pub random_ticks_us: u64,
+    pub snapshot_us: u64,
+    pub entity_packet_us: u64,
+    pub light_us: u64,
+    pub steps: u32,
+}
+
 impl WorldSimulationBatch {
     pub fn len(&self) -> usize { self.steps.len() }
     pub fn is_empty(&self) -> bool { self.steps.is_empty() }
@@ -1171,6 +1185,8 @@ pub struct BlockWorld {
     pub pending_game_events: Vec<(u8, f32)>,
     /// E76: 20 Hz gate for the world tick.
     last_world_tick: Option<std::time::Instant>,
+    /// Latest per-wake phase breakdown for diagnostics (`MC_TICK_TRACE`).
+    pub sim_phase_timings: SimulationPhaseTimings,
     /// `/tick` 的服务端 tick rate manager：原生 `ServerTickRateManager` 的
     /// tickrate / frozen / stepping / sprinting 状态。默认 20 TPS、不冻结。
     pub tick_rate: f32,
@@ -1420,6 +1436,7 @@ impl BlockWorld {
             sleep_counter: std::collections::BTreeMap::new(),
             bed_respawn: std::collections::BTreeMap::new(),
             last_world_tick: None,
+            sim_phase_timings: SimulationPhaseTimings::default(),
             tick_rate: 20.0,
             tick_frozen: false,
             tick_steps_remaining: 0,
@@ -2995,8 +3012,21 @@ impl BlockWorld {
     /// Non-frozen sprint is currently bounded to at most four steps per normal
     /// tick-rate cadence; Native's cadence-free sprint scheduling is not yet
     /// reproduced by this API.
-    pub fn tick_simulation_at(&mut self, now: std::time::Instant) -> WorldSimulationBatch {
+    ///
+    /// `on_step` runs immediately after each step while that step's block/entity
+    /// state is still current, before the next step mutates it. Production
+    /// tickers use this to build the per-step packet snapshot in order; unit
+    /// tests use the closure-free wrapper below.
+    pub fn tick_simulation_at_with<F>(
+        &mut self,
+        now: std::time::Instant,
+        mut on_step: F,
+    ) -> WorldSimulationBatch
+    where
+        F: FnMut(&mut BlockWorld, &WorldSimulationStep),
+    {
         const MAX_CATCH_UP: u32 = 4;
+        self.sim_phase_timings = SimulationPhaseTimings::default();
 
         let Some(mut last) = self.last_world_tick else {
             self.last_world_tick = Some(now);
@@ -3038,18 +3068,42 @@ impl BlockWorld {
             && (batch.steps.len() as u32) < budget
         {
             let step_time = last + step_duration;
+            let phase_started = std::time::Instant::now();
             let mut step = self.tick_simulation_step_before_world();
+            self.sim_phase_timings.preflight_us = self.sim_phase_timings.preflight_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            let phase_started = std::time::Instant::now();
             let advanced = self.tick_world_at_budget(step_time, Some(1));
             debug_assert_eq!(advanced, 1, "preflighted simulation step must advance world clock");
+            self.sim_phase_timings.world_us = self.sim_phase_timings.world_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
             if sprinting && self.tick_sprint_remaining > 0 {
                 self.tick_sprint_remaining -= 1;
             }
+            let phase_started = std::time::Instant::now();
             step.vitals_advanced = self.tick_vitals_step();
+            self.sim_phase_timings.vitals_us = self.sim_phase_timings.vitals_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            let phase_started = std::time::Instant::now();
             step.gravity_updates = self.tick_gravity_step();
+            self.sim_phase_timings.gravity_us = self.sim_phase_timings.gravity_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            let phase_started = std::time::Instant::now();
             step.scheduled_block_updates = self.tick_block_ticks();
+            self.sim_phase_timings.block_ticks_us = self.sim_phase_timings.block_ticks_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            let phase_started = std::time::Instant::now();
             step.random_tick_updates = self.tick_random_ticks();
+            self.sim_phase_timings.random_ticks_us = self.sim_phase_timings.random_ticks_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
             step.game_time = self.clock.game_time;
             self.align_simulation_clocks(step_time);
+            // Serialize this step's world state before the next step mutates it.
+            let phase_started = std::time::Instant::now();
+            on_step(self, &step);
+            self.sim_phase_timings.snapshot_us = self.sim_phase_timings.snapshot_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
+            self.sim_phase_timings.steps = self.sim_phase_timings.steps.saturating_add(1);
             batch.steps.push(step);
             last = step_time;
         }
@@ -3071,6 +3125,12 @@ impl BlockWorld {
             self.last_world_tick = Some(last);
         }
         batch
+    }
+
+    /// Test/compat wrapper for callers that do not need per-step packet
+    /// serialization. Production runners must use `tick_simulation_at_with`.
+    pub fn tick_simulation_at(&mut self, now: std::time::Instant) -> WorldSimulationBatch {
+        self.tick_simulation_at_with(now, |_, _| {})
     }
 
     fn align_simulation_clocks(&mut self, now: std::time::Instant) {
@@ -3095,16 +3155,6 @@ impl BlockWorld {
         step.spawns = self.tick_spawns(self.difficulty != crate::food::Difficulty::Peaceful);
         step.ai = self.tick_ai();
         step.projectiles = self.tick_projectiles();
-        for hit in &step.projectiles.hits {
-            if hit.spectral {
-                self.apply_spectral_arrow_glowing_to_mob(hit.victim);
-            }
-        }
-        for hit in &step.projectiles.player_hits {
-            if hit.spectral {
-                self.apply_spectral_arrow_glowing_to_player(hit.victim_key);
-            }
-        }
         step.minecarts = self.tick_minecarts_one_simulation_step();
         self.sync_minecart_riders();
         step.redstone = self.tick_redstone();
@@ -5629,6 +5679,13 @@ impl BlockWorld {
         }
         self.pending_damage = rest;
         mine
+    }
+
+    /// Drain every queued damage event. The unique world ticker uses this to
+    /// build the per-step player-directed combat/death snapshot without one
+    /// connection stealing another connection's queue.
+    pub fn take_all_damage_events(&mut self) -> Vec<PendingDamage> {
+        std::mem::take(&mut self.pending_damage)
     }
 
     pub fn tick_vitals_at(&mut self, now: std::time::Instant) -> bool {
@@ -8920,6 +8977,15 @@ impl BlockWorld {
         out
     }
 
+    /// Drop the whole broadcast log when nobody is subscribed. The unique
+    /// world ticker calls this every tick so an empty dedicated server does not
+    /// accumulate entity/block packets for players that do not exist.
+    pub fn reclaim_broadcast_if_idle(&mut self) {
+        if self.broadcast_cursors.is_empty() {
+            self.broadcast_log.clear();
+        }
+    }
+
     /// 所有游标都越过的前缀可以丢弃。
     fn trim_broadcast(&mut self) {
         let Some(&min) = self.broadcast_cursors.values().min() else {
@@ -9755,6 +9821,10 @@ impl BlockWorld {
             "hopper" => Some((crate::block_entities::ContainerKind::Hopper, "minecraft:hopper")),
             _ => None,
         };
+        // Capture the old state before mutating the section. A same-ID raw
+        // update (fluid level, fire age, scheduled callback) does not change
+        // light optics and must not queue a 3x3 sky-light region solve.
+        let previous_state = self.state_at(pos);
         // Preserve same-block Native/runtime state (for example a fluid level
         // update), but invalidate block-specific overlays and crop ages when
         // the actual block type changes. Read the previous ID from the same
@@ -9813,11 +9883,13 @@ impl BlockWorld {
         // E65: queue the chunk
 // for the next Anvil save.
         self.dirty_chunks.insert((cx, cz));
-        // E91: a placed/removed emitter or an opaque block changes the
-        // chunk's light
-// field. Recompute once per tick, not per write.
-        self.light_dirty.insert((cx, cz));
-        self.mark_sky_dirty_neighborhood(cx, cz);
+        // E91: only an actual optical state change dirties the chunk's light.
+        // The old code always queued both block and 3x3 sky solves, even for a
+        // same-ID fluid/fire update; that made every active step pay a full
+        // region light solve.
+        if previous_id != id {
+            self.note_light_state_change(pos, previous_state, crate::block_states::state_of(id));
+        }
         self.refresh_heightmap_column(x, z);
         true
     }

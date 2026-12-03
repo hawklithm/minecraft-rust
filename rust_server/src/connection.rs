@@ -170,7 +170,10 @@ async fn send_login_admission_disconnect(
     conn: &mut GameConnection,
     reason: &str,
 ) -> Result<(), std::io::Error> {
-    let payload = crate::game_packets_extra::encode_translatable_disconnect(reason);
+    // ClientboundLoginDisconnectPacket uses a length-prefixed JSON Component,
+    // not the configuration/PLAY NBT Component layout.
+    let mut payload = Vec::new();
+    p::write_string(&mut payload, &crate::chat::Component::translatable(reason).to_json_string());
     conn.write_packet_plain(0, &payload).await
 }
 
@@ -638,10 +641,20 @@ mod player_abilities_request_tests {
 pub struct GameConnection {
     reader: Option<tokio::net::tcp::OwnedReadHalf>,
     stream: tokio::net::tcp::OwnedWriteHalf,
+    /// Persistent write buffer. A future cancelled mid-write (for example the
+    /// configuration loop's 20 ms timeout firing during a rate-limit kick)
+    /// leaves the unflushed suffix here; the next write resumes it before
+    /// appending a new frame, so the wire never contains a half packet.
+    write_buf: Vec<u8>,
+    write_pos: usize,
     peer_addr: Option<std::net::SocketAddr>,
     pending: Vec<u8>,
     read_pos: usize,
     partial_frame: Option<PartialFrameRead>,
+    /// Wall-clock budget to complete one configuration/login frame after its
+    /// first prefix byte. Native's 30 s read timeout would otherwise be reset
+    /// by a client that trickles one byte at a time.
+    frame_trickle_deadline: std::time::Duration,
     enc: Option<Cfb8>,
     dec: Option<Cfb8>,
     compressed: bool,
@@ -664,6 +677,7 @@ struct PartialFrameRead {
     body: Vec<u8>,
     rate_checked: bool,
     rate_exceeded: bool,
+    started: std::time::Instant,
 }
 
 const PLAY_PACKET_QUEUE_CAPACITY: usize = 8192;
@@ -818,7 +832,10 @@ impl PlayPacketReader {
             }
             self.packets_this_second = self.packets_this_second.saturating_add(1);
             if self.packets_this_second > self.rate_limit {
-                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "multiplayer.disconnect.packet_flood"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "disconnect.exceeded_packet_rate",
+                ));
             }
         }
         self.unpack_frame(&frame)
@@ -853,10 +870,13 @@ impl GameConnection {
         Self {
             reader: Some(reader),
             stream,
+            write_buf: Vec::new(),
+            write_pos: 0,
             peer_addr,
             pending: Vec::new(),
             read_pos: 0,
             partial_frame: None,
+            frame_trickle_deadline: std::time::Duration::from_secs(30),
             enc: None,
             dec: None,
             compressed: false,
@@ -1065,6 +1085,35 @@ impl GameConnection {
         }
     }
 
+    /// Complete any bytes left by a cancelled write, then flush.
+    async fn flush_write_buf(&mut self) -> Result<(), std::io::Error> {
+        while self.write_pos < self.write_buf.len() {
+            if self.is_shutdown() {
+                return Err(Self::shutdown_error());
+            }
+            let written = if let Some(receiver) = self.shutdown_rx.as_mut() {
+                tokio::select! {
+                    biased;
+                    _ = receiver.changed() => return Err(Self::shutdown_error()),
+                    result = self.stream.write(&self.write_buf[self.write_pos..]) => result?,
+                }
+            } else {
+                self.stream.write(&self.write_buf[self.write_pos..]).await?
+            };
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "connection stopped accepting bytes",
+                ));
+            }
+            self.write_pos += written;
+        }
+        self.flush_stream().await?;
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Ok(())
+    }
+
     /// Fill the pending buffer up to `need` bytes; returns the number available.
     async fn ensure(&mut self, need: usize) -> Result<usize, std::io::Error> {
         loop {
@@ -1171,6 +1220,37 @@ impl GameConnection {
         self.read_packet_incremental(false).await
     }
 
+    /// Read part of the current configuration/login frame, aborting when the
+    /// per-frame wall-clock budget is exhausted. The partial frame is cleared
+    /// because the peer is going to be disconnected; a valid peer always
+    /// completes its frame within Native's 30 s read timeout.
+    async fn read_frame_bytes(&mut self, count: usize) -> Result<Vec<u8>, std::io::Error> {
+        let remaining = {
+            let frame = self.partial_frame.as_ref().ok_or_else(|| std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "frame read without an active frame",
+            ))?;
+            self.frame_trickle_deadline.checked_sub(frame.started.elapsed())
+        };
+        let Some(remaining) = remaining else {
+            self.partial_frame = None;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "configuration frame trickle deadline exceeded",
+            ));
+        };
+        match tokio::time::timeout(remaining, self.read_exact_n(count)).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.partial_frame = None;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "configuration frame trickle deadline exceeded",
+                ))
+            }
+        }
+    }
+
     async fn read_packet_incremental(
         &mut self,
         encrypted: bool,
@@ -1190,13 +1270,14 @@ impl GameConnection {
                 body: Vec::new(),
                 rate_checked: false,
                 rate_exceeded: false,
+                started: std::time::Instant::now(),
             });
         }
 
         loop {
             let needs_header = self.partial_frame.as_ref().unwrap().total.is_none();
             if needs_header {
-                let mut byte = self.read_exact_n(1).await?;
+                let mut byte = self.read_frame_bytes(1).await?;
                 if encrypted {
                     self.dec.as_mut().ok_or_else(|| std::io::Error::new(
                         std::io::ErrorKind::InvalidData, "missing decryptor"))?.process(&mut byte);
@@ -1218,7 +1299,7 @@ impl GameConnection {
                 continue;
             }
 
-            if !encrypted && !self.partial_frame.as_ref().unwrap().rate_checked {
+            if !self.partial_frame.as_ref().unwrap().rate_checked {
                 let rate_exceeded = if self.rate_limit > 0 {
                     let now = std::time::Instant::now();
                     if now.duration_since(self.second_started) >= std::time::Duration::from_secs(1) {
@@ -1233,9 +1314,15 @@ impl GameConnection {
                 frame.rate_exceeded = rate_exceeded;
             }
             if self.partial_frame.as_ref().unwrap().rate_exceeded {
-                self.kick("multiplayer.disconnect.packet_flood").await?;
+                // Never write the kick inside this cancellable read path. The
+                // caller sends exactly one native disconnect frame outside its
+                // 20 ms poll timeout, so a cancelled poll cannot leave a
+                // half-written frame or a duplicate kick state behind.
                 self.partial_frame = None;
-                return Ok(None);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "disconnect.exceeded_packet_rate",
+                ));
             }
 
             let (total, have) = {
@@ -1243,7 +1330,7 @@ impl GameConnection {
                 (frame.total.unwrap(), frame.body.len())
             };
             if have < total {
-                let mut bytes = self.read_exact_n((total - have).min(4096)).await?;
+                let mut bytes = self.read_frame_bytes((total - have).min(4096)).await?;
                 if encrypted {
                     self.dec.as_mut().ok_or_else(|| std::io::Error::new(
                         std::io::ErrorKind::InvalidData, "missing decryptor"))?.process(&mut bytes);
@@ -1272,12 +1359,6 @@ impl GameConnection {
     /// so we decrypt byte-by-byte on the same instance to keep feedback state.
     async fn read_packet_encrypted(&mut self) -> Result<Option<(u32, Vec<u8>)>, std::io::Error> {
         self.read_packet_incremental(true).await
-    }
-
-    async fn kick(&mut self, reason_key: &str) -> Result<(), std::io::Error> {
-        let mut body = Vec::new();
-        p::write_string(&mut body, reason_key);
-        self.write_packet_plain(0, &body).await
     }
 
     async fn write_packet_plain(&mut self, id: u32, payload: &[u8]) -> Result<(), std::io::Error> {
@@ -1333,8 +1414,12 @@ impl GameConnection {
         if let Some(enc) = self.enc.as_mut() {
             enc.process(&mut out);
         }
-        self.write_all_stream(&out).await?;
-        self.flush_stream().await?;
+        // Finish any suffix from a previously cancelled write first so frame
+        // ordering is preserved even when the caller's timeout fires mid-write.
+        self.flush_write_buf().await?;
+        self.write_buf = out;
+        self.write_pos = 0;
+        self.flush_write_buf().await?;
         Ok(())
     }
 }
@@ -2066,10 +2151,12 @@ async fn configuration_stage(
         }
         if let Some(error)=state.world.lock().unwrap_or_else(|e|e.into_inner()).component_storage_error.clone(){return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,error));}
         if game_entered {
-            // 20 TPS tick clock.
+            // Connection-side 20 TPS flush. World simulation is advanced by the
+            // unique `run_world_ticker`; this loop only performs per-connection
+            // interaction, visibility, chunk-view and inventory/menu sync.
             if last_ka.elapsed().as_millis() >= 50 {
                 last_ka = std::time::Instant::now();
-                let world_tick_started = trace_keepalive.then(std::time::Instant::now);
+                let flush_started = trace_keepalive.then(std::time::Instant::now);
                 movement_session.tick();
                 // E150: 补发进入视图的既有实体要在本 tick 的实体/掉落物更新之前处理，
                 // 让重入时序稳定；精确 chunk watcher 由上一轮 chunk 同步发布。
@@ -2077,10 +2164,6 @@ async fn configuration_stage(
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     queue_entity_tracking(&mut world, player_key);
                 }
-                // Keep the player's latest reported position, ground flag, and
-                // sprint state from serverbound movement packets. This layer
-                // has no terrain collision solver, so it must not integrate
-                // gravity and send a synthetic self-teleport (CB 128).
                 // S1: advance the block-interaction runtime (dig progress +
                 // coalesced ack flush), then emit the effects on the wire.
                 let effects = {
@@ -2093,68 +2176,6 @@ async fn configuration_stage(
                     interaction.tick(&mut world)
                 };
                 send_effects(conn, &state, player_key, &effects).await;
-                // Block/sky changes stream through CB 49 `light_update`
-                // ([varint x][varint z] + ClientboundLightUpdatePacketData);
-                // only layers whose canonical values changed are included.
-                let light_updates = {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let updates = world.take_light_updates();
-                    for (cx, cz, data) in &updates {
-                        let mut payload = Vec::new();
-                        p::write_varint(&mut payload, *cx as u32);
-                        p::write_varint(&mut payload, *cz as u32);
-                        crate::chunk_packet::write_light_data(&mut payload, data);
-                        world.broadcast(CB_LIGHT_UPDATE, payload);
-                    }
-                    updates
-                };
-                let _ = light_updates;
-                // S2 (E56): advance the shared world's fluid runtime. The gate
-                // inside `tick_fluids_at` keeps the world at 20 TPS total even
-                // with several connections; every connection still receives the
-                // resulting block updates for its own view.
-                // S2 (E56): advance the shared world's fluid runtime. CB 9
-                // carries the **wire state id**, so resolve it inside the lock
-                // (`state_at` folds in the out-of-band fluid level).
-                {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let payloads: Vec<(crate::block_interaction::Pos, Vec<u8>)> = world
-                        .tick_fluids_at(std::time::Instant::now())
-                        .into_iter()
-                        .map(|(pos, _block_id)| {
-                            let state = world.state_at(pos);
-                            (
-                                pos,
-                                crate::block_interaction::encode_block_update_state(pos, state),
-                            )
-                        })
-                        .collect();
-                    for (pos, payload) in payloads {
-                        // E150: CB 9 只发给跟踪该区块的连接。
-                        world.broadcast_block(CB_BLOCK_UPDATE, payload, pos);
-                    }
-                }
-                // S3 (E57): advance the natural-spawn cycle (same 20 Hz gate)
-                // and stream the entity lifecycle packets.
-                {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let out = world.tick_spawns_at(std::time::Instant::now(), spawn_enemies);
-                    queue_spawn_outcome(&mut world, &out);
-                }
-                // S4 (E58): mob AI — physics/goals/despawn/sunburn/creeper,
-                // broadcast as CB 50 / CB 73 / CB 115 / CB 9.
-                {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let out = world.tick_ai_at(std::time::Instant::now());
-                    queue_ai_outcome(&mut world, &out);
-                }
-                // E140: 投射物（箭）—— 20 Hz 物理，CB 2 生成 / CB 50 位移 /
-                // CB 73 消失 / CB 43 受击。
-                {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let out = world.tick_projectiles_at(std::time::Instant::now());
-                    queue_projectile_outcome(&mut world, &out);
-                }
                 // E142: 航点（CB 141）—— 其他玩家的 locator bar 标记。
                 let waypoint_payloads = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -2165,33 +2186,17 @@ async fn configuration_stage(
                         .write_packet_plain(crate::game_packets_data::CB_WAYPOINT, &payload)
                         .await;
                 }
-                // E144: 矿车沿直轨移动 → CB 56 `move_minecart_along_track`。
-                {
+                // E78: `rotate` debug command -> CB 69 on this connection.
+                let rotation = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    for (id, steps) in world.tick_minecarts_at(std::time::Instant::now()) {
-                        if steps.is_empty() {
-                            continue;
-                        }
-                        let payload =
-                            crate::game_packets_extra::encode_move_minecart_along_track(id, &steps);
-                        let origin = steps
-                            .last()
-                            .map(|s| s.position)
-                            .unwrap_or((0.0, 0.0, 0.0));
-                        world.broadcast_entity(
-                            crate::game_packets_data::CB_MOVE_MINECART_ALONG_TRACK,
-                            payload,
-                            origin,
-                            entity_range(crate::minecart::minecart_entity_type_id()),
-                        );
-                    }
-                    // E151: 骑乘者的服务端位置跟随矿车。
-                    world.sync_minecart_riders();
+                    world.take_rotation()
+                };
+                if let Some((yaw, pitch)) = rotation {
+                    let payload = crate::session::encode_player_rotation(yaw, false, pitch, false);
+                    let _ = conn.write_packet_plain(CB_PLAYER_ROTATION, &payload).await;
                 }
                 // E141: `dedicated_server_tick_time` 订阅者每 20 tick 收一条
-                // CB 30 `debug_sample`（4 维 long：完整 tick / 服务端方法 /
-                // 计划任务 / 空闲）。本服只测得完整 tick 的墙钟，另两维固定 0，
-                // 空闲 = 50 ms 预算的余量。
+                // CB 30 `debug_sample`。完整 tick 的墙钟由唯一 ticker 推进。
                 if last_debug_sample.elapsed().as_millis() >= 1000 {
                     let elapsed = last_debug_sample.elapsed();
                     last_debug_sample = std::time::Instant::now();
@@ -2212,31 +2217,8 @@ async fn configuration_stage(
                             .await;
                     }
                 }
-                // S5 (E59): scheduled redstone ticks. POWER-only changes are
-                // reported as CB 9 with the unchanged block id (S2 lesson).
-                let redstone_outcome = {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let out = world.tick_redstone_at(std::time::Instant::now());
-                    queue_block_updates(&mut world, &out.block_updates);
-                    out
-                };
-                let _ = redstone_outcome;
-                // S6 (E60): chest/hopper container ticks (diagnostics only —
-                // the server has no inventory packets yet).
-                let be_outcome = {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_block_entities_at(std::time::Instant::now())
-                };
-                if !be_outcome.moves.is_empty() && std::env::var("MC_DEBUG_SIM").is_ok() {
-                    for m in &be_outcome.moves {
-                        println!("[s6] tick={} from={:?} to={:?} item={} count={}",
-                                 be_outcome.game_time, m.from, m.to, m.item, m.count);
-                    }
-                }
                 // P2 (E64): ChunkMap.move() — stream the chunks that entered
-                // the player's tracking view and forget those that left. Only
-                // runs when the chunk centre changed, so idle connections see
-                // no extra traffic (all existing probes stay byte-identical).
+                // the player's tracking view and forget those that left.
                 sync_chunk_view(
                     conn,
                     &state,
@@ -2246,350 +2228,15 @@ async fn configuration_stage(
                     &mut chunk_generation,
                 )
                 .await?;
-                // E65: `saveEverything` — autosave dirty chunks every 5 min of
-                // wall clock (vanilla autosavePeriod = 6000 ticks).
-                {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    match world.maybe_autosave(std::time::Instant::now()) {
-                        Ok(true) => println!("[world] autosaved"),
-                        Ok(false) => {},
-                        Err(error) => eprintln!("[world] autosave failed: {error}"),
-                    }
-                }
-                // E84: 掉落物物理（重力 + 落地）。位移走 CB 50，让客户端看到
-                // 物品从方块里掉到地面上，而不是凭空悬在半空。
-                {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    for (entity_id, dy) in world.tick_items_at(std::time::Instant::now()) {
-                        // VecDeltaCodec 是 round(v * 4096)；小于半格的抖动直接跳过。
-                        if (dy * 4096.0).round().abs() < 1.0 {
-                            continue;
-                        }
-                        let d = crate::movement_packets::AxisDeltas { x: 0.0, y: dy, z: 0.0 };
-                        let payload =
-                            crate::movement_packets::encode_move_entity_pos(entity_id, false, &d);
-                        match world.dropped_items.get(&entity_id).map(|it| it.pos) {
-                            Some(pos) => {
-                                let range = entity_range(
-                                    crate::entity_types::ENTITY_TYPES
-                                        .id_of("item")
-                                        .unwrap_or(0) as u32,
-                                );
-                                world.broadcast_entity(CB_MOVE_ENTITY_POS, payload, pos, range);
-                            }
-                            None => world.broadcast(CB_MOVE_ENTITY_POS, payload),
-                        }
-                    }
-                }
-                // E66: item pickup (world-level 20 Hz gate) + inventory sync.
-                let pickup = {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_pickup_at(std::time::Instant::now())
-                };
-                // E84: CB 34 `take_item_entity` = [varint itemId][varint playerId][varint amount]
-                // 客户端据此播「物品飞向拾取者」的动画，之后再收到 CB 73 移除。
-                for (item_entity, key, amount) in &pickup.taken {
-                    if *key != player_key {
-                        continue;
-                    }
-                    let mut buf = Vec::new();
-                    crate::protocol::write_varint(&mut buf, *item_entity);
-                    let player_id = state.world.lock().unwrap_or_else(|e| e.into_inner())
-                        .player_entity_ids.get(&player_key).copied().unwrap_or(0);
-                    crate::protocol::write_varint(&mut buf, player_id);
-                    crate::protocol::write_varint(&mut buf, *amount);
-                    let _ = conn.write_packet_plain(CB_TAKE_ITEM_ENTITY, &buf).await;
-                }
-                if !pickup.slots.is_empty() || !pickup.removed.is_empty() {
-                    for (key, slot, stack) in &pickup.slots {
-                        if *key != player_key {
-                            continue;
-                        }
-                        let Some(menu_slot) = crate::inventory::inventory_slot_to_menu(*slot) else {
-                            continue;
-                        };
-                        let state_id = {
-                            let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                            world.inventories.get(&player_key).map_or(0, |i| i.state_id())
-                        };
-                        let payload = crate::inventory::encode_set_slot(
-                            crate::inventory::PLAYER_CONTAINER_ID,
-                            state_id,
-                            menu_slot as i32,
-                            stack,
-                        );
-                        let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
-                    }
-                    if !pickup.removed.is_empty() {
-                        let mut buf = Vec::new();
-                        crate::protocol::write_varint(&mut buf, pickup.removed.len() as u32);
-                        for id in &pickup.removed {
-                            crate::protocol::write_varint(&mut buf, *id);
-                        }
-                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        world.broadcast(CB_REMOVE_ENTITIES, buf);
-                    }
-                }
-                // Merges and partial pickups update the real stack metadata for
-                // all tracking clients, using the final state after catch-up ticks.
-                if !pickup.updated.is_empty(){
-                    let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
-                    let ids:std::collections::BTreeSet<_>=pickup.updated.iter().map(|item|item.entity_id).collect();
-                    for id in ids{
-                        if let Some(item)=world.dropped_items.get(&id).cloned(){
-                            let payload=crate::block_interaction::encode_item_entity_stack(id,&item.stack);
-                            world.broadcast_entity(CB_SET_ENTITY_DATA,payload,item.pos,entity_range(crate::block_interaction::item_entity_type_id()));
-                        }
-                    }
-                }
-                // E76: 世界时钟 + 天气（20 Hz 闸门，全局只推一次；E145 广播）。
-                {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_world_at(std::time::Instant::now());
-                    if world.take_player_latency_update_due() {
-                        let latencies: Vec<([u8; 16], u32)> = world.player_entity_ids.keys()
-                            .filter_map(|key| Some((
-                                *world.player_uuids.get(key)?,
-                                world.player_latency_ms(*key),
-                            )))
-                            .collect();
-                        if !latencies.is_empty() {
-                            world.broadcast(
-                                CB_PLAYER_INFO_UPDATE,
-                                encode_player_latency_update(&latencies),
-                            );
-                        }
-                    }
-                    let packet: Option<Vec<u8>> = match world.take_time_update() {
-                        Some((game_time, total_ticks, partial_tick, rate)) => {
-                            last_time_sync = std::time::Instant::now();
-                            Some(crate::worldclock::encode_set_time(
-                                game_time,
-                                Some((total_ticks, partial_tick, rate)),
-                            ))
-                        }
-                        None if last_time_sync.elapsed().as_millis() >= 1000 => {
-                            last_time_sync = std::time::Instant::now();
-                            Some(crate::worldclock::encode_set_time(world.clock.game_time, None))
-                        }
-                        None => None,
-                    };
-                    if let Some(packet) = packet {
-                        world.broadcast(CB_SET_TIME, packet);
-                    }
-                    for (event, param) in world.take_game_events() {
-                        let payload = crate::worldclock::encode_game_event(event, param);
-                        world.broadcast(CB_GAME_EVENT, payload);
-                    }
-                }
                 flush_player_teleport_intents(
                     conn, &state, player_key, &mut movement_session, &mut sim_player,
                 ).await?;
-                // E74: damage pipeline output — `damage_event`(24) →
-                // `hurt_animation`(40) → `set_entity_motion`(92), then the
-                // health packet from `sync_vitals` reflects the new value.
-                let damage_events = {
-                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    world.tick_vitals_at(std::time::Instant::now());
-                    world.take_damage_events(player_key)
-                };
-                for event in damage_events {
-                    // vanilla 把这三个包都放在 `if (tookFullDamage)` 里
-                    // （`LivingEntity.java:1196-1210`）：冷却窗口内的增量伤害
-                    // 只掉血，不播动画、不击退、也不发 damage_event。
-                    if !event.combat_packets_broadcast && !event.outcome.took_full_damage {
-                        continue;
-                    }
-                    if !event.combat_packets_broadcast {
-                        let payload = crate::damage::encode_damage_event(
-                            event.entity_id,
-                            &event.source,
-                            event.source.position,
-                        );
-                        let _ = conn.write_packet_plain(CB_DAMAGE_EVENT, &payload).await;
-                        let payload = crate::damage::encode_hurt_animation(
-                            event.entity_id, event.outcome.hurt_yaw,
-                        );
-                        let _ = conn.write_packet_plain(CB_HURT_ANIMATION, &payload).await;
-                        let payload =
-                            crate::game_packets_extra::encode_animate(event.entity_id as u32, 1);
-                        let _ = conn
-                            .write_packet_plain(crate::game_packets_data::CB_ANIMATE, &payload)
-                            .await;
-                        if let Some(velocity) = event.outcome.knockback {
-                            let payload =
-                                crate::damage::encode_set_entity_motion(event.entity_id, velocity);
-                            let _ = conn.write_packet_plain(CB_SET_ENTITY_MOTION, &payload).await;
-                        }
-                    }
-                    // E75: `ServerPlayer#die` —— 死亡动画(CB 32) + 死亡消息(CB 111)
-                    // + 整包掉落（CB 2 逐条）。重生等客户端发 SB 12。
-                    if event.outcome.died {
+                // Native marks the client unloaded after a death until the
+                // serverbound respawn action; keep that timer on the connection.
+                {
+                    let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    if world.player_vitals(player_key).is_some_and(|v| v.is_dead()) {
                         movement_session.mark_client_unloaded_after_death();
-                        if !event.combat_packets_broadcast {
-                            let payload = crate::death::encode_entity_event(
-                                event.entity_id,
-                                crate::death::ENTITY_EVENT_DEATH,
-                            );
-                            let _ = conn.write_packet_plain(CB_ENTITY_EVENT, &payload).await;
-                        }
-                        let text =
-                            crate::death::death_message(&player_name, event.source.type_name);
-                        let payload = crate::death::encode_system_chat(&text);
-                        let _ = conn.write_packet_plain(CB_SYSTEM_CHAT, &payload).await;
-                        let drops = {
-                            let mut world =
-                                state.world.lock().unwrap_or_else(|e| e.into_inner());
-                            world.record_death(player_key)
-                        };
-                        for (id, x, y, z) in drops {
-                            let payload =
-                                crate::block_interaction::encode_item_entity_add(id, x, y, z);
-                            let _ = conn.write_packet_plain(CB_ADD_ENTITY, &payload).await;
-                        }
-                    }
-                }
-                // E83: 重力方块下落 → CB 5 `block_update`。
-                {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let updates = w.tick_gravity_at(std::time::Instant::now());
-                    queue_block_updates(&mut w, &updates);
-                }
-                // E95 (M4-3): scheduled block ticks — a block that lost its
-                // support (`canSurvive` false) becomes air, broadcast as CB 5.
-                {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let support_updates = w.tick_block_ticks();
-                    if !support_updates.is_empty() {
-                        w.session_counters.block_ticks_removed +=
-                            support_updates.len() as u32;
-                        let updates: Vec<(crate::block_interaction::Pos, u32)> = support_updates
-                            .into_iter()
-                            .map(|(pos, _removed)| (pos, 0))
-                            .collect();
-                        queue_block_updates(&mut w, &updates);
-                    }
-                }
-                // E96 (M4-3): RandomTick 作物生长 → CB 5（显式 state id，含 age）。
-                {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    for (pos, state_id) in w.tick_random_ticks() {
-                        let payload =
-                            crate::block_interaction::encode_block_update_state(pos, state_id);
-                        w.broadcast(CB_BLOCK_UPDATE, payload);
-                    }
-                }
-                // E98: state-aware placements (RCON `setblock ...[k=v]`) put the
-                // resolved state on the wire instead of the block's default one.
-                {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    for (pos, state_id) in w.take_prop_broadcast() {
-                        let payload =
-                            crate::block_interaction::encode_block_update_state(pos, state_id);
-                        // E150: 只发给视图内的连接。
-                        w.broadcast_block(CB_BLOCK_UPDATE, payload, pos);
-                    }
-                }
-                // E107: packets queued by RCON/debug commands (`levelevent`, …)
-                // are world events → broadcast (E145).
-                {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    for (packet_id, payload) in w.take_client_packets() {
-                        w.broadcast(packet_id, payload);
-                    }
-                }
-                // E141: debug 订阅包——只把本连接订阅了的 subscription 发出去。
-                let debug_packets = {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let all = w.take_debug_packets();
-                    all.into_iter()
-                        .filter(|(sub, _, _)| w.debug_subscribed(player_key, *sub))
-                        .collect::<Vec<_>>()
-                };
-                for (_sub, packet_id, payload) in debug_packets {
-                    let _ = conn.write_packet_plain(packet_id, &payload).await;
-                }
-                // E103: item entities spawned this tick (support loss drops) get
-                // CB 1 + CB 92 immediately; otherwise the client only notices
-                // them on the next entity sync.
-                {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    let ids = w.take_item_spawns();
-                    let packets: Vec<((f64, f64, f64), Vec<u8>, Vec<u8>)> = ids
-                        .into_iter()
-                        .filter_map(|id| {
-                            w.dropped_items.get(&id).map(|it| {
-                                (
-                                    it.pos,
-                                    crate::block_interaction::encode_item_entity_add_with_motion(
-                                        id, it.pos.0, it.pos.1, it.pos.2,
-                                        (it.vx, it.vy, it.vz),
-                                    ),
-                                    crate::block_interaction::encode_item_entity_stack(
-                                        id, &it.stack,
-                                    ),
-                                )
-                            })
-                        })
-                        .collect();
-                    for (pos, add, data) in packets {
-                        // 掉落实体的可见半径与普通实体一致（`item` = 10 区块）。
-                        let range = entity_range(
-                            crate::entity_types::ENTITY_TYPES
-                                .id_of("item")
-                                .unwrap_or(0) as u32,
-                        );
-                        w.broadcast_entity(CB_ADD_ENTITY, add, pos, range);
-                        w.broadcast_entity(CB_SET_ENTITY_DATA, data, pos, range);
-                    }
-                }
-                // E81: 熔炉属性变化 → CB 20 `container_set_data`。
-                let furnace_data = {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    w.take_furnace_data()
-                };
-                for (container_id, property, value) in furnace_data {
-                    let payload = crate::furnace::encode_container_set_data(
-                        container_id, property, value,
-                    );
-                    let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
-                }
-                // E78: `rotate` 调试命令 → CB 69 `player_rotation`。
-                let rotation = {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    w.take_rotation()
-                };
-                if let Some((yaw, pitch)) = rotation {
-                    let payload = crate::session::encode_player_rotation(yaw, false, pitch, false);
-                    let _ = conn.write_packet_plain(CB_PLAYER_ROTATION, &payload).await;
-                }
-                // E145: 世界级广播（实体生命周期/移动、方块更新、时间/天气）
-                // ——把本连接游标之后的包全部发出去；多条连接各拿各的一份。
-                let world_packets = {
-                    let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    w.take_broadcast(player_key)
-                };
-                for (packet_id, payload) in world_packets {
-                    let is_remove = packet_id == CB_REMOVE_ENTITIES;
-                    let ids = if is_remove {
-                        let mut off = 0usize;
-                        let count = p::read_varint(&payload, &mut off).min(4096);
-                        (0..count).filter_map(|_| {
-                            if off >= payload.len() {
-                                return None;
-                            }
-                            Some(p::read_varint(&payload, &mut off))
-                        })
-                        .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-                    let delivered = conn.write_packet_plain(packet_id, &payload).await.is_ok();
-                    if is_remove {
-                        e153_trace(
-                            "remove_delivery",
-                            format!("viewer={} ids={:?} result={}", player_key, ids, if delivered { "ok" } else { "error" }),
-                        );
                     }
                 }
                 sync_vitals(conn, &state, player_key, &mut last_sent_vitals).await;
@@ -2597,17 +2244,20 @@ async fn configuration_stage(
                 sync_menu_slot_changes(conn, &state, player_key).await;
                 sync_furnace_data(conn, &state, player_key).await;
                 sync_brewing_data(conn, &state, player_key).await;
-                if let Some(started) = world_tick_started {
+                if let Some(started) = flush_started {
                     let elapsed = started.elapsed();
-                    let elapsed_ms = elapsed.as_millis();
                     if e153_slow_duration(elapsed) {
                         e153_trace(
-                            "world_tick_slow",
-                            format!("mono_ms={} elapsed_ms={} threshold_ms=250", keepalive_now_ms(), elapsed_ms),
+                            "connection_flush_slow",
+                            format!("mono_ms={} elapsed_ms={} threshold_ms=250", keepalive_now_ms(), elapsed.as_millis()),
                         );
                     }
                 }
             }
+            // Drain the unique ticker's ordered broadcast log every loop
+            // iteration so a burst of step packets does not wait for the next
+            // 50 ms connection flush and never accumulates on idle worlds.
+            flush_world_broadcasts(conn, &state, player_key).await;
         }
         // wait for a client packet with a short timeout to keep the tick loop
         // advancing even when the client is idle.
@@ -2617,6 +2267,14 @@ async fn configuration_stage(
         )
         .await
         {
+            Ok(Ok(Some((0, payload)))) if !game_entered => {
+                // ConfigurationProtocols serverbound 0 is client_information;
+                // the PLAY id-14 path below cannot see this packet.
+                if let Some(info) = crate::client_info::decode_client_information(&payload) {
+                    state.world.lock().unwrap_or_else(|e| e.into_inner())
+                        .set_client_information(player_key, info);
+                }
+            }
             Ok(Ok(Some((CONFIG_SB_KEEP_ALIVE, payload)))) if !game_entered => {
                 let Some(challenge) = crate::session::decode_keep_alive_response(&payload) else {
                     e153_trace("keepalive_response", format!(
@@ -4878,6 +4536,14 @@ async fn configuration_stage(
                 let _ = id;
             }
             Ok(Ok(None)) => break, // closed
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                let packet_id = if game_entered { CB_DISCONNECT } else { CONFIG_CB_DISCONNECT };
+                let reason = crate::game_packets_extra::encode_translatable_disconnect(
+                    "disconnect.exceeded_packet_rate",
+                );
+                let _ = conn.write_packet_plain(packet_id, &reason).await;
+                break;
+            }
             Ok(Err(_)) => break,
             Err(_) => {} // tick timeout -> advance the 20 TPS clock
         }
@@ -5995,7 +5661,8 @@ fn queue_projectile_outcome(
             || format!("arrow_id={} victim_entity={} damage_event_packet={} hurt_animation_packet={}", hit.arrow, hit.victim, CB_DAMAGE_EVENT, CB_HURT_ANIMATION),
         );
         if hit.spectral {
-            world.apply_spectral_arrow_glowing_to_mob(hit.victim);
+            // The simulation tick already applied the glow; this serializer
+            // must not apply it a second time (it would refresh duration).
         }
     }
     for hit in &outcome.player_hits {
@@ -6034,7 +5701,7 @@ fn queue_projectile_outcome(
             world.broadcast_entity(CB_ENTITY_EVENT, payload, hit.pos, 160.0);
         }
         if hit.spectral {
-            world.apply_spectral_arrow_glowing_to_player(hit.victim_key);
+            // Applied by `tick_projectiles`; never replay it during serialization.
         }
     }
     if !outcome.removed.is_empty() {
@@ -6053,6 +5720,384 @@ fn queue_projectile_outcome(
             p::write_varint(&mut buf, *id);
         }
         world.broadcast(CB_REMOVE_ENTITIES, buf);
+    }
+}
+
+/// E144: minecart movement is a per-step outcome; queue its wire packets
+/// immediately so the packet reflects this step's position, not a later one.
+fn queue_minecart_outcome(
+    world: &mut crate::block_interaction::BlockWorld,
+    steps: &[(u32, Vec<crate::game_packets_extra::MinecartStep>)],
+) {
+    for (id, cart_steps) in steps {
+        if cart_steps.is_empty() {
+            continue;
+        }
+        let payload = crate::game_packets_extra::encode_move_minecart_along_track(*id, cart_steps);
+        let origin = cart_steps.last().map(|step| step.position).unwrap_or((0.0, 0.0, 0.0));
+        world.broadcast_entity(
+            crate::game_packets_data::CB_MOVE_MINECART_ALONG_TRACK,
+            payload,
+            origin,
+            entity_range(crate::minecart::minecart_entity_type_id()),
+        );
+    }
+}
+
+/// E66/E84: pickup output is the only per-victim inventory animation and
+/// inventory-set-slot stream. The unique ticker writes it through the
+/// broadcast log so only the collecting connection drains it.
+fn queue_pickup_outcome_for_world(
+    world: &mut crate::block_interaction::BlockWorld,
+    pickup: &crate::inventory::PickupOutcome,
+) {
+    for (item_entity, key, amount) in &pickup.taken {
+        let player_id = world.player_entity_ids.get(key).copied().unwrap_or(0);
+        let mut buf = Vec::new();
+        crate::protocol::write_varint(&mut buf, *item_entity);
+        crate::protocol::write_varint(&mut buf, player_id);
+        crate::protocol::write_varint(&mut buf, *amount);
+        world.send_to(*key, CB_TAKE_ITEM_ENTITY, buf);
+    }
+    for (key, slot, stack) in &pickup.slots {
+        let Some(menu_slot) = crate::inventory::inventory_slot_to_menu(*slot) else {
+            continue;
+        };
+        let state_id = world.inventories.get(key).map_or(0, |inventory| inventory.state_id());
+        let payload = crate::inventory::encode_set_slot(
+            crate::inventory::PLAYER_CONTAINER_ID,
+            state_id,
+            menu_slot as i32,
+            stack,
+        );
+        world.send_to(*key, CB_CONTAINER_SET_SLOT, payload);
+    }
+    if !pickup.removed.is_empty() {
+        let mut buf = Vec::new();
+        crate::protocol::write_varint(&mut buf, pickup.removed.len() as u32);
+        for id in &pickup.removed {
+            crate::protocol::write_varint(&mut buf, *id);
+        }
+        world.broadcast(CB_REMOVE_ENTITIES, buf);
+    }
+    for item in &pickup.updated {
+        let payload = crate::block_interaction::encode_item_entity_stack(item.entity_id, &item.stack);
+        world.broadcast_entity(
+            CB_SET_ENTITY_DATA,
+            payload,
+            item.pos,
+            entity_range(crate::block_interaction::item_entity_type_id()),
+        );
+    }
+}
+
+/// E74/E75: drain damage/death events produced by one simulation step. The
+/// projectile path already broadcast its combat packet set, so it only needs
+/// the victim's death message and drops here; every other source sends the
+/// victim-directed combat packets exactly once.
+fn queue_damage_events_for_world(world: &mut crate::block_interaction::BlockWorld) {
+    for event in world.take_all_damage_events() {
+        let victim = event.victim;
+        if !event.combat_packets_broadcast && !event.outcome.took_full_damage {
+            continue;
+        }
+        if !event.combat_packets_broadcast {
+            let payload = crate::damage::encode_damage_event(
+                event.entity_id,
+                &event.source,
+                event.source.position,
+            );
+            world.send_to(victim, CB_DAMAGE_EVENT, payload);
+            let payload = crate::damage::encode_hurt_animation(event.entity_id, event.outcome.hurt_yaw);
+            world.send_to(victim, CB_HURT_ANIMATION, payload);
+            let payload = crate::game_packets_extra::encode_animate(event.entity_id as u32, 1);
+            world.send_to(victim, crate::game_packets_data::CB_ANIMATE, payload);
+            if let Some(velocity) = event.outcome.knockback {
+                let payload = crate::damage::encode_set_entity_motion(event.entity_id, velocity);
+                world.send_to(victim, CB_SET_ENTITY_MOTION, payload);
+            }
+        }
+        if event.outcome.died {
+            if !event.combat_packets_broadcast {
+                let payload = crate::death::encode_entity_event(
+                    event.entity_id,
+                    crate::death::ENTITY_EVENT_DEATH,
+                );
+                world.send_to(victim, CB_ENTITY_EVENT, payload);
+            }
+            if let Some(name) = world.player_names.get(&victim).cloned() {
+                let text = crate::death::death_message(&name, event.source.type_name);
+                world.send_to(victim, CB_SYSTEM_CHAT, crate::death::encode_system_chat(&text));
+            }
+            // record_death queues the spawned items for the shared broadcast below.
+            world.record_death(victim);
+        }
+    }
+}
+
+fn queue_debug_packets_for_world(world: &mut crate::block_interaction::BlockWorld) {
+    for (subscription, packet_id, payload) in world.take_debug_packets() {
+        let listeners: Vec<u64> = world.broadcast_cursors.keys().copied().collect();
+        for key in listeners {
+            if world.debug_subscribed(key, subscription) {
+                world.send_to(key, packet_id, payload.clone());
+            }
+        }
+    }
+}
+
+/// One shared-world simulation step -> ordered wire snapshot. Called by the
+/// unique ticker while the step's world state is still current, never while a
+/// socket write is pending. `send_to` entries keep victim-only pickup/combat/
+/// death packets out of every other connection; `broadcast*` entries use the
+/// existing chunk/entity visibility filters.
+pub(crate) fn apply_world_simulation_step(
+    world: &mut crate::block_interaction::BlockWorld,
+    step: &crate::block_interaction::WorldSimulationStep,
+) {
+    let entity_started = std::time::Instant::now();
+    queue_spawn_outcome(world, &step.spawns);
+    queue_ai_outcome(world, &step.ai);
+    queue_projectile_outcome(world, &step.projectiles);
+    queue_minecart_outcome(world, &step.minecarts);
+    world.sim_phase_timings.entity_packet_us = world
+        .sim_phase_timings
+        .entity_packet_us
+        .saturating_add(entity_started.elapsed().as_micros() as u64);
+    for (pos, _) in &step.fluid_updates {
+        let payload = crate::block_interaction::encode_block_update_state(*pos, world.state_at(*pos));
+        world.broadcast_block(CB_BLOCK_UPDATE, payload, *pos);
+    }
+    queue_block_updates(world, &step.redstone.block_updates);
+    for (entity_id, dy) in &step.item_moves {
+        if (dy * 4096.0).round().abs() < 1.0 {
+            continue;
+        }
+        let deltas = crate::movement_packets::AxisDeltas { x: 0.0, y: *dy, z: 0.0 };
+        let payload = crate::movement_packets::encode_move_entity_pos(*entity_id, false, &deltas);
+        match world.dropped_items.get(entity_id).map(|item| item.pos) {
+            Some(pos) => {
+                let range = entity_range(
+                    crate::entity_types::ENTITY_TYPES.id_of("item").unwrap_or(0) as u32,
+                );
+                world.broadcast_entity(CB_MOVE_ENTITY_POS, payload, pos, range);
+            }
+            None => world.broadcast(CB_MOVE_ENTITY_POS, payload),
+        }
+    }
+    queue_pickup_outcome_for_world(world, &step.pickup);
+    queue_block_updates(world, &step.gravity_updates);
+    queue_block_updates(world, &step.scheduled_block_updates);
+    if !step.scheduled_block_updates.is_empty() {
+        world.session_counters.block_ticks_removed = world
+            .session_counters
+            .block_ticks_removed
+            .saturating_add(step.scheduled_block_updates.len() as u32);
+    }
+    for (pos, state_id) in &step.random_tick_updates {
+        let payload = crate::block_interaction::encode_block_update_state(*pos, *state_id);
+        world.broadcast_block(CB_BLOCK_UPDATE, payload, *pos);
+    }
+    queue_damage_events_for_world(world);
+    if let Some((game_time, total_ticks, partial_tick, rate)) = world.take_time_update() {
+        world.broadcast(
+            CB_SET_TIME,
+            crate::worldclock::encode_set_time(game_time, Some((total_ticks, partial_tick, rate))),
+        );
+    }
+    for (event, param) in world.take_game_events() {
+        let payload = crate::worldclock::encode_game_event(event, param);
+        world.broadcast(CB_GAME_EVENT, payload);
+    }
+    let light_started = std::time::Instant::now();
+    for (cx, cz, data) in world.take_light_updates() {
+        let mut payload = Vec::new();
+        crate::protocol::write_varint(&mut payload, cx as u32);
+        crate::protocol::write_varint(&mut payload, cz as u32);
+        crate::chunk_packet::write_light_data(&mut payload, &data);
+        world.broadcast(CB_LIGHT_UPDATE, payload);
+    }
+    world.sim_phase_timings.light_us = world
+        .sim_phase_timings
+        .light_us
+        .saturating_add(light_started.elapsed().as_micros() as u64);
+    if world.take_player_latency_update_due() {
+        let latencies: Vec<([u8; 16], u32)> = world
+            .player_entity_ids
+            .keys()
+            .filter_map(|key| Some((*world.player_uuids.get(key)?, world.player_latency_ms(*key))))
+            .collect();
+        if !latencies.is_empty() {
+            world.broadcast(CB_PLAYER_INFO_UPDATE, encode_player_latency_update(&latencies));
+        }
+    }
+    for (pos, state_id) in world.take_prop_broadcast() {
+        let payload = crate::block_interaction::encode_block_update_state(pos, state_id);
+        world.broadcast_block(CB_BLOCK_UPDATE, payload, pos);
+    }
+    for (packet_id, payload) in world.take_client_packets() {
+        world.broadcast(packet_id, payload);
+    }
+    let item_spawns = world.take_item_spawns();
+    let packets: Vec<((f64, f64, f64), Vec<u8>, Vec<u8>)> = item_spawns
+        .into_iter()
+        .filter_map(|id| {
+            world.dropped_items.get(&id).map(|item| {
+                (
+                    item.pos,
+                    crate::block_interaction::encode_item_entity_add_with_motion(
+                        id,
+                        item.pos.0,
+                        item.pos.1,
+                        item.pos.2,
+                        (item.vx, item.vy, item.vz),
+                    ),
+                    crate::block_interaction::encode_item_entity_stack(id, &item.stack),
+                )
+            })
+        })
+        .collect();
+    for (pos, add, data) in packets {
+        let range = entity_range(
+            crate::entity_types::ENTITY_TYPES.id_of("item").unwrap_or(0) as u32,
+        );
+        world.broadcast_entity(CB_ADD_ENTITY, add, pos, range);
+        world.broadcast_entity(CB_SET_ENTITY_DATA, data, pos, range);
+    }
+    // Furnace container data is per-menu state; `sync_furnace_data` below the
+    // connection loop compares and sends it to the actual menu holder. Do not
+    // broadcast the global diagnostic queue here (old code gave it to
+    // whichever connection happened to run the tick).
+    let _ = &step.block_entities;
+    queue_debug_packets_for_world(world);
+}
+
+/// The single shared-world ticker. Local worlds and the dedicated server each
+/// spawn exactly one instance; no connection handler may advance world time or
+/// call a legacy `tick_*_at` driver after this task starts.
+pub async fn run_world_ticker(
+    state: Arc<ServerState>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut ticks = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_millis(50),
+        std::time::Duration::from_millis(50),
+    );
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let trace = std::env::var_os("MC_TICK_TRACE").is_some();
+    let mut last_time_sync = std::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    break;
+                }
+            }
+            _ = ticks.tick() => {
+                if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let tick_started = std::time::Instant::now();
+                let lock_started = std::time::Instant::now();
+                let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
+                let lock_wait = lock_started.elapsed();
+                let sim_started = std::time::Instant::now();
+                let batch = world.tick_simulation_at_with(tick_started, |world, step| {
+                    apply_world_simulation_step(world, step);
+                });
+                let sim = sim_started.elapsed();
+                world.reclaim_broadcast_if_idle();
+                let autosave_started = std::time::Instant::now();
+                match world.maybe_autosave(std::time::Instant::now()) {
+                    Ok(true) => println!("[world] autosaved"),
+                    Ok(false) => {}
+                    Err(error) => eprintln!("[world] autosave failed: {error}"),
+                }
+                let autosave = autosave_started.elapsed();
+                if last_time_sync.elapsed() >= std::time::Duration::from_secs(1) {
+                    last_time_sync = std::time::Instant::now();
+                    let payload = crate::worldclock::encode_set_time(world.clock.game_time, None);
+                    world.broadcast(CB_SET_TIME, payload);
+                }
+                let log_entries = world.broadcast_log.len();
+                let timings = world.sim_phase_timings;
+                drop(world);
+                if trace {
+                    eprintln!(
+                        "[world-ticker] lock_wait_us={} sim_us={} autosave_us={} steps={} dropped_backlog={} log_entries={} preflight_us={} world_us={} vitals_us={} gravity_us={} block_ticks_us={} random_ticks_us={} snapshot_us={} entity_packet_us={} light_us={}",
+                        lock_wait.as_micros(),
+                        sim.as_micros(),
+                        autosave.as_micros(),
+                        batch.steps.len(),
+                        batch.dropped_backlog,
+                        log_entries,
+                        timings.preflight_us,
+                        timings.world_us,
+                        timings.vitals_us,
+                        timings.gravity_us,
+                        timings.block_ticks_us,
+                        timings.random_ticks_us,
+                        timings.snapshot_us,
+                        timings.entity_packet_us,
+                        timings.light_us,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Deliver the unique ticker's ordered world broadcast log to one connection.
+/// The write happens outside the world lock; a slow client only delays its own
+/// cursor, never the shared simulation.
+async fn flush_world_broadcasts(
+    conn: &mut GameConnection,
+    state: &Arc<ServerState>,
+    player_key: u64,
+) {
+    let started = std::time::Instant::now();
+    let world_packets = {
+        let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
+        world.take_broadcast(player_key)
+    };
+    let packet_count = world_packets.len();
+    for (packet_id, payload) in world_packets {
+        let is_remove = packet_id == CB_REMOVE_ENTITIES;
+        let ids = if is_remove {
+            let mut offset = 0usize;
+            let count = p::read_varint(&payload, &mut offset).min(4096);
+            (0..count)
+                .filter_map(|_| {
+                    if offset >= payload.len() {
+                        return None;
+                    }
+                    Some(p::read_varint(&payload, &mut offset))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let delivered = conn.write_packet_plain(packet_id, &payload).await.is_ok();
+        if is_remove {
+            e153_trace(
+                "remove_delivery",
+                format!(
+                    "viewer={} ids={:?} result={}",
+                    player_key,
+                    ids,
+                    if delivered { "ok" } else { "error" }
+                ),
+            );
+        }
+    }
+    if std::env::var_os("MC_TICK_TRACE").is_some() && e153_slow_duration(started.elapsed()) {
+        eprintln!(
+            "[conn-flush] player={} packets={} elapsed_us={}",
+            player_key,
+            packet_count,
+            started.elapsed().as_micros(),
+        );
     }
 }
 
@@ -7587,7 +7632,12 @@ async fn read_one(conn: &mut GameConnection) -> Result<Option<(u32, Vec<u8>)>, s
         if let Some(failure) = conn.play_reader_failure.as_ref()
             .and_then(|failure| failure.borrow().clone())
         {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, failure));
+            let kind = if failure == "disconnect.exceeded_packet_rate" {
+                std::io::ErrorKind::PermissionDenied
+            } else {
+                std::io::ErrorKind::InvalidData
+            };
+            return Err(std::io::Error::new(kind, failure));
         }
         let packets = conn.play_packets.as_mut().expect("play receiver checked");
         let failure = conn.play_reader_failure.as_mut().expect("play failure watcher checked");
@@ -7596,7 +7646,12 @@ async fn read_one(conn: &mut GameConnection) -> Result<Option<(u32, Vec<u8>)>, s
             changed = failure.changed() => {
                 if changed.is_ok() {
                     if let Some(message) = failure.borrow().clone() {
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, message));
+                        let kind = if message == "disconnect.exceeded_packet_rate" {
+                            std::io::ErrorKind::PermissionDenied
+                        } else {
+                            std::io::ErrorKind::InvalidData
+                        };
+                        return Err(std::io::Error::new(kind, message));
                     }
                 }
                 Ok(packets.recv().await.map(QueuedPlayPacket::into_packet))
@@ -7616,7 +7671,8 @@ async fn disconnect_encrypted(
     conn: &mut GameConnection,
     reason: &str,
 ) -> Result<(), std::io::Error> {
-    let body = crate::game_packets_extra::encode_translatable_disconnect(reason);
+    let mut body = Vec::new();
+    p::write_string(&mut body, &crate::chat::Component::translatable(reason).to_json_string());
     conn.write_packet_plain(0, &body).await
 }
 
@@ -12885,7 +12941,9 @@ mod shutdown_socket_tests {
         assert_eq!(conn.read_packet_plain().await.unwrap(), Some((88, payload)));
 
         peer.write_all(&frame(89, b"second")).await.unwrap();
-        assert!(conn.read_packet_plain().await.unwrap().is_none(), "second frame still trips the configured rate limit");
+        let error = conn.read_packet_plain().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "disconnect.exceeded_packet_rate");
     }
 
     #[tokio::test]
@@ -12896,5 +12954,418 @@ mod shutdown_socket_tests {
         shutdown.send_replace(true);
         assert_eq!(conn.write_all_stream(b"x").await.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
         assert_eq!(conn.flush_stream().await.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[tokio::test]
+    async fn configuration_frame_trickle_deadline_aborts_a_stalled_frame() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        conn.frame_trickle_deadline = std::time::Duration::from_millis(40);
+        let wire = frame(77, &[0x4C; 64]);
+        peer.write_all(&wire[..1]).await.unwrap();
+        let started = std::time::Instant::now();
+        let error = conn.read_packet_plain().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(conn.partial_frame.is_none(), "timed-out frame must not leave a half parser");
+    }
+
+    async fn read_plain_frame_from(peer: &mut TcpStream) -> (u32, Vec<u8>) {
+        let mut length = 0u32;
+        for shift in (0..35).step_by(7) {
+            let mut byte = [0u8; 1];
+            peer.read_exact(&mut byte).await.unwrap();
+            length |= ((byte[0] & 0x7F) as u32) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length as usize];
+        peer.read_exact(&mut body).await.unwrap();
+        let mut offset = 0usize;
+        let id = p::read_varint(&body, &mut offset);
+        (id, body[offset..].to_vec())
+    }
+
+    #[tokio::test]
+    async fn cancelled_plain_write_resumes_the_same_frame_before_the_next_one() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let large = vec![0x5A; 4 * 1024 * 1024];
+        // Model a write future cancelled after the frame was queued but before
+        // any of it reached the socket. The persistent buffer must send the
+        // exact same frame before appending the next one.
+        let first_frame = frame(1, &large);
+        conn.write_buf = first_frame;
+        conn.write_pos = 0;
+
+        let writer = conn.write_packet_plain(2, b"second");
+        let reader = async {
+            let (id1, payload1) = read_plain_frame_from(&mut peer).await;
+            let (id2, payload2) = read_plain_frame_from(&mut peer).await;
+            (id1, payload1, id2, payload2)
+        };
+        let (write_result, received) = tokio::join!(writer, reader);
+        write_result.unwrap();
+        assert_eq!(received.0, 1);
+        assert_eq!(received.1, large, "the resumed suffix must be byte-identical");
+        assert_eq!(received.2, 2);
+        assert_eq!(received.3, b"second");
+    }
+
+    #[tokio::test]
+    async fn production_read_one_keeps_encrypted_compressed_config_frames_in_order() {
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        let key = [0x3Du8; 16];
+        conn.enc = Some(Cfb8::new_encryptor(&key));
+        conn.dec = Some(Cfb8::new_decryptor(&key));
+        conn.compressed = true;
+        conn.threshold = 256;
+        let payload = vec![0x6Du8; 4000];
+        let mut wire = compressed_frame(88, &payload);
+        let mut client_cipher = Cfb8::new_encryptor(&key);
+        client_cipher.process(&mut wire);
+
+        peer.write_all(&wire[..1]).await.unwrap();
+        let rest = wire[1..].to_vec();
+        let (packet, ()) = tokio::join!(
+            read_one(&mut conn),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                peer.write_all(&rest).await.unwrap();
+            },
+        );
+        assert_eq!(packet.unwrap(), Some((88, payload)));
+        assert!(conn.partial_frame.is_none());
+    }
+
+    fn offline_pipeline_state(storage_root: &std::path::Path) -> Arc<ServerState> {
+        let (rsa_public, rsa_private) = crate::crypt::generate_key_pair();
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.players.insert(1, (8.5, 64.0, 8.5));
+        world.storage = Some(crate::storage::WorldStorage::open(storage_root));
+        let snapshot = Arc::new(crate::registry_snapshot::RegistrySnapshot::legacy_fixture());
+        world.component_context = snapshot.context.clone();
+        let mut access = crate::server_access::ServerAccess::default();
+        access.set_whitelist_enabled(false);
+        Arc::new(ServerState {
+            properties: std::collections::BTreeMap::from([
+                ("online-mode".to_string(), "false".to_string()),
+                ("network-compression-threshold".to_string(), "256".to_string()),
+                ("white-list".to_string(), "false".to_string()),
+            ]),
+            players_mutex: std::sync::Mutex::new(Vec::new()),
+            admission_mutex: std::sync::Mutex::new(crate::session::AdmissionRegistry::default()),
+            access: std::sync::RwLock::new(access),
+            properties_path: std::path::PathBuf::from("server.properties"),
+            access_directory: std::path::PathBuf::from("."),
+            max_players: 20,
+            operator_player_limit_bypass: std::collections::HashSet::new(),
+            session_id: [7; 16],
+            rsa_public,
+            rsa_private,
+            console_commands: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
+            chat_message_index: std::sync::atomic::AtomicU32::new(0),
+            status_heartbeat_interval: 0,
+            world: std::sync::Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
+            registry_snapshot: Ok(snapshot),
+            _world_lock: None,
+        })
+    }
+
+    async fn read_client_frame(
+        peer: &mut TcpStream,
+        compressed: bool,
+        threshold: i32,
+    ) -> (u32, Vec<u8>) {
+        let mut length = 0u32;
+        for shift in (0..35).step_by(7) {
+            let mut byte = [0u8; 1];
+            peer.read_exact(&mut byte).await.unwrap();
+            length |= ((byte[0] & 0x7F) as u32) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length as usize];
+        peer.read_exact(&mut body).await.unwrap();
+        let inner = if compressed {
+            let mut offset = 0usize;
+            let declared = p::read_varint(&body, &mut offset) as usize;
+            if declared == 0 {
+                body[offset..].to_vec()
+            } else {
+                let inflated = p::zlib_inflate(&body[offset..]).expect("client zlib decode");
+                assert_eq!(inflated.len(), declared, "compressed frame length");
+                assert!(declared >= threshold.max(0) as usize);
+                inflated
+            }
+        } else {
+            body
+        };
+        let mut offset = 0usize;
+        (p::read_varint(&inner, &mut offset), inner[offset..].to_vec())
+    }
+
+    fn client_frame(compressed: bool, threshold: i32, id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        p::write_varint(&mut inner, id);
+        inner.extend_from_slice(payload);
+        if !compressed {
+            let mut framed = Vec::new();
+            p::write_varint(&mut framed, inner.len() as u32);
+            framed.extend_from_slice(&inner);
+            return framed;
+        }
+        let mut content = Vec::new();
+        if (inner.len() as i32) >= threshold {
+            p::write_varint(&mut content, inner.len() as u32);
+            content.extend_from_slice(&p::zlib_deflate(&inner).unwrap());
+        } else {
+            p::write_varint(&mut content, 0);
+            content.extend_from_slice(&inner);
+        }
+        let mut framed = Vec::new();
+        p::write_varint(&mut framed, content.len() as u32);
+        framed.extend_from_slice(&content);
+        framed
+    }
+
+    #[tokio::test]
+    async fn production_offline_handshake_login_configuration_reaches_play() {
+        let storage_root = std::env::temp_dir().join(format!(
+            "re_minecraft_pipeline_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&storage_root).unwrap();
+        let state = offline_pipeline_state(&storage_root);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server_shutdown_tx = shutdown_tx.clone();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let conn = GameConnection::new_with_shutdown(stream, 0, shutdown_rx);
+            let result = handle_connection_with_shutdown(
+                conn,
+                server_state,
+                server_shutdown_tx.subscribe(),
+            )
+            .await;
+            eprintln!("[pipeline-test] server flow result: {result:?}");
+            result
+        });
+
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        // Handshake: protocol 777, host, port, intention=LOGIN(2).
+        let mut handshake = Vec::new();
+        p::write_varint(&mut handshake, PROTOCOL_VERSION as u32);
+        p::write_string(&mut handshake, "localhost");
+        handshake.extend_from_slice(&25565u16.to_be_bytes());
+        p::write_varint(&mut handshake, 2);
+        peer.write_all(&client_frame(false, -1, 0, &handshake)).await.unwrap();
+
+        // Login hello: name + UUID.
+        let mut hello = Vec::new();
+        p::write_string(&mut hello, "PipelineProbe");
+        hello.extend_from_slice(&[0x44; 16]);
+        peer.write_all(&client_frame(false, -1, 0, &hello)).await.unwrap();
+
+        let (set_compression, payload) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_client_frame(&mut peer, false, -1))
+                .await.expect("set compression arrives");
+        assert_eq!(set_compression, 3);
+        let mut offset = 0usize;
+        let threshold = p::read_varint(&payload, &mut offset) as i32;
+        assert_eq!(threshold, 256);
+        let (login_success, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_client_frame(&mut peer, true, threshold))
+                .await.expect("login success arrives");
+        assert_eq!(login_success, 2);
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+
+        let mut saw_brand = false;
+        let mut saw_features = false;
+        let finish = loop {
+            let (id, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                read_client_frame(&mut peer, true, threshold),
+            )
+            .await
+            .expect("configuration frame arrives");
+            if id == 1 {
+                saw_brand = true;
+            }
+            if id == 13 {
+                saw_features = true;
+            }
+            if id == 3 {
+                break id;
+            }
+        };
+        assert_eq!(finish, 3);
+        assert!(saw_brand, "configuration must open with the brand payload");
+        assert!(saw_features, "configuration must advertise enabled features");
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+
+        let mut saw_play_packet = false;
+        for _ in 0..200 {
+            let (id, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                read_client_frame(&mut peer, true, threshold),
+            )
+            .await
+            .expect("play packet arrives");
+            if id == 50 || id == 39 || id == 73 {
+                saw_play_packet = true;
+                break;
+            }
+        }
+        assert!(saw_play_packet, "PLAY phase must start after finish_configuration");
+
+        shutdown_tx.send_replace(true);
+        drop(peer);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("connection task finishes")
+            .expect("connection task did not panic");
+        assert!(result.is_ok(), "pipeline connection must clean up: {result:?}");
+        assert!(state.world.lock().unwrap().player_entity_ids.is_empty(),
+            "shutdown cleanup must remove the admitted player");
+        let _ = std::fs::remove_dir_all(storage_root);
+    }
+
+    #[tokio::test]
+    async fn world_ticker_advances_an_empty_server_and_honours_freeze_and_shutdown() {
+        let storage_root = std::env::temp_dir().join(format!(
+            "re_minecraft_ticker_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&storage_root).unwrap();
+        let state = offline_pipeline_state(&storage_root);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let ticker = tokio::spawn(run_world_ticker(state.clone(), shutdown_rx));
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let advanced = {
+            let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            (world.clock.game_time, world.fluid.ticks, world.broadcast_log.len())
+        };
+        assert!(advanced.0 >= 2, "empty server ticker must advance the clock: {advanced:?}");
+        assert!(advanced.1 >= 2, "empty server ticker must advance fluid: {advanced:?}");
+        assert_eq!(advanced.2, 0, "no listeners must reclaim the broadcast log");
+
+        {
+            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            world.tick_frozen = true;
+            world.tick_steps_remaining = 0;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let frozen = state.world.lock().unwrap_or_else(|e| e.into_inner()).clock.game_time;
+        assert_eq!(frozen, advanced.0, "freeze must stop wall-clock stepping");
+
+        state.world.lock().unwrap_or_else(|e| e.into_inner()).tick_steps_remaining = 2;
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        let stepped = state.world.lock().unwrap_or_else(|e| e.into_inner()).clock.game_time;
+        assert_eq!(stepped, frozen + 2, "exactly two explicit steps must run");
+
+        shutdown_tx.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), ticker)
+            .await
+            .expect("world ticker stops at the shutdown barrier")
+            .expect("world ticker did not panic");
+        let stopped_at = state.world.lock().unwrap_or_else(|e| e.into_inner()).clock.game_time;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(state.world.lock().unwrap_or_else(|e| e.into_inner()).clock.game_time, stopped_at,
+            "no step may run after the ticker joined");
+        let _ = std::fs::remove_dir_all(storage_root);
+    }
+
+    #[test]
+    fn per_step_snapshot_uses_the_step_state_not_the_final_state() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.get_or_generate(0, 0);
+        world.register_broadcast_listener(1);
+        world.set_player_tracked_chunks(1, &[(0, 0)].into_iter().collect());
+        let pos = (8, 64, 8);
+        let stone = crate::block_states::state_of(crate::worldgen::STONE);
+        let dirt = crate::block_states::state_of(crate::worldgen::DIRT);
+        let first = crate::block_interaction::WorldSimulationStep {
+            random_tick_updates: vec![(pos, stone)],
+            ..Default::default()
+        };
+        apply_world_simulation_step(&mut world, &first);
+        let second = crate::block_interaction::WorldSimulationStep {
+            random_tick_updates: vec![(pos, dirt)],
+            ..Default::default()
+        };
+        apply_world_simulation_step(&mut world, &second);
+        let packets = world.take_broadcast(1);
+        let states: Vec<u32> = packets
+            .iter()
+            .filter(|(id, _)| *id == CB_BLOCK_UPDATE)
+            .map(|(_, payload)| {
+                let mut offset = 8; // packed block position
+                p::read_varint(payload, &mut offset)
+            })
+            .collect();
+        assert_eq!(states, vec![stone, dirt], "each step packet must carry its own state");
+    }
+
+    #[test]
+    fn pickup_animation_and_slot_updates_are_victim_only() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.get_or_generate(0, 0);
+        world.register_broadcast_listener(1);
+        world.register_broadcast_listener(2);
+        world.set_player_tracked_chunks(1, &[(0, 0)].into_iter().collect());
+        world.set_player_tracked_chunks(2, &[(0, 0)].into_iter().collect());
+        world.join_vitals(1);
+        world.join_vitals(2);
+        world.join_player_entity(1);
+        world.join_player_entity(2);
+        let pickup = crate::inventory::PickupOutcome {
+            taken: vec![(99, 1, 3)],
+            ..Default::default()
+        };
+        queue_pickup_outcome_for_world(&mut world, &pickup);
+        let victim = world.take_broadcast(1);
+        let observer = world.take_broadcast(2);
+        assert!(victim.iter().any(|(id, _)| *id == CB_TAKE_ITEM_ENTITY));
+        assert!(!observer.iter().any(|(id, _)| *id == CB_TAKE_ITEM_ENTITY),
+            "pickup animation must not leak to an observer");
+    }
+
+    #[test]
+    fn death_drop_is_spawned_once_for_victim_and_observer() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.get_or_generate(0, 0);
+        for key in [1, 2] {
+            world.set_player_pos(key, (8.0, 65.0, 8.0));
+            world.join_vitals(key);
+            world.join_player_entity(key);
+            world.register_broadcast_listener(key);
+            world.set_player_tracked_chunks(key, &[(0, 0)].into_iter().collect());
+        }
+        let stone = crate::block_interaction::item_id_of("stone").unwrap() as u32;
+        world.join_inventory(1).set_slot(0, crate::inventory::Stack::of(stone, 7));
+        let source = crate::damage::DamageSource::of_type("generic");
+        assert!(world.hurt_player(1, 1000.0, &source).unwrap().died);
+
+        apply_world_simulation_step(&mut world, &Default::default());
+        let drop_id = *world.dropped_items.keys().next().expect("death dropped an item");
+        for key in [1, 2] {
+            let count = world.take_broadcast(key).iter().filter(|(id, payload)| {
+                if *id != CB_ADD_ENTITY { return false; }
+                let mut offset = 0;
+                p::read_varint(payload, &mut offset) == drop_id
+            }).count();
+            assert_eq!(count, 1, "each watcher sees exactly one spawn for the death drop");
+        }
     }
 }

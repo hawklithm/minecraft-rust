@@ -768,6 +768,19 @@ impl BlockWorld {
             a.sync_ticks = a.sync_ticks.wrapping_add(1);
             self.projectiles.insert(id, a);
         }
+        // Spectral arrow hits apply their glow in the simulation tick, not in
+        // the packet serializer. Applying it here also guarantees the effect
+        // advances through exactly the hit's own world step.
+        for hit in &out.hits {
+            if hit.spectral {
+                self.apply_spectral_arrow_glowing_to_mob(hit.victim);
+            }
+        }
+        for hit in &out.player_hits {
+            if hit.spectral {
+                self.apply_spectral_arrow_glowing_to_player(hit.victim_key);
+            }
+        }
         out
     }
 

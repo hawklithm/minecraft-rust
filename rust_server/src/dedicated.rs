@@ -245,6 +245,13 @@ pub async fn run_dedicated() {
         elapsed.as_secs_f64()
     );
     let (game_shutdown_tx, game_shutdown_rx) = tokio::sync::watch::channel(false);
+    // Exactly one shared-world ticker for this dedicated server. It keeps
+    // advancing the world with zero players and is joined before the final
+    // save barrier.
+    let mut world_ticker = tokio::spawn(connection::run_world_ticker(
+        state.clone(),
+        game_shutdown_rx.clone(),
+    ));
     let game_listener = tokio::spawn(run_game_listener(
         listener,
         state.clone(),
@@ -291,6 +298,14 @@ pub async fn run_dedicated() {
     state.begin_draining();
     state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
     game_shutdown_tx.send_replace(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(60), &mut world_ticker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("World ticker task ended with an error: {error}"),
+        Err(_) => {
+            eprintln!("World ticker did not stop before the shutdown barrier; retaining world lock instead of saving a racing snapshot");
+            std::future::pending::<()>().await;
+        }
+    }
     await_game_listener_drain(state.clone(), game_listener.await).await;
 
     if let Err(error) = run_final_save_loop(&state, &mut console).await {
@@ -849,4 +864,3 @@ async fn bundler_mode(jar: &str, universe: &str) {
         }
     }
 }
-

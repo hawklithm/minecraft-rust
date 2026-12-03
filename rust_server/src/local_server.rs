@@ -1137,6 +1137,12 @@ async fn run_local_server_supervisor(
         Duration::from_millis(50),
     );
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Exactly one shared-world ticker for this local server. Connection
+    // handlers only flush per-connection output and never advance world time.
+    let mut world_ticker = tokio::spawn(crate::connection::run_world_ticker(
+        state.clone(),
+        shutdown.subscribe(),
+    ));
 
     let loop_result = std::panic::AssertUnwindSafe(run_local_accept_tick_loop(
         &listener, &state, &shutdown, &mut commands, &mut connections, &mut task_errors,
@@ -1158,6 +1164,18 @@ async fn run_local_server_supervisor(
     state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
     shutdown.send_replace(true);
     drop(listener);
+    match tokio::time::timeout(Duration::from_secs(60), &mut world_ticker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => task_errors.push(format!("world ticker task: {error}")),
+        Err(_) => {
+            // A ticker still inside a long synchronous simulation step cannot
+            // be proven quiescent. Save would race it, so retain state/lock and
+            // fail closed instead of aborting mid-step.
+            return Err(LocalServerError::Task(
+                "world ticker did not stop before the shutdown barrier; world lock retained".into(),
+            ));
+        }
+    }
 
     let graceful_joined = tokio::time::timeout(
         Duration::from_secs(10), join_local_connections(&mut connections, &mut task_errors),
@@ -1293,8 +1311,8 @@ async fn run_local_accept_tick_loop(
                     shutdown.send_replace(true);
                     break;
                 }
-                let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
-                world.tick_world_at(Instant::now());
+                // The shared world ticker owns simulation; this loop only
+                // checks the stop barrier and accepts connections.
             }
         }
     }
