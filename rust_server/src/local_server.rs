@@ -120,6 +120,8 @@ pub struct LocalServerHandle {
     #[cfg(test)]
     test_runner_panic: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
+    test_ticker_panic: watch::Sender<bool>,
+    #[cfg(test)]
     test_state: Option<Arc<ServerState>>,
 }
 
@@ -267,6 +269,9 @@ impl LocalServerHandle {
         let test_runner_panic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
         let task_runner_panic = test_runner_panic.clone();
+        let (ticker_panic, ticker_panic_rx) = watch::channel(false);
+        #[cfg(test)]
+        let test_ticker_panic = ticker_panic.clone();
         #[cfg(test)]
         let test_state = Some(state.clone());
         #[cfg(not(test))]
@@ -278,7 +283,7 @@ impl LocalServerHandle {
         retain_local_server_state(&state);
         let task = tokio::spawn(run_local_server(
             listener, state, shutdown, command_receiver, event_sender, task_save_failures,
-            task_runner_panic,
+            task_runner_panic, ticker_panic, ticker_panic_rx,
         ));
         Ok(Self {
             address,
@@ -291,6 +296,8 @@ impl LocalServerHandle {
             test_save_failures,
             #[cfg(test)]
             test_runner_panic,
+            #[cfg(test)]
+            test_ticker_panic,
             #[cfg(test)]
             test_state,
         })
@@ -404,6 +411,11 @@ impl LocalServerHandle {
     #[cfg(test)]
     fn inject_runner_panic(&self, phase: usize) {
         self.test_runner_panic.store(phase, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn inject_ticker_panic(&self) {
+        self.test_ticker_panic.send_replace(true);
     }
 }
 
@@ -912,6 +924,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ticker_panic_drains_connections_and_strands_without_final_save() {
+        let world_dir = temp_world("ticker_panic_stranded");
+        let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
+        let state = server.test_state.as_ref().expect("test runner state").clone();
+        let pos = (11, 300, 11);
+        state.world.lock().unwrap_or_else(|error| error.into_inner())
+            .legacy_overworld_mut().set_block(pos, crate::worldgen::STONE);
+        let level_path = world_dir.join("level.dat");
+        let sentinel = b"must remain unchanged after an unverified ticker panic".to_vec();
+        std::fs::write(&level_path, &sentinel).unwrap();
+
+        server.inject_ticker_panic();
+        let event = tokio::time::timeout(Duration::from_secs(10), server.next_event())
+            .await.expect("ticker failure did not reach the local runner");
+        match event {
+            LocalServerEvent::Stopped(Err(LocalServerError::Task(error))) => {
+                assert!(error.contains("runner stranded"), "ticker failure must be terminal: {error}");
+                assert!(error.contains("final save was skipped"), "partial tick state must not be committed: {error}");
+                assert!(error.contains("world lock retained"));
+            }
+            other => panic!("ticker panic must strand the world without saving, got {other:?}"),
+        }
+        assert!(state.is_draining(), "ticker failure must close admission before returning");
+        assert!(matches!(state.pre_login_admission([0xD3; 16]),
+            Err(crate::session::AdmissionFailure::ServerStopping)));
+        assert!(tokio::net::TcpStream::connect(server.local_addr()).await.is_err(),
+            "the listener must be closed after the ticker fails");
+        assert_eq!(std::fs::read(&level_path).unwrap(), sentinel,
+            "uncertain tick state must not overwrite the on-disk world");
+        assert!(matches!(
+            LocalServerHandle::start(config(world_dir.clone())).await,
+            Err(LocalServerError::WorldAlreadyRunning(_)),
+        ), "stranded ticker owner must retain the OS world lock");
+
+        drop(server);
+        release_local_server_state(&state);
+        drop(state);
+        remove_temp_world_safely(&world_dir);
+    }
+
+    #[tokio::test]
     async fn outer_runner_panic_stays_stranded_and_retains_lock_after_handle_drop() {
         let world_dir = temp_world("outer_runner_panic_stranded");
         let mut server = LocalServerHandle::start(config(world_dir.clone())).await.unwrap();
@@ -1110,9 +1163,12 @@ async fn run_local_server(
     events: mpsc::UnboundedSender<LocalServerEvent>,
     save_failures: Arc<std::sync::atomic::AtomicUsize>,
     panic_injection: Arc<std::sync::atomic::AtomicUsize>,
+    ticker_panic: watch::Sender<bool>,
+    ticker_panic_rx: watch::Receiver<bool>,
 ) -> Result<(), LocalServerError> {
     match std::panic::AssertUnwindSafe(run_local_server_supervisor(
         listener, state, shutdown, commands, events, save_failures, panic_injection,
+        ticker_panic, ticker_panic_rx,
     )).catch_unwind().await {
         Ok(result) => result,
         Err(_) => Err(LocalServerError::Task(
@@ -1129,7 +1185,10 @@ async fn run_local_server_supervisor(
     events: mpsc::UnboundedSender<LocalServerEvent>,
     save_failures: Arc<std::sync::atomic::AtomicUsize>,
     panic_injection: Arc<std::sync::atomic::AtomicUsize>,
+    ticker_panic: watch::Sender<bool>,
+    mut ticker_panic_rx: watch::Receiver<bool>,
 ) -> Result<(), LocalServerError> {
+    let _keep_ticker_panic_sender_alive = &ticker_panic;
     let mut connections = JoinSet::new();
     let mut task_errors = Vec::new();
     let mut ticks = tokio::time::interval_at(
@@ -1139,18 +1198,30 @@ async fn run_local_server_supervisor(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Exactly one shared-world ticker for this local server. Connection
     // handlers only flush per-connection output and never advance world time.
-    let mut world_ticker = tokio::spawn(crate::connection::run_world_ticker(
-        state.clone(),
-        shutdown.subscribe(),
-    ));
+    let ticker_state = state.clone();
+    let ticker_shutdown = shutdown.subscribe();
+    let mut world_ticker = tokio::spawn(async move {
+        tokio::select! {
+            changed = ticker_panic_rx.changed() => {
+                if changed.is_ok() && *ticker_panic_rx.borrow_and_update() {
+                    panic!("injected world ticker panic");
+                }
+            }
+            _ = crate::connection::run_world_ticker(ticker_state, ticker_shutdown) => {}
+        }
+    });
 
     let loop_result = std::panic::AssertUnwindSafe(run_local_accept_tick_loop(
         &listener, &state, &shutdown, &mut commands, &mut connections, &mut task_errors,
-        &mut ticks, &panic_injection,
+        &mut ticks, &panic_injection, &mut world_ticker,
     )).catch_unwind().await;
-    if loop_result.is_err() {
-        task_errors.push("runner event loop panicked; shutdown recovery will continue".into());
-    }
+    let (ticker_joined, observed_ticker_failure) = match loop_result {
+        Ok(result) => result,
+        Err(_) => {
+            task_errors.push("runner event loop panicked; shutdown recovery will continue".into());
+            (false, None)
+        }
+    };
 
     // Test-only outer-supervisor panic models the boundary where JoinSet
     // ownership is no longer known. The outer catch returns stranded without
@@ -1164,18 +1235,11 @@ async fn run_local_server_supervisor(
     state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
     shutdown.send_replace(true);
     drop(listener);
-    match tokio::time::timeout(Duration::from_secs(60), &mut world_ticker).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => task_errors.push(format!("world ticker task: {error}")),
-        Err(_) => {
-            // A ticker still inside a long synchronous simulation step cannot
-            // be proven quiescent. Save would race it, so retain state/lock and
-            // fail closed instead of aborting mid-step.
-            return Err(LocalServerError::Task(
-                "world ticker did not stop before the shutdown barrier; world lock retained".into(),
-            ));
-        }
-    }
+    let ticker_failure = match observed_ticker_failure {
+        Some(error) => Some(error),
+        None if ticker_joined => None,
+        None => stop_and_join_world_ticker(&mut world_ticker).await.err(),
+    };
 
     let graceful_joined = tokio::time::timeout(
         Duration::from_secs(10), join_local_connections(&mut connections, &mut task_errors),
@@ -1192,6 +1256,12 @@ async fn run_local_server_supervisor(
                 "runner stranded: connection tasks did not join after shutdown/abort; world lock retained".into(),
             ));
         }
+    }
+
+    if let Some(error) = ticker_failure {
+        return Err(LocalServerError::Task(format!(
+            "runner stranded: world ticker did not complete a verified shutdown boundary ({error}); connections were joined, final save was skipped, world lock retained",
+        )));
     }
 
     let mut attempt = 1u64;
@@ -1261,9 +1331,19 @@ async fn run_local_accept_tick_loop(
     task_errors: &mut Vec<String>,
     ticks: &mut tokio::time::Interval,
     panic_injection: &std::sync::atomic::AtomicUsize,
-) {
+    world_ticker: &mut JoinHandle<()>,
+) -> (bool, Option<String>) {
     loop {
         tokio::select! {
+            biased;
+            result = &mut *world_ticker => {
+                let expected_stop = state.stop_requested.load(std::sync::atomic::Ordering::SeqCst);
+                let failure = classify_ticker_completion(result, expected_stop);
+                state.begin_draining();
+                state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                shutdown.send_replace(true);
+                break (true, failure);
+            }
             command = commands.recv() => {
                 if panic_injection.compare_exchange(1, 0, std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst).is_ok() {
@@ -1273,7 +1353,7 @@ async fn run_local_accept_tick_loop(
                     Some(LocalServerCommand::BeginShutdown) | None => {
                         state.begin_draining();
                         shutdown.send_replace(true);
-                        break;
+                        break (false, None);
                     }
                     Some(LocalServerCommand::RetrySave | LocalServerCommand::ForceStop) => {}
                 }
@@ -1297,7 +1377,7 @@ async fn run_local_accept_tick_loop(
                 Err(error) => {
                     task_errors.push(format!("accept: {error}"));
                     state.begin_draining();
-                    break;
+                    break (false, None);
                 }
             },
             joined = connections.join_next(), if !connections.is_empty() => {
@@ -1309,10 +1389,41 @@ async fn run_local_accept_tick_loop(
                 if state.stop_requested.load(std::sync::atomic::Ordering::SeqCst) {
                     state.begin_draining();
                     shutdown.send_replace(true);
-                    break;
+                    break (false, None);
                 }
                 // The shared world ticker owns simulation; this loop only
                 // checks the stop barrier and accepts connections.
+            }
+        }
+    }
+}
+
+fn classify_ticker_completion(
+    result: Result<(), tokio::task::JoinError>,
+    expected_stop: bool,
+) -> Option<String> {
+    match result {
+        Ok(()) if expected_stop => None,
+        Ok(()) => Some("ticker exited while the local server was accepting requests".into()),
+        Err(error) => Some(format!("ticker task ended unexpectedly: {error}")),
+    }
+}
+
+/// Wait for a graceful ticker stop. If it exceeds the grace period, request
+/// cancellation and require a second, explicit JoinHandle completion before
+/// the final-save barrier. The ticker performs no await while it owns the
+/// std world mutex, so confirmed cancellation is between complete ticks.
+async fn stop_and_join_world_ticker(ticker: &mut JoinHandle<()>) -> Result<(), String> {
+    match tokio::time::timeout(Duration::from_secs(5), &mut *ticker).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("ticker task ended unexpectedly: {error}")),
+        Err(_) => {
+            ticker.abort();
+            match tokio::time::timeout(Duration::from_secs(5), &mut *ticker).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) if error.is_cancelled() => Ok(()),
+                Ok(Err(error)) => Err(format!("ticker failed while stopping: {error}")),
+                Err(_) => Err("ticker abort was requested but task termination was not confirmed".into()),
             }
         }
     }

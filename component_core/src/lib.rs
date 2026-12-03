@@ -12,10 +12,13 @@ pub mod identifier;
 pub mod registry_context;
 pub mod persistent;
 pub mod voxel;
+pub mod sturdy_faces;
 pub mod login_crypto;
 pub mod minecraft_math;
 mod consumable;
 pub use consumable::{ConsumeEffect, ConsumeEffectInstance, MobEffectHolderSet, NativeConsumable as Consumable, SoundEventData, SoundEventHolder};
+pub mod weapon_components;
+pub use weapon_components::{AttackRange, PiercingWeapon};
 pub use checked_output::{encoded_stack_len, write_nbt_checked, write_nbt_file_checked,
     write_named_nbt_file_checked, write_stack_checked, CheckedWireStack};
 use component_ids::*;
@@ -91,6 +94,8 @@ pub enum Value {
     UseRemainder(ItemStackTemplate),
     /// `UseCooldown`: `(cooldown_group, seconds as IEEE-754 bits)`.
     UseCooldown(Option<String>, u32),
+    PiercingWeapon(PiercingWeapon),
+    AttackRange(AttackRange),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,7 +225,7 @@ impl<'a> Cursor<'a> {
     pub fn i16(&mut self) -> Result<i16, Error> { Ok(i16::from_be_bytes(self.take(2)?.try_into().unwrap())) }
     fn u16(&mut self) -> Result<u16, Error> { Ok(u16::from_be_bytes(self.take(2)?.try_into().unwrap())) }
     fn i32(&mut self) -> Result<i32, Error> { Ok(i32::from_be_bytes(self.take(4)?.try_into().unwrap())) }
-    fn f32(&mut self) -> Result<f32, Error> { Ok(f32::from_be_bytes(self.take(4)?.try_into().unwrap())) }
+    pub(crate) fn f32(&mut self) -> Result<f32, Error> { Ok(f32::from_be_bytes(self.take(4)?.try_into().unwrap())) }
     fn u8(&mut self) -> Result<u8, Error> { Ok(self.take(1)?[0]) }
     fn i64(&mut self) -> Result<i64, Error> { Ok(i64::from_be_bytes(self.take(8)?.try_into().unwrap())) }
     fn length(&mut self, width: usize) -> Result<usize, Error> {
@@ -352,6 +357,12 @@ impl<'a> Cursor<'a> {
                     };
                     Value::UseCooldown(group, seconds.to_bits())
                 }
+                PIERCING_WEAPON => {
+                    let (value, consumed) = PiercingWeapon::decode_wire_prefix(&self.buf[self.pos..])?;
+                    self.pos = self.pos.checked_add(consumed).ok_or(Error::Limit)?;
+                    Value::PiercingWeapon(value)
+                }
+                ATTACK_RANGE => Value::AttackRange(AttackRange::decode_wire(self)?),
                 POTION_DURATION_SCALE => Value::Float(FloatBits::from_bits(self.f32()?.to_bits())),
                 LORE => { let n = self.varint()?; if n > 256 || n as usize > self.remaining() { return Err(Error::Limit); }
                     let mut lines = Vec::new(); for _ in 0..n { lines.push(self.nbt()?); } Value::Lore(lines) },
@@ -544,6 +555,8 @@ pub fn write_patch(out: &mut Vec<u8>, patch: &Patch) {
                     out.extend(group.as_bytes());
                 }
             },
+            Value::PiercingWeapon(value) => value.write_wire(out),
+            Value::AttackRange(value) => value.encode_wire(out),
             Value::Firework(firework) => {
                 varint(out, firework.shape);
                 for colors in [&firework.colors, &firework.fade_colors] {

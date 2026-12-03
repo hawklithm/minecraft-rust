@@ -1,4 +1,4 @@
-//! Persistent-codec semantic hashes for the thirteen modeled component types.
+//! Persistent-codec semantic hashes for the modeled component types.
 //! Registry IDs require the connection's actual name context. Structured text
 //! beyond the supported literal/style schema fails explicitly.
 use crate::{component_ids::*, hash_ops as ops, EffectDetails, Error, Tag, Value, MAX_NBT_DEPTH};
@@ -115,6 +115,23 @@ pub(crate) fn hash_at(component: u32, value: &Value, context: &impl RegistryName
             // including holder names and dispatched effects, participates.
             ops::nbt(&value.encode_persistent(context)?)
         }
+        (PIERCING_WEAPON, Value::PiercingWeapon(value)) => {
+            // The codec uses BOOL fields. HashOps sees booleans as booleans,
+            // while the persistent NBT projection stores them as BYTE tags.
+            // Hash the component codec's semantic map rather than re-hashing
+            // that lossy persistent representation.
+            let mut fields = Vec::new();
+            if !value.deals_knockback { fields.push(field("deals_knockback", ops::boolean(false))); }
+            if value.dismounts { fields.push(field("dismounts", ops::boolean(true))); }
+            if let Some(sound) = &value.sound {
+                fields.push(field("sound", ops::nbt(&crate::consumable::sound_holder_to_tag(sound, context)?)?));
+            }
+            if let Some(sound) = &value.hit_sound {
+                fields.push(field("hit_sound", ops::nbt(&crate::consumable::sound_holder_to_tag(sound, context)?)?));
+            }
+            Ok(ops::map(&fields))
+        }
+        (ATTACK_RANGE, Value::AttackRange(value)) => ops::nbt(&value.encode_persistent()?),
         (USE_REMAINDER, Value::UseRemainder(template)) => {
             // Native `HashedPatchMap` invokes the component codec under
             // `HashOps.CRC32C_INSTANCE`; UseRemainder's codec xmaps directly
@@ -193,7 +210,7 @@ pub(crate) fn hash_at(component: u32, value: &Value, context: &impl RegistryName
             if value.twinkle { fields.push(field("has_twinkle", ops::boolean(true))); }
             Ok(ops::map(&fields))
         }
-        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | PIERCING_WEAPON | ATTACK_RANGE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
         _ => Err(Error::Unsupported(component)),
     }
 }

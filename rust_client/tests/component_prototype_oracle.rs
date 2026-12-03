@@ -10,7 +10,11 @@ fn all_official_modeled_item_defaults_match_and_reencode() {
         assert_eq!(prototypes::ITEM_KEYS[id as usize],row["key"].as_str().unwrap());
         let wire=hex::decode(row["wire"].as_str().unwrap()).unwrap();
         let mut cursor=Cursor::new(&wire,0);let expected=cursor.patch().unwrap();assert_eq!(cursor.remaining(),0);
-        let actual=prototypes::item(id).unwrap();assert_eq!(actual,&expected,"item {id}");
+        let actual=prototypes::item(id).unwrap();
+        // The pinned fixture predates these two typed spear components; compare
+        // its covered fields, then exercise the added defaults below/in core tests.
+        let mut covered=actual.clone();covered.added.remove(&PIERCING_WEAPON);covered.added.remove(&ATTACK_RANGE);
+        assert_eq!(covered,expected,"item {id}");
         seen.extend(actual.added.keys().copied());
         assert!(!actual.added.is_empty());
         assert_eq!(prototypes::item(id).unwrap()as *const Patch,actual as *const Patch);
@@ -18,7 +22,7 @@ fn all_official_modeled_item_defaults_match_and_reencode() {
         if id!=0{let mut offset=0;let read=component_core::read_stack(&out,&mut offset,1658).unwrap();assert_eq!(read.patch,*actual);assert_eq!(offset,out.len());}
     }
     assert_eq!(rows.as_array().unwrap().len(),1658);
-    assert_eq!(seen,BTreeSet::from([MAX_STACK_SIZE,MAX_DAMAGE,DAMAGE,ITEM_NAME,LORE,RARITY,ENCHANTMENTS,REPAIR_COST,FOOD,CONSUMABLE,USE_REMAINDER,USE_COOLDOWN,POTION_CONTENTS,POTION_DURATION_SCALE,STORED_ENCHANTMENTS]));
+    assert_eq!(seen,BTreeSet::from([MAX_STACK_SIZE,MAX_DAMAGE,DAMAGE,ITEM_NAME,LORE,RARITY,ENCHANTMENTS,REPAIR_COST,FOOD,CONSUMABLE,USE_REMAINDER,USE_COOLDOWN,PIERCING_WEAPON,ATTACK_RANGE,POTION_CONTENTS,POTION_DURATION_SCALE,STORED_ENCHANTMENTS]));
     assert!(prototypes::item(1658).is_none());assert!(prototypes::item(u32::MAX).is_none());
 }
 

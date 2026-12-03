@@ -1,7 +1,7 @@
-//! Bounded persistent codecs for the modeled thirteen component types.
+//! Bounded persistent codecs for the modeled component types.
 //! Registry names belong to the negotiated connection/world, never a global table.
 use crate::value_hash::{self, ReferenceRegistry, RegistryNames};
-use crate::{component_ids::*, Consumable, EffectDetails, Error, FoodProperties, Patch, PotionContents, Tag, Value};
+use crate::{component_ids::*, AttackRange, Consumable, EffectDetails, Error, FoodProperties, Patch, PiercingWeapon, PotionContents, Tag, Value};
 use std::collections::{BTreeMap, BTreeSet};
 mod types {
     include!("persistent_types.rs");
@@ -71,6 +71,8 @@ fn modeled(id: u32) -> bool {
         | INTANGIBLE_PROJECTILE
         | FOOD
         | CONSUMABLE
+            | PIERCING_WEAPON
+            | ATTACK_RANGE
             | USE_REMAINDER
             | USE_COOLDOWN
             | CUSTOM_NAME
@@ -412,6 +414,8 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames, depth: usi
         }
         Value::Unit => Tag::Compound(object()),
         Value::Consumable(c) => c.encode_persistent(context)?,
+        Value::PiercingWeapon(value) => value.encode_persistent(context)?,
+        Value::AttackRange(value) => value.encode_persistent()?,
         Value::Food(food) => {
             let mut map = object();
             map.insert(key("nutrition"), Tag::Int(food.nutrition));
@@ -494,6 +498,8 @@ fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds, depth: usize) ->
             Value::Unit
         }
         CONSUMABLE => Value::Consumable(Consumable::decode_persistent(tag, context)?),
+        PIERCING_WEAPON => Value::PiercingWeapon(PiercingWeapon::decode_persistent(tag, context)?),
+        ATTACK_RANGE => Value::AttackRange(AttackRange::decode_persistent(tag)?),
         USE_REMAINDER => Value::UseRemainder(decode_template_tag(tag, context, depth + 1)?),
         USE_COOLDOWN => {
             // UseCooldown.CODEC: `seconds` is POSITIVE_FLOAT and `cooldown_group`

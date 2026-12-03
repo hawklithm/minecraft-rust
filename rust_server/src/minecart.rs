@@ -416,13 +416,13 @@ impl BlockWorld {
             for by in min_y..=max_y {
                 for bz in min_z..=max_z {
                     let pos = (bx, by, bz);
-                    let Some(state) = self.fluid_state(pos) else { continue };
+                    let Some(state) = self.fluid_occupancy_state(pos) else { continue };
                     if state.kind != crate::fluids::FluidKind::Water {
                         continue;
                     }
                     let mut height = state.own_height() as f64;
                     if self
-                        .fluid_state((bx, by + 1, bz))
+                        .fluid_occupancy_state((bx, by + 1, bz))
                         .map(|above| above.kind == state.kind)
                         .unwrap_or(false)
                     {
@@ -931,6 +931,35 @@ mod tests {
             "wet={wet_speed}, dry={dry_speed}, expected={}",
             dry_speed * 0.95
         );
+    }
+
+    #[test]
+    fn waterlogged_stairs_count_as_water_for_cart_aabb_without_becoming_fluid_blocks() {
+        let mut dry = flat_rails(8..=14, 62, 8);
+        let mut wet = flat_rails(8..=14, 62, 8);
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+        dry.set_block((8, 62, 9), stairs);
+        assert!(wet.set_block_with_props((8, 62, 9), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+        ]));
+        let dry_state = dry.state_at((8, 62, 9));
+        let wet_state = wet.state_at((8, 62, 9));
+
+        assert_eq!(dry.fluid_occupancy_state((8, 62, 9)), None);
+        assert_eq!(wet.fluid_occupancy_state((8, 62, 9)), Some(crate::fluid_dynamics::FluidState::source(crate::fluids::FluidKind::Water)));
+        assert_eq!(dry.fluid_kind_at((8, 62, 9)), None);
+        assert_eq!(wet.fluid_kind_at((8, 62, 9)), None,
+            "fluid scheduler consumers keep waterlogged solids separate");
+        assert!(dry.fluid_state((8, 62, 9)).is_none());
+        assert!(wet.fluid_state((8, 62, 9)).is_none(), "waterlogged solid must stay outside fluid tick cells");
+        assert!(!dry.minecart_in_water(8.5, 62.1, 8.9));
+        assert!(wet.minecart_in_water(8.5, 62.1, 8.9));
+
+        dry.tick_fluids();
+        wet.tick_fluids();
+        assert_eq!(dry.state_at((8, 62, 9)), dry_state);
+        assert_eq!(wet.state_at((8, 62, 9)), wet_state);
+        assert_eq!(crate::state_props::state_value(wet.state_at((8, 62, 9)), "waterlogged"), Some("true"));
     }
 
     fn slope_world() -> BlockWorld {

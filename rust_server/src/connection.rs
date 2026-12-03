@@ -46,6 +46,135 @@ fn e153_slow_duration(elapsed: std::time::Duration) -> bool {
     elapsed >= std::time::Duration::from_millis(250)
 }
 
+/// Movement classification currently has no authoritative player pose.
+/// Airborne body-water samples are ambiguous between swimming and falling, so
+/// skip their water-dependent accounting until a swim pose is modeled.
+fn movement_kind_for_water_sample(
+    sample: Option<crate::block_interaction::PlayerWaterSample>,
+    on_ground: bool,
+    sprinting: bool,
+    is_passenger: bool,
+    sleeping: bool,
+    shift_key_down: bool,
+) -> Option<crate::food::MovementKind> {
+    // Native ServerPlayer#checkMovementStatistics returns for passengers.
+    // Sleeping players also skip movement statistics. Shift is only an input
+    // bit here, not a resolved pose; do not apply the standing box while
+    // crouch may be active.
+    if is_passenger || sleeping || shift_key_down {
+        return None;
+    }
+    let sample = sample?;
+    if sample.body_in_water && !on_ground {
+        return None;
+    }
+    Some(if sample.eye_in_water {
+        crate::food::MovementKind::UnderWater
+    } else if sample.body_in_water {
+        crate::food::MovementKind::InWater
+    } else if !on_ground {
+        crate::food::MovementKind::Airborne
+    } else if sprinting {
+        crate::food::MovementKind::Sprinting
+    } else {
+        crate::food::MovementKind::Walking
+    })
+}
+
+fn movement_kind_for_player_tracker(
+    tracker: crate::block_interaction::PlayerWaterTracker,
+    on_ground: bool,
+    sprinting: bool,
+    is_passenger: bool,
+    sleeping: bool,
+    shift_key_down: bool,
+) -> Option<crate::food::MovementKind> {
+    let sample = match (tracker.pose, tracker.knowledge) {
+        (crate::block_interaction::PlayerPoseKnowledge::Standing,
+         crate::block_interaction::PlayerWaterKnowledge::Known(sample)) => Some(sample),
+        _ => None,
+    };
+    movement_kind_for_water_sample(sample, on_ground, sprinting, is_passenger, sleeping, shift_key_down)
+}
+
+#[cfg(test)]
+mod player_water_movement_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_water_sample_skips_movement_exhaustion_classification() {
+        assert_eq!(movement_kind_for_water_sample(None, false, true, false, false, false), None);
+        assert_eq!(movement_kind_for_water_sample(None, true, false, false, false, false), None);
+    }
+
+    #[test]
+    fn only_known_grounded_water_samples_are_classified() {
+        let sample = crate::block_interaction::PlayerWaterSample {
+            body_in_water: true,
+            eye_in_water: false,
+        };
+        assert_eq!(movement_kind_for_water_sample(Some(sample), false, false, false, false, false), None,
+            "airborne body-water does not prove the vanilla swimming pose");
+        assert_eq!(movement_kind_for_water_sample(Some(sample), true, false, false, false, false),
+            Some(crate::food::MovementKind::InWater));
+        assert_eq!(movement_kind_for_water_sample(Some(sample), true, false, true, false, false), None,
+            "native movement statistics skip passengers");
+        assert_eq!(movement_kind_for_water_sample(Some(sample), true, false, false, false, true), None,
+            "held shift leaves the resolved player pose unknown");
+        assert_eq!(movement_kind_for_water_sample(Some(sample), true, false, false, true, false), None,
+            "native sleeping movement skips statistics");
+    }
+
+    #[test]
+    fn accepted_movement_uses_the_previous_tick_tracker_snapshot() {
+        let tracker = crate::block_interaction::PlayerWaterTracker {
+            knowledge: crate::block_interaction::PlayerWaterKnowledge::Known(
+                crate::block_interaction::PlayerWaterSample { body_in_water: true, eye_in_water: false },
+            ),
+            pose: crate::block_interaction::PlayerPoseKnowledge::Standing,
+            sampled_game_time: Some(12),
+        };
+        // The movement handler passes its snapshot captured before applying p;
+        // the classifier has no candidate-position parameter to re-sample.
+        let kind = movement_kind_for_player_tracker(tracker, true, false, false, false, false);
+        assert_eq!(kind, Some(crate::food::MovementKind::InWater));
+        assert_eq!(tracker.sampled_game_time, Some(12));
+        assert_eq!(movement_kind_for_player_tracker(crate::block_interaction::PlayerWaterTracker {
+            knowledge: crate::block_interaction::PlayerWaterKnowledge::Unknown,
+            pose: crate::block_interaction::PlayerPoseKnowledge::Standing,
+            sampled_game_time: Some(13),
+        }, true, false, false, false, false), None,
+            "Unknown suppresses movement accounting, not accepted position application");
+    }
+}
+
+/// Packet-level `SB_ATTACK` preflight used directly by the connection handler.
+/// 26.3 returns for an effective `PIERCING_WEAPON` before `Player#attack`; the
+/// server keeps that stack out of ordinary damage until the complete STAB path
+/// is modeled. The Rust handler currently has no native target/range admission
+/// stage, so this only preserves the no-side-effect return after a target ID is
+/// present; it does not claim to implement that admission check.
+fn sb_attack_piercing_gate(
+    world: &crate::block_interaction::BlockWorld,
+    player_key: u64,
+    payload: &[u8],
+) -> (Option<u32>, bool) {
+    let target = if payload.is_empty() {
+        None
+    } else {
+        let mut offset = 0;
+        Some(crate::protocol::read_varint(payload, &mut offset))
+    };
+    let piercing = target.is_some()
+        && world.inventories.get(&player_key).is_some_and(|inventory| {
+            matches!(
+                inventory.held().effective_value(component_core::component_ids::PIERCING_WEAPON),
+                Some(component_core::Value::PiercingWeapon(_))
+            )
+        });
+    (target, piercing)
+}
+
 #[cfg(test)]
 mod e153_timing_diagnostic_tests {
     #[test]
@@ -1935,6 +2064,42 @@ async fn login_stage(conn: &mut GameConnection, state: Arc<ServerState>) -> Resu
     result
 }
 
+/// Consume the one-byte 26.3 `Input` flags from SB_PLAYER_INPUT. The shift bit
+/// is retained as input state for every player; it is not itself a pose update.
+fn handle_player_input_payload(
+    world: &mut crate::block_interaction::BlockWorld,
+    player_key: u64,
+    payload: &[u8],
+    client_loaded: bool,
+) -> Result<(), std::io::Error> {
+    if payload.len() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid SB_PLAYER_INPUT payload length",
+        ));
+    }
+    let shift = payload[0] & 0x20 != 0;
+    if client_loaded {
+        world.set_player_shift_key_down(player_key, shift);
+    }
+    if shift {
+        if let Some(cart) = world.cart_ridden_by(player_key) {
+            world.dismount_minecart(cart, player_key);
+            if let Some(pos) = world.minecart_pos(cart) {
+                world.set_player_pos(player_key, pos);
+                let pkt = crate::game_packets_extra::encode_set_passengers(cart, &[]);
+                world.broadcast_entity(
+                    crate::game_packets_data::CB_SET_PASSENGERS,
+                    pkt,
+                    pos,
+                    entity_range(crate::minecart::minecart_entity_type_id()),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// ServerConfigurationPacketListenerImpl.startConfiguration (L65-78) approximation.
 async fn configuration_stage(
     conn: &mut GameConnection,
@@ -2257,7 +2422,7 @@ async fn configuration_stage(
             // Drain the unique ticker's ordered broadcast log every loop
             // iteration so a burst of step packets does not wait for the next
             // 50 ms connection flush and never accumulates on idle worlds.
-            flush_world_broadcasts(conn, &state, player_key).await;
+            flush_world_broadcasts(conn, &state, player_key).await?;
         }
         // wait for a client packet with a short timeout to keep the tick loop
         // advancing even when the client is idle.
@@ -2843,45 +3008,22 @@ async fn configuration_stage(
                         let previous = player.reported.unwrap_or_else(|| p.clone());
                         let (dx, dy, dz) =
                             (p.x - previous.x, p.y - previous.y, p.z - previous.z);
-                        // `ServerPlayer#checkMovementStatistics`: classify the move and
-                        // apply the matching coefficient.  Previously only the sprinting
-                        // branch existed, so swimming cost nothing at all.
-                        let feet = (
-                            p.x.floor() as i32,
-                            p.y.floor() as i32,
-                            p.z.floor() as i32,
-                        );
-                        let in_water = world
-                            .fluid_kind_at(feet)
-                            .map(|k| k == crate::fluids::FluidKind::Water)
-                            .unwrap_or(false);
-                        let eye = (
-                            feet.0,
-                            (p.y + 1.62).floor() as i32,
-                            feet.2,
-                        );
-                        let eye_in_water = world
-                            .fluid_kind_at(eye)
-                            .map(|k| k == crate::fluids::FluidKind::Water)
-                            .unwrap_or(false);
-                        let kind = if in_water && !on_ground {
-                            // `isSwimming()`: in water and moving without support.
-                            crate::food::MovementKind::Swimming
-                        } else if eye_in_water {
-                            crate::food::MovementKind::UnderWater
-                        } else if in_water {
-                            crate::food::MovementKind::InWater
-                        } else if !on_ground {
-                            crate::food::MovementKind::Airborne
-                        } else if player.sprinting {
-                            crate::food::MovementKind::Sprinting
-                        } else {
-                            crate::food::MovementKind::Walking
-                        };
-                        let exhaustion =
-                            crate::food::movement_exhaustion(kind, dx, dy, dz);
-                        if exhaustion > 0.0 {
-                            world.cause_exhaustion(player_key, exhaustion);
+                        // Apply only movement branches whose pose/fluid sample is known;
+                        // airborne body-water is skipped until swimming pose is modeled.
+                        let is_passenger = world.cart_ridden_by(player_key).is_some();
+                        let sleeping = world.sleeping_pos.contains_key(&player_key);
+                        let shift_key_down = world.player_shift_key_down(player_key);
+                        // Native reads the snapshot last refreshed by
+                        // Entity.baseTick; it does not sample this packet's
+                        // candidate position inside checkMovementStatistics.
+                        let tracker = world.player_water_tracker(player_key);
+                        if let Some(kind) = movement_kind_for_player_tracker(
+                            tracker, on_ground, player.sprinting, is_passenger, sleeping, shift_key_down,
+                        ) {
+                            let exhaustion = crate::food::movement_exhaustion(kind, dx, dy, dz);
+                            if exhaustion > 0.0 {
+                                world.cause_exhaustion(player_key, exhaustion);
+                            }
                         }
                         player.report(p.clone(), on_ground);
                         let previous_pos = world.players.get(&player_key).copied();
@@ -3202,12 +3344,15 @@ async fn configuration_stage(
             // `interact`(SB 23) 只剩右键交互语义。
             Ok(Ok(Some((SB_ATTACK, payload)))) if game_entered => {
                 let Some(player_entity_id) = player_entity_id else { continue };
-                let mut off = 0usize;
-                let target = if payload.is_empty() {
-                    None
-                } else {
-                    Some(crate::protocol::read_varint(&payload, &mut off))
+                let (target, piercing_attack) = {
+                    let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    sb_attack_piercing_gate(&w, player_key, &payload)
                 };
+                if piercing_attack {
+                    // The pinned listener returns here: do not destroy a
+                    // minecart, reset attack strength, hurt a mob, or swing.
+                    continue;
+                }
                 if let Some(target) = target {
                     // E151: 攻击矿车 → 破坏 + 掉落 minecart 物品（CB 73 + CB 1 + CB 101）。
                     let cart_pos = {
@@ -3883,30 +4028,17 @@ async fn configuration_stage(
                     sync_menu(conn, &state, player_key).await;
                 }
             }
-            // E151: serverbound `player_input` (SB 43) = `[u8 flags]`；
-            // `shift`(0x20) 按下时下车（vanilla `handlePlayerInput`）。
+            // Serverbound `player_input` (SB 43) is the 26.3 one-byte Input
+            // flags record; retain shift presses and releases independently
+            // of the existing minecart stopRiding behavior.
             Ok(Ok(Some((SB_PLAYER_INPUT, payload)))) if game_entered => {
-                let shift = payload.first().map(|f| f & 0x20 != 0).unwrap_or(false);
-                if shift {
-                    let cart = {
-                        let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        w.cart_ridden_by(player_key)
-                    };
-                    if let Some(cart) = cart {
-                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        w.dismount_minecart(cart, player_key);
-                        if let Some(pos) = w.minecart_pos(cart) {
-                            w.set_player_pos(player_key, pos);
-                            let pkt = crate::game_packets_extra::encode_set_passengers(cart, &[]);
-                            w.broadcast_entity(
-                                crate::game_packets_data::CB_SET_PASSENGERS,
-                                pkt,
-                                pos,
-                                entity_range(crate::minecart::minecart_entity_type_id()),
-                            );
-                        }
-                    }
-                }
+                let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                handle_player_input_payload(
+                    &mut world,
+                    player_key,
+                    &payload,
+                    movement_session.has_client_loaded(),
+                )?;
             }
             // E77: serverbound `player_command` (SB 37) =
             // `[varint entityId][varint Action][varint data]`。
@@ -3954,6 +4086,15 @@ async fn configuration_stage(
                         1 => player.sprinting = true,
                         2 => player.sprinting = false,
                         _ => {}
+                    }
+                    if action == 1 || action == 2 {
+                        state.world.lock().unwrap_or_else(|e| e.into_inner())
+                            .set_player_sprinting(player_key, action == 1);
+                    } else if action == 6 {
+                        // START_FALL_FLYING changes dimensions; no collider/pose
+                        // resolver exists yet, so keep fluid classification Unknown.
+                        state.world.lock().unwrap_or_else(|e| e.into_inner())
+                            .mark_player_pose_unknown(player_key);
                     }
                 }
             }
@@ -5040,6 +5181,74 @@ mod player_teleport_intent_tests {
     }
 }
 
+#[cfg(test)]
+mod piercing_sb_attack_gate_tests {
+    use super::sb_attack_piercing_gate;
+    use crate::block_interaction::BlockWorld;
+    use crate::inventory::{PlayerInventory, Stack};
+    use component_core::{component_ids::PIERCING_WEAPON, Patch, Value};
+
+    fn packet_target(id: u32) -> Vec<u8> {
+        let mut payload = Vec::new();
+        crate::protocol::write_varint(&mut payload, id);
+        payload
+    }
+
+    #[test]
+    fn sb_attack_packet_preflight_gates_all_spears_and_leaves_regular_items_on_existing_path() {
+        let player_key = 0x55;
+        let payload = packet_target(77);
+        let mut world = BlockWorld::new(1);
+        let mut inventory = PlayerInventory::new();
+        for item in 1447..=1453 {
+            inventory.set_slot(0, Stack::of(item, 1));
+            world.inventories.insert(player_key, inventory.clone());
+            assert_eq!(
+                sb_attack_piercing_gate(&world, player_key, &payload),
+                (Some(77), true),
+                "native spear item {item} must short-circuit ordinary SB_ATTACK damage"
+            );
+        }
+
+        inventory.set_slot(0, Stack::of(1, 1));
+        world.inventories.insert(player_key, inventory);
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &payload), (Some(77), false));
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &[]), (None, false));
+    }
+
+    #[test]
+    fn sb_attack_gate_uses_effective_component_override_and_removal() {
+        let player_key = 0x55;
+        let payload = packet_target(77);
+        let item = 1450;
+        let native = component_core::prototypes::item(item)
+            .and_then(|patch| patch.added_value(PIERCING_WEAPON))
+            .expect("iron spear prototype must define PIERCING_WEAPON");
+        let Value::PiercingWeapon(mut override_value) = native.clone() else {
+            panic!("PIERCING_WEAPON must use its typed value");
+        };
+        // A real per-stack override still follows the native component branch;
+        // detection depends on effective presence, not on the prototype ID.
+        override_value.dismounts = !override_value.dismounts;
+        let mut override_patch = Patch::default();
+        override_patch.set(PIERCING_WEAPON, Value::PiercingWeapon(override_value));
+        let overridden = Stack::with_patch(item, 1, override_patch);
+        let mut world = BlockWorld::new(1);
+        let mut inventory = PlayerInventory::new();
+        inventory.set_slot(0, overridden);
+        world.inventories.insert(player_key, inventory.clone());
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &payload), (Some(77), true));
+
+        // Removing the prototype component restores the ordinary SB_ATTACK path.
+        let mut removal_patch = Patch::default();
+        removal_patch.remove(PIERCING_WEAPON);
+        let removed = Stack::with_patch(item, 1, removal_patch);
+        inventory.set_slot(0, removed);
+        world.inventories.insert(player_key, inventory);
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &payload), (Some(77), false));
+    }
+}
+
 /// E150：`ChunkMap.TrackedEntity.updatePlayers` —— 玩家进入视图时补发
 /// CB 1 + metadata，离开视图时补发 CB 73。
 ///
@@ -5855,19 +6064,18 @@ pub(crate) fn apply_world_simulation_step(
     world: &mut crate::block_interaction::BlockWorld,
     step: &crate::block_interaction::WorldSimulationStep,
 ) {
+    for (pos, _) in &step.fluid_updates {
+        let payload = crate::block_interaction::encode_block_update_state(*pos, world.state_at(*pos));
+        world.broadcast_block(CB_BLOCK_UPDATE, payload, *pos);
+    }
     let entity_started = std::time::Instant::now();
     queue_spawn_outcome(world, &step.spawns);
     queue_ai_outcome(world, &step.ai);
     queue_projectile_outcome(world, &step.projectiles);
     queue_minecart_outcome(world, &step.minecarts);
     world.sim_phase_timings.entity_packet_us = world
-        .sim_phase_timings
-        .entity_packet_us
+        .sim_phase_timings.entity_packet_us
         .saturating_add(entity_started.elapsed().as_micros() as u64);
-    for (pos, _) in &step.fluid_updates {
-        let payload = crate::block_interaction::encode_block_update_state(*pos, world.state_at(*pos));
-        world.broadcast_block(CB_BLOCK_UPDATE, payload, *pos);
-    }
     queue_block_updates(world, &step.redstone.block_updates);
     for (entity_id, dy) in &step.item_moves {
         if (dy * 4096.0).round().abs() < 1.0 {
@@ -5918,8 +6126,7 @@ pub(crate) fn apply_world_simulation_step(
         world.broadcast(CB_LIGHT_UPDATE, payload);
     }
     world.sim_phase_timings.light_us = world
-        .sim_phase_timings
-        .light_us
+        .sim_phase_timings.light_us
         .saturating_add(light_started.elapsed().as_micros() as u64);
     if world.take_player_latency_update_due() {
         let latencies: Vec<([u8; 16], u32)> = world
@@ -6049,19 +6256,21 @@ pub async fn run_world_ticker(
 }
 
 /// Deliver the unique ticker's ordered world broadcast log to one connection.
-/// The write happens outside the world lock; a slow client only delays its own
-/// cursor, never the shared simulation.
+/// The write happens outside the world lock. A failed or stalled write ends the
+/// connection because its broadcast cursor has already advanced.
 async fn flush_world_broadcasts(
     conn: &mut GameConnection,
     state: &Arc<ServerState>,
     player_key: u64,
-) {
+) -> std::io::Result<()> {
     let started = std::time::Instant::now();
     let world_packets = {
         let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
-        world.take_broadcast(player_key)
+        world.take_broadcast_checked(player_key).map_err(|_| std::io::Error::new(
+            std::io::ErrorKind::Other, "world broadcast backlog exceeded"))?
     };
     let packet_count = world_packets.len();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     for (packet_id, payload) in world_packets {
         let is_remove = packet_id == CB_REMOVE_ENTITIES;
         let ids = if is_remove {
@@ -6078,7 +6287,11 @@ async fn flush_world_broadcasts(
         } else {
             Vec::new()
         };
-        let delivered = conn.write_packet_plain(packet_id, &payload).await.is_ok();
+        let result = tokio::time::timeout_at(
+            deadline,
+            conn.write_packet_plain(packet_id, &payload),
+        ).await.map_err(|_| std::io::Error::new(
+            std::io::ErrorKind::TimedOut, "world broadcast write timed out"))?;
         if is_remove {
             e153_trace(
                 "remove_delivery",
@@ -6086,19 +6299,16 @@ async fn flush_world_broadcasts(
                     "viewer={} ids={:?} result={}",
                     player_key,
                     ids,
-                    if delivered { "ok" } else { "error" }
+                    if result.is_ok() { "ok" } else { "error" }
                 ),
             );
         }
+        result?;
     }
     if std::env::var_os("MC_TICK_TRACE").is_some() && e153_slow_duration(started.elapsed()) {
-        eprintln!(
-            "[conn-flush] player={} packets={} elapsed_us={}",
-            player_key,
-            packet_count,
-            started.elapsed().as_micros(),
-        );
+        eprintln!("[conn-flush] player={} packets={} elapsed_us={}", player_key, packet_count, started.elapsed().as_micros());
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6130,6 +6340,8 @@ mod player_projectile_packet_tests {
         world.join_vitals(22);
         world.join_player_entity(11);
         world.join_player_entity(22);
+        world.register_broadcast_listener(11);
+        world.register_broadcast_listener(22);
         let arrow = world.shoot_arrow(Some(11), (0.0, 101.0, 0.5), (0.0, 0.0, 5.0));
         let spawn = world.tick_projectiles();
         queue_projectile_outcome(&mut world, &spawn);
@@ -6217,6 +6429,7 @@ mod player_projectile_packet_tests {
             id: mob_id, entity_type: type_id as u32, category,
             x: 2.0, y: 100.0, z: 0.0, age: 0,
         });
+        world.register_broadcast_listener(1);
         let spectral_item = crate::items::item_registry().id_of("spectral_arrow").unwrap() as u32;
         let arrow = world.shoot_bow_projectile(
             None, (0.0, 101.0, 0.0), (3.0, 0.0, 0.0), false, false,
@@ -6248,6 +6461,7 @@ mod player_projectile_packet_tests {
             id: mob_id, entity_type: type_id as u32, category,
             x: 2.0, y: 100.0, z: 0.0, age: 0,
         });
+        world.register_broadcast_listener(1);
         let mut vitals = crate::vitals::Vitals::default();
         vitals.health = 0.25;
         world.mob_vitals.insert(mob_id, vitals);
@@ -7966,6 +8180,7 @@ mod dispatch_player_command_tests {
             let mut world = state.world.lock().unwrap();
             world.join_inventory(1);
             world.player_names.insert(1, "Viewer".into());
+            world.register_broadcast_listener(1);
         }
 
         for command in ["give stone 7", "say blocked", "whitelist on", "stop"] {
@@ -12061,6 +12276,108 @@ mod r07_chunk_generation_tests {
     }
 
     #[tokio::test]
+    async fn sb43_player_input_retains_shift_press_release_and_minecart_dismount() {
+        let (mut client, mut conn) = socket_pair().await;
+        let key = 7;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.set_player_pos(key, (1.0, 64.0, 1.0));
+
+        // `Input$1` in pinned 26.3 writes one byte: shift=0x20, sprint=0x40.
+        // Go through the production frame reader before the same handler used
+        // by the live SB_PLAYER_INPUT branch.
+        for (flags, expected_shift) in [(0x20, true), (0x40, false)] {
+            let mut frame = Vec::new();
+            crate::protocol::write_varint(&mut frame, 2);
+            crate::protocol::write_varint(&mut frame, SB_PLAYER_INPUT);
+            frame.push(flags);
+            client.write_all(&frame).await.unwrap();
+            let (packet_id, payload) = tokio::time::timeout(
+                std::time::Duration::from_millis(100), conn.read_packet_plain(),
+            ).await.unwrap().unwrap().unwrap();
+            assert_eq!(packet_id, SB_PLAYER_INPUT);
+            handle_player_input_payload(&mut world, key, &payload, true).unwrap();
+            assert_eq!(world.player_shift_key_down(key), expected_shift);
+            assert_eq!(world.cart_ridden_by(key), None, "unmounted input only updates the key state");
+        }
+
+        let cart_id = 900;
+        world.register_broadcast_listener(key);
+        world.minecarts.insert(cart_id, crate::minecart::Cart {
+            id: cart_id,
+            x: 1.0, y: 64.0, z: 1.0,
+            vx: 0.0, vz: 0.0, y_rot: 0.0, x_rot: 0.0, age: 0,
+            rider: Some(key), vy: 0.0, on_ground: true,
+        });
+        for (flags, expected_shift, expected_rider) in [
+            (0x00, false, Some(key)),
+            (0x20, true, None),
+        ] {
+            let mut frame = Vec::new();
+            crate::protocol::write_varint(&mut frame, 2);
+            crate::protocol::write_varint(&mut frame, SB_PLAYER_INPUT);
+            frame.push(flags);
+            client.write_all(&frame).await.unwrap();
+            let (packet_id, payload) = conn.read_packet_plain().await.unwrap().unwrap();
+            assert_eq!(packet_id, SB_PLAYER_INPUT);
+            handle_player_input_payload(&mut world, key, &payload, true).unwrap();
+            assert_eq!(world.player_shift_key_down(key), expected_shift);
+            assert_eq!(world.minecart_rider(cart_id), expected_rider);
+        }
+        assert_eq!(world.players[&key], (1.0, 64.0, 1.0));
+        assert!(world.take_broadcast(key).iter().any(|(packet_id, _)| {
+            *packet_id == crate::game_packets_data::CB_SET_PASSENGERS
+        }), "shift press must preserve the passenger update when dismounting");
+
+        let before = world.player_shift_key_down(key);
+        assert!(handle_player_input_payload(&mut world, key, &[], true).is_err());
+        assert!(handle_player_input_payload(&mut world, key, &[0x20, 0], true).is_err());
+        assert_eq!(world.player_shift_key_down(key), before, "malformed input cannot mutate retained state");
+    }
+
+    #[tokio::test]
+    async fn sb43_shift_state_ignores_press_and_release_until_client_loaded() {
+        let (mut client, mut conn) = socket_pair().await;
+        let key = 8;
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.set_player_shift_key_down(key, true);
+        let cart_id = 901;
+        world.set_player_pos(key, (1.0, 64.0, 1.0));
+        world.minecarts.insert(cart_id, crate::minecart::Cart {
+            id: cart_id,
+            x: 1.0, y: 64.0, z: 1.0,
+            vx: 0.0, vz: 0.0, y_rot: 0.0, x_rot: 0.0, age: 0,
+            rider: Some(key), vy: 0.0, on_ground: true,
+        });
+
+        for flags in [0x00, 0x20] {
+            let mut frame = Vec::new();
+            crate::protocol::write_varint(&mut frame, 2);
+            crate::protocol::write_varint(&mut frame, SB_PLAYER_INPUT);
+            frame.push(flags);
+            client.write_all(&frame).await.unwrap();
+            let (packet_id, payload) = conn.read_packet_plain().await.unwrap().unwrap();
+            assert_eq!(packet_id, SB_PLAYER_INPUT);
+            handle_player_input_payload(&mut world, key, &payload, false).unwrap();
+            assert!(world.player_shift_key_down(key), "unloaded input does not change retained shift state");
+            assert_eq!(world.minecart_rider(cart_id), if flags == 0x00 { Some(key) } else { None },
+                "loaded gating does not alter the prior shift-to-dismount behavior");
+        }
+
+        for (flags, expected) in [(0x00, false), (0x20, true)] {
+            let mut frame = Vec::new();
+            crate::protocol::write_varint(&mut frame, 2);
+            crate::protocol::write_varint(&mut frame, SB_PLAYER_INPUT);
+            frame.push(flags);
+            client.write_all(&frame).await.unwrap();
+            let (packet_id, payload) = conn.read_packet_plain().await.unwrap().unwrap();
+            assert_eq!(packet_id, SB_PLAYER_INPUT);
+            handle_player_input_payload(&mut world, key, &payload, true).unwrap();
+            assert_eq!(world.player_shift_key_down(key), expected,
+                "input updates after the client-loaded gate opens");
+        }
+    }
+
+    #[tokio::test]
     async fn r08_pending_view_prunes_leaving_chunks_before_generation_finishes() {
         let (client, mut conn) = socket_pair().await;
         let state = isolated_state();
@@ -13292,29 +13609,55 @@ mod shutdown_socket_tests {
         world.get_or_generate(0, 0);
         world.register_broadcast_listener(1);
         world.set_player_tracked_chunks(1, &[(0, 0)].into_iter().collect());
-        let pos = (8, 64, 8);
+        let pos = (8, 300, 8); // above the generated surface, away from random-tick fixtures
         let stone = crate::block_states::state_of(crate::worldgen::STONE);
         let dirt = crate::block_states::state_of(crate::worldgen::DIRT);
-        let first = crate::block_interaction::WorldSimulationStep {
-            random_tick_updates: vec![(pos, stone)],
-            ..Default::default()
-        };
-        apply_world_simulation_step(&mut world, &first);
-        let second = crate::block_interaction::WorldSimulationStep {
-            random_tick_updates: vec![(pos, dirt)],
-            ..Default::default()
-        };
-        apply_world_simulation_step(&mut world, &second);
+        world.set_block(pos, crate::worldgen::AIR);
+        let t0 = std::time::Instant::now();
+        world.tick_simulation_at_with(t0, |_, _| {}); // seed the shared tick baseline
+        let batch = world.tick_simulation_at_with(
+            t0 + std::time::Duration::from_millis(100),
+            |world, step| {
+                // The simulation fixture deterministically changes one block
+                // on each logical step. Feed that step through the same
+                // production serializer immediately, before the next fixture
+                // mutation can replace its state.
+                let (block, expected_state) = match step.game_time {
+                    1 => (crate::worldgen::STONE, stone),
+                    2 => (crate::worldgen::DIRT, dirt),
+                    other => panic!("unexpected fixture game time {other}"),
+                };
+                assert!(world.set_block(pos, block));
+                assert_eq!(world.state_at(pos), expected_state);
+                let fixture_outcome = crate::block_interaction::WorldSimulationStep {
+                    // `fluid_updates` serialize `world.state_at(pos)`, making
+                    // the packet reflect this callback's current world state.
+                    fluid_updates: vec![(pos, 0)],
+                    game_time: step.game_time,
+                    ..Default::default()
+                };
+                apply_world_simulation_step(world, &fixture_outcome);
+            },
+        );
+        assert_eq!(batch.steps.len(), 2, "fixture must exercise two logical steps");
         let packets = world.take_broadcast(1);
+        let packed_pos = (((pos.0 as i64) & 0x3ff_ffff) << 38)
+            | (((pos.2 as i64) & 0x3ff_ffff) << 12)
+            | ((pos.1 as i64) & 0xfff);
         let states: Vec<u32> = packets
             .iter()
-            .filter(|(id, _)| *id == CB_BLOCK_UPDATE)
+            .filter(|(id, payload)| {
+                *id == CB_BLOCK_UPDATE
+                    && payload.len() >= 8
+                    && i64::from_be_bytes(payload[..8].try_into().unwrap()) == packed_pos
+            })
             .map(|(_, payload)| {
                 let mut offset = 8; // packed block position
                 p::read_varint(payload, &mut offset)
             })
             .collect();
         assert_eq!(states, vec![stone, dirt], "each step packet must carry its own state");
+        assert_eq!(world.state_at(pos), dirt, "the second fixture step leaves the final state");
     }
 
     #[test]
@@ -13339,6 +13682,57 @@ mod shutdown_socket_tests {
         assert!(victim.iter().any(|(id, _)| *id == CB_TAKE_ITEM_ENTITY));
         assert!(!observer.iter().any(|(id, _)| *id == CB_TAKE_ITEM_ENTITY),
             "pickup animation must not leak to an observer");
+    }
+
+    #[tokio::test]
+    async fn broadcast_write_failure_is_returned_to_end_the_connection() {
+        let storage_root = std::env::temp_dir().join(format!(
+            "re_minecraft_broadcast_write_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&storage_root).unwrap();
+        let state = offline_pipeline_state(&storage_root);
+        let (stream, _peer) = connected_pair().await;
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let mut conn = GameConnection::new_with_shutdown(stream, 0, receiver);
+        {
+            let mut world = state.world.lock().unwrap();
+            world.register_broadcast_listener(1);
+            world.send_to(1, CB_SYSTEM_CHAT, vec![1]);
+        }
+        shutdown.send_replace(true);
+        let error = flush_world_broadcasts(&mut conn, &state, 1).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        drop(state);
+        let _ = std::fs::remove_dir_all(storage_root);
+    }
+
+    #[tokio::test]
+    async fn overflowed_broadcast_listener_fails_before_writing_later_packets() {
+        let storage_root = std::env::temp_dir().join(format!(
+            "re_minecraft_broadcast_overflow_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&storage_root).unwrap();
+        let state = offline_pipeline_state(&storage_root);
+        let (stream, mut peer) = connected_pair().await;
+        let mut conn = GameConnection::new(stream, 0);
+        {
+            let mut world = state.world.lock().unwrap();
+            world.register_broadcast_listener(1);
+            world.send_to(1, CB_SYSTEM_CHAT, vec![0; crate::block_interaction::MAX_BROADCAST_LOG_PAYLOAD_BYTES + 1]);
+            assert!(world.broadcast_listener_overflowed(1));
+        }
+        let error = flush_world_broadcasts(&mut conn, &state, 1).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        let mut byte = [0u8; 1];
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(30), peer.read(&mut byte)).await.is_err(),
+            "an overflowed connection must not continue writing the later stream");
+        drop(conn);
+        drop(state);
+        let _ = std::fs::remove_dir_all(storage_root);
     }
 
     #[test]

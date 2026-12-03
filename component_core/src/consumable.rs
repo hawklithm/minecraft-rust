@@ -301,6 +301,11 @@ fn sound_to_tag(value: &SoundEventHolder, context: &impl RegistryNames) -> Resul
         }
     }
 }
+
+pub(crate) fn sound_holder_to_tag(value: &SoundEventHolder, context: &impl RegistryNames) -> Result<Tag, Error> {
+    validate_sound_holder(value, context)?;
+    sound_to_tag(value, context)
+}
 fn sound_from_tag(tag: &Tag, context: &impl RegistryIds) -> Result<SoundEventHolder, Error> {
     match tag {
         Tag::String(_) => Ok(SoundEventHolder::Reference(resolve(context, ReferenceRegistry::SoundEvent, tag)?)),
@@ -312,6 +317,25 @@ fn sound_from_tag(tag: &Tag, context: &impl RegistryIds) -> Result<SoundEventHol
         }
         _ => Err(Error::Invalid),
     }
+}
+
+pub(crate) fn sound_holder_from_tag(tag: &Tag, context: &impl RegistryIds) -> Result<SoundEventHolder, Error> {
+    let value = sound_from_tag(tag, context)?;
+    validate_sound_holder(&value, context)?;
+    Ok(value)
+}
+
+pub(crate) fn encode_sound_holder_wire(value: &SoundEventHolder) -> Result<Vec<u8>, Error> {
+    validate_sound_wire(value)?;
+    let mut out = Vec::new();
+    write_sound_holder(&mut out, value);
+    Ok(out)
+}
+
+pub(crate) fn decode_sound_holder_wire_prefix(bytes: &[u8]) -> Result<(SoundEventHolder, usize), Error> {
+    let mut input = Reader { bytes, pos: 0 };
+    let holder = input.sound_holder()?;
+    Ok((holder, input.pos))
 }
 fn effect_type_name(type_id: u32, context: &impl RegistryNames) -> Result<&'static str, Error> {
     let name = match type_id {

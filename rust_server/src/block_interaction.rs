@@ -132,6 +132,9 @@
 //!
 //!    random.
 
+#[path = "grass_can_stay_data.rs"]
+mod grass_can_stay_data;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -793,6 +796,18 @@ pub struct BroadcastEntry {
     pub only: Option<u64>,
 }
 
+/// A listener exceeded the shared broadcast log budget. The connection must
+/// close instead of skipping unread packets and continuing its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastReadError {
+    Overflowed,
+}
+
+/// Shared-log limits are payload bytes plus an independent bound on entry
+/// metadata. A listener that blocks either budget is failed closed.
+pub const MAX_BROADCAST_LOG_ENTRIES: usize = 8192;
+pub const MAX_BROADCAST_LOG_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn decode_interact(payload: &[u8]) -> Option<(i32, u32, (f64, f64, f64), bool)> {
     let mut off = 0usize;
     let entity = read_varint(payload, &mut off) as i32;
@@ -1000,6 +1015,16 @@ pub struct BlockWorld {
     /// keyed by connection
 /// id (uuid-derived) so a disconnect drops its entry.
     pub players: std::collections::BTreeMap<u64, (f64, f64, f64)>,
+    /// Last SB_PLAYER_INPUT shift bit for each live player connection. This is
+    /// input state only; it does not by itself establish a resolved entity pose.
+    player_shift_key_down: std::collections::BTreeSet<u64>,
+    /// Pose changes requiring an unavailable collision resolver fail closed.
+    player_pose_unknown: std::collections::BTreeSet<u64>,
+    /// Last fluid interaction state, refreshed only on logical world ticks.
+    player_water_trackers: std::collections::BTreeMap<u64, PlayerWaterTracker>,
+    /// ServerPlayer sprint input, needed only to conservatively detect the
+    /// unsupported swimming pose after a water sample.
+    player_sprinting: std::collections::BTreeSet<u64>,
     /// 原生 `LivingEntity.sleepingPos` / `Player.sleepCounter`（26.3）。
     /// `Some(head_pos)` 即正在睡觉；计数器每 tick +1，封顶 100，
     /// 达到 100 才算 deep sleeper（可跳过夜晚）。
@@ -1290,6 +1315,13 @@ pub struct BlockWorld {
     pub broadcast_log: Vec<crate::block_interaction::BroadcastEntry>,
     /// E145: 每个连接的广播游标（index into `broadcast_log`）。
     pub broadcast_cursors: std::collections::BTreeMap<u64, usize>,
+    /// Payload bytes retained by `broadcast_log`; kept in sync on append,
+    /// prefix trim, idle reclaim, and fail-closed overflow eviction.
+    broadcast_log_payload_bytes: usize,
+    /// Sticky until listener cleanup. A key in this set must never read from
+    /// the log again, even though its cursor was removed to unblock healthy
+    /// listeners and reclaim the prefix.
+    overflowed_broadcast_listeners: std::collections::BTreeSet<u64>,
     /// E156: exact per-connection chunk tracking sets used by both chunk
     /// streaming and entity/block visibility. Reverse index makes a chunk's
     /// watcher set explicit, like `ServerChunkCache` tracking.
@@ -1325,6 +1357,55 @@ pub struct BlockWorld {
     next_container_id: u32,
 }
 
+/// Water interaction state for the currently modeled standing player pose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlayerWaterSample {
+    pub body_in_water: bool,
+    pub eye_in_water: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlayerWaterKnowledge {
+    Known(PlayerWaterSample),
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlayerPoseKnowledge {
+    Standing,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlayerWaterTracker {
+    pub knowledge: PlayerWaterKnowledge,
+    pub pose: PlayerPoseKnowledge,
+    /// `None` is a new Native EntityFluidInteraction with empty trackers.
+    pub sampled_game_time: Option<i64>,
+}
+
+impl PlayerWaterTracker {
+    fn native_empty() -> Self {
+        Self {
+            knowledge: PlayerWaterKnowledge::Known(PlayerWaterSample {
+                body_in_water: false,
+                eye_in_water: false,
+            }),
+            pose: PlayerPoseKnowledge::Standing,
+            sampled_game_time: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayerWaterSampleResult {
+    Known(PlayerWaterSample),
+    /// Native resets its previous trackers before the missing-chunk gate.
+    ResetDry,
+    /// Dynamic support or invalid state can't be assigned a safe water result.
+    Unknown,
+}
+
 impl BlockWorld {
     pub fn min_y(&self) -> i32 { self.worldgen_plan.profile().min_y }
     pub fn max_y(&self) -> i32 { self.min_y() + HEIGHT }
@@ -1357,6 +1438,10 @@ impl BlockWorld {
             mob_death_ticks: std::collections::BTreeMap::new(),
             spawner: crate::mob_spawn::MobSpawner::new(seed),
             players: std::collections::BTreeMap::new(),
+            player_shift_key_down: std::collections::BTreeSet::new(),
+            player_pose_unknown: std::collections::BTreeSet::new(),
+            player_water_trackers: std::collections::BTreeMap::new(),
+            player_sprinting: std::collections::BTreeSet::new(),
             player_entity_ids: std::collections::BTreeMap::new(),
             player_teleport_rng: std::collections::BTreeMap::new(),
             player_teleport_intents: std::collections::BTreeMap::new(),
@@ -1486,6 +1571,8 @@ impl BlockWorld {
             minecarts: std::collections::BTreeMap::new(),
             broadcast_log: Vec::new(),
             broadcast_cursors: std::collections::BTreeMap::new(),
+            broadcast_log_payload_bytes: 0,
+            overflowed_broadcast_listeners: std::collections::BTreeSet::new(),
             player_tracked_chunks: std::collections::BTreeMap::new(),
             chunk_tracking_players: std::collections::BTreeMap::new(),
             minecart_pending_steps: std::collections::BTreeMap::new(),
@@ -1514,12 +1601,21 @@ impl BlockWorld {
         }
         let id = self.take_entity_id();
         self.player_entity_ids.insert(key, id);
+        self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_sprinting.remove(&key);
+        self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         id
     }
 
     /// E153: forget a disconnected player's entity id and remove stale tracking.
     pub fn leave_player_entity(&mut self, key: u64) -> Option<u32> {
-        let id = self.player_entity_ids.remove(&key)?;
+        let id = self.player_entity_ids.remove(&key);
+        self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_water_trackers.remove(&key);
+        self.player_sprinting.remove(&key);
+        let id = id?;
         self.player_latency_ms.remove(&key);
         self.entity_seen_by.remove(&id);
         self.entity_equipment.remove(&id);
@@ -1850,6 +1946,10 @@ impl BlockWorld {
         {
             return Err("runtime player key is already present in World".to_string());
         }
+        self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_sprinting.remove(&key);
+        self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         let crate::storage::StoredPlayer {
             dimension: _,
             inventory,
@@ -1924,6 +2024,9 @@ impl BlockWorld {
             }
         } else { None };
         self.remove_player_pos(key);
+        self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_water_trackers.remove(&key);
         self.leave_inventory(key);
         self.player_rot.remove(&key);
         self.restored_pose.remove(&key);
@@ -2953,6 +3056,9 @@ impl BlockWorld {
                 self.player_latency_tick_count = 0;
                 self.player_latency_update_due = true;
             }
+            // `Entity.baseTick` refreshes fluid interaction before the
+            // ServerPlayer post-super work (effects and FoodData).
+            self.tick_player_fluid_interactions();
             // `LivingEntity#baseTick` 的越界伤害（`ServerLevel.players` 每个实体
             // 每 tick 判定一次）。
             self.tick_all_border_damage();
@@ -3074,6 +3180,8 @@ impl BlockWorld {
                 .saturating_add(phase_started.elapsed().as_micros() as u64);
             let phase_started = std::time::Instant::now();
             let advanced = self.tick_world_at_budget(step_time, Some(1));
+            self.sim_phase_timings.world_us = self.sim_phase_timings.world_us
+                .saturating_add(phase_started.elapsed().as_micros() as u64);
             debug_assert_eq!(advanced, 1, "preflighted simulation step must advance world clock");
             self.sim_phase_timings.world_us = self.sim_phase_timings.world_us
                 .saturating_add(phase_started.elapsed().as_micros() as u64);
@@ -3546,14 +3654,22 @@ impl BlockWorld {
         }
         for (pos, block_id, state) in lit_updates {
             let old_state = self.state_at(pos);
-            if state == crate::block_states::state_of(block_id) {
+            if crate::block_states::block_of_state(state) == Some(block_id) {
+                // Furnace LIT is part of the persisted native block state,
+                // not a transient overlay. This also keeps block-light
+                // source scans and cold chunk reloads on the same state.
                 self.states.remove(&pos);
-            } else {
-                self.states.insert(pos, state);
+                let _ = self.set_chunk_state_exact(pos, state);
             }
-            self.note_light_state_change(pos, old_state, state);
-            self.prop_broadcast.push((pos, state));
-            self.notify_block_change(pos);
+            let effective_state = self.state_at(pos);
+            if effective_state != old_state {
+                // `set_chunk_state_exact` compares against the palette. If a
+                // pre-existing sidecar override already equalled `state`, the
+                // effective optical transition still needs to be invalidated.
+                self.note_light_state_change(pos, old_state, effective_state);
+                self.prop_broadcast.push((pos, effective_state));
+                self.notify_block_change(pos);
+            }
         }
         // The queue must not grow without bound (property packets are UI
         // feedback only; dropping them does not change state).
@@ -5620,6 +5736,10 @@ impl BlockWorld {
         if !self.vitals.contains_key(&key) {
             return false;
         }
+        self.player_shift_key_down.remove(&key);
+        self.player_pose_unknown.remove(&key);
+        self.player_sprinting.remove(&key);
+        self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         // Respawn replaces the Native ServerPlayer entity; stale intents and its
         // Entity.random stream must not cross that entity boundary.
         self.clear_player_teleport_runtime(key);
@@ -5665,6 +5785,50 @@ impl BlockWorld {
 
     pub fn set_player_rot(&mut self, key: u64, yaw: f32, pitch: f32) {
         self.player_rot.insert(key, (yaw, pitch));
+    }
+
+    /// Update the input bit received from SB_PLAYER_INPUT. This is deliberately
+    /// separate from pose and collision state until those are modeled.
+    pub fn set_player_shift_key_down(&mut self, key: u64, down: bool) {
+        if down {
+            self.player_shift_key_down.insert(key);
+            // The input bit is not the resolved pose. Without native collision
+            // fitting we cannot safely infer when the replacement box stands up.
+            self.mark_player_pose_unknown(key);
+        } else {
+            self.player_shift_key_down.remove(&key);
+        }
+    }
+
+    pub(crate) fn mark_player_pose_unknown(&mut self, key: u64) {
+        self.player_pose_unknown.insert(key);
+        let previous = self.player_water_trackers.get(&key).copied();
+        self.player_water_trackers.insert(key, PlayerWaterTracker {
+            knowledge: previous.map(|tracker| tracker.knowledge)
+                .unwrap_or(PlayerWaterKnowledge::Unknown),
+            pose: PlayerPoseKnowledge::Unknown,
+            sampled_game_time: previous.and_then(|tracker| tracker.sampled_game_time),
+        });
+    }
+
+    pub(crate) fn player_water_tracker(&self, key: u64) -> PlayerWaterTracker {
+        self.player_water_trackers.get(&key).copied().unwrap_or(PlayerWaterTracker {
+            knowledge: PlayerWaterKnowledge::Unknown,
+            pose: PlayerPoseKnowledge::Unknown,
+            sampled_game_time: None,
+        })
+    }
+
+    pub fn player_shift_key_down(&self, key: u64) -> bool {
+        self.player_shift_key_down.contains(&key)
+    }
+
+    pub(crate) fn set_player_sprinting(&mut self, key: u64, sprinting: bool) {
+        if sprinting {
+            self.player_sprinting.insert(key);
+        } else {
+            self.player_sprinting.remove(&key);
+        }
     }
 
     pub fn take_damage_events(&mut self, key: u64) -> Vec<PendingDamage> {
@@ -6232,13 +6396,13 @@ impl BlockWorld {
                             }
                             let pos = (x, y, z);
                             let Some(state) = self
-                                .fluid_state(pos)
+                                .fluid_occupancy_state(pos)
                                 .filter(|state| state.kind == kind)
                             else {
                                 continue;
                             };
                             let above = self
-                                .fluid_state((x, y + 1, z))
+                                .fluid_occupancy_state((x, y + 1, z))
                                 .is_some_and(|above| above.kind == kind);
                             let surface = y as f64
                                 + f64::from(crate::fluids::fluid_height(
@@ -7869,6 +8033,10 @@ impl BlockWorld {
     /// Insert a loaded or generated chunk and restore its block-entity state.
     fn insert_chunk(&mut self, cx: i32, cz: i32, chunk: WorldChunk, dirty_on_insert: bool) {
         self.chunks.insert((cx, cz), chunk);
+        // Re-solve this center's loaded 3x3 output neighborhood. A newly
+        // loaded source chunk can affect adjacent persisted light fields even
+        // when the inserted chunk itself is not otherwise dirty.
+        self.light_dirty.insert((cx, cz));
         self.mark_sky_dirty_neighborhood(cx, cz);
         self.register_native_crop_states(cx, cz);
         // E82: restore chest/hopper contents from the block-entity `Items` list.
@@ -8582,6 +8750,7 @@ impl BlockWorld {
         if !(self.min_y()..self.max_y()).contains(&y) {
             return false;
         }
+        let previous_state = self.state_at(pos);
         if !self.set_block_raw(pos, id) {
             return false;
         }
@@ -8590,7 +8759,11 @@ impl BlockWorld {
         // here so commands/placements that request a plain block still reset
         // its properties, even when its block ID did not change.
         self.states.remove(&pos);
-        self.set_chunk_state_exact(pos, crate::block_states::state_of(id));
+        let default_state = crate::block_states::state_of(id);
+        self.set_chunk_state_exact(pos, default_state);
+        if previous_state != default_state {
+            self.note_light_state_change(pos, previous_state, default_state);
+        }
         self.notify_block_change(pos);
         // E95: a block change schedules a `canSurvive` check for this cell and
         // the cell above next tick (vanilla `neighborChanged` ->
@@ -8663,7 +8836,10 @@ impl BlockWorld {
             self.states.remove(&pos);
             self.crops.register_native_age(pos, stage);
         } else if state != default {
-            self.states.insert(pos, state);
+            if !self.set_chunk_state_exact(pos, state) {
+                return false;
+            }
+            self.states.remove(&pos);
         }
         self.refresh_heightmap_column(pos.0, pos.2);
         // E98: tell the wire what was actually
@@ -8714,12 +8890,16 @@ impl BlockWorld {
 
     /// 新连接加入：从日志末尾开始收看（不回放历史包）。
     pub fn register_broadcast_listener(&mut self, key: u64) {
+        if self.overflowed_broadcast_listeners.contains(&key) {
+            return;
+        }
         let len = self.broadcast_log.len();
         self.broadcast_cursors.insert(key, len);
     }
 
     pub fn drop_broadcast_listener(&mut self, key: u64) {
         self.broadcast_cursors.remove(&key);
+        self.overflowed_broadcast_listeners.remove(&key);
         if let Some(chunks) = self.player_tracked_chunks.remove(&key) {
             for chunk in chunks {
                 if let Some(players) = self.chunk_tracking_players.get_mut(&chunk) {
@@ -8849,7 +9029,7 @@ impl BlockWorld {
         if packet_id == crate::game_packets_data::CB_REMOVE_ENTITIES {
             self.forget_removed_entities(&payload);
         }
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: None,
@@ -8861,7 +9041,7 @@ impl BlockWorld {
 
     /// E150：只发给一个连接的包（进入视图时补发 CB 1 / 离开时 CB 73）。
     pub fn send_to(&mut self, key: u64, packet_id: u32, payload: Vec<u8>) {
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: None,
@@ -8874,7 +9054,7 @@ impl BlockWorld {
     /// E150：方块更新按接收者 chunk 视图过滤（距离不设上限）。
     /// 依据 `ServerChunkCache.blockChanged` —— 只有跟踪该区块的玩家收到 CB 9。
     pub fn broadcast_block(&mut self, packet_id: u32, payload: Vec<u8>, pos: Pos) {
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: Some((pos.0 as f64, pos.1 as f64, pos.2 as f64)),
@@ -8899,7 +9079,7 @@ impl BlockWorld {
             let entity_id = read_varint(&payload, &mut off);
             self.mark_entity_seen(entity_id, origin, range);
         }
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: Some(origin),
@@ -8919,7 +9099,7 @@ impl BlockWorld {
         range: f64,
         except: Option<u64>,
     ) {
-        self.broadcast_log.push(BroadcastEntry {
+        self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: Some(origin),
@@ -8929,9 +9109,199 @@ impl BlockWorld {
         });
     }
 
-    /// 取走本连接游标之后的包，并推进游标。E146：实体包按接收者位置过滤；
-    /// E149：再按接收者的 chunk 视图（`ChunkMap.isChunkTracked`）过滤。
+    fn append_broadcast(&mut self, mut entry: BroadcastEntry) {
+        if self.broadcast_cursors.is_empty() {
+            self.broadcast_log.clear();
+            self.broadcast_log_payload_bytes = 0;
+            return;
+        }
+
+        if self.broadcast_cursors.keys().all(|key| !Self::entry_may_reach_listener(&entry, *key)) {
+            return;
+        }
+
+        // Payloads are retained for every listener until the slowest cursor
+        // advances. Normalize oversized spare capacity before charging the
+        // shared budget; then account for the capacity actually retained.
+        entry.payload.shrink_to_fit();
+        let payload_bytes = entry.payload.capacity();
+        if payload_bytes > MAX_BROADCAST_LOG_PAYLOAD_BYTES {
+            let recipients: Vec<u64> = self.broadcast_cursors.keys().copied()
+                .filter(|key| Self::entry_may_reach_listener(&entry, *key))
+                .collect();
+            for key in recipients {
+                self.fail_broadcast_listener(key);
+            }
+            return;
+        }
+
+        loop {
+            if self.broadcast_log.len() < MAX_BROADCAST_LOG_ENTRIES
+                && self.broadcast_log_payload_bytes.saturating_add(payload_bytes)
+                    <= MAX_BROADCAST_LOG_PAYLOAD_BYTES
+            {
+                break;
+            }
+
+            // Compact the whole retained window before evicting a listener.
+            // This can remove interleaved entries only when every live listener
+            // has consumed them or packet metadata proves they cannot receive
+            // them. Position/chunk/range visibility is deliberately unknown.
+            let listeners: Vec<u64> = self.broadcast_cursors.keys().copied().collect();
+            for key in listeners {
+                self.advance_definitely_irrelevant_prefix(key);
+            }
+            self.compact_broadcast_log();
+            if self.broadcast_log.len() < MAX_BROADCAST_LOG_ENTRIES
+                && self.broadcast_log_payload_bytes.saturating_add(payload_bytes)
+                    <= MAX_BROADCAST_LOG_PAYLOAD_BYTES
+            {
+                break;
+            }
+            let Some(key) = self.select_broadcast_overflow_listener() else {
+                break;
+            };
+            self.fail_broadcast_listener(key);
+        }
+
+        if self.broadcast_cursors.is_empty() {
+            // All current listeners failed closed; future listeners begin at
+            // the new tail and must not replay packets from before they joined.
+            self.broadcast_log.clear();
+            self.broadcast_log_payload_bytes = 0;
+            return;
+        }
+
+        if self.broadcast_cursors.keys().all(|key| !Self::entry_may_reach_listener(&entry, *key)) {
+            return;
+        }
+
+        self.broadcast_log_payload_bytes = self.broadcast_log_payload_bytes.saturating_add(payload_bytes);
+        self.broadcast_log.push(entry);
+    }
+
+    fn entry_may_reach_listener(entry: &BroadcastEntry, key: u64) -> bool {
+        if entry.only.is_some_and(|only| only != key) {
+            return false;
+        }
+        entry.except != Some(key)
+    }
+
+    fn advance_definitely_irrelevant_prefix(&mut self, key: u64) {
+        let Some(mut cursor) = self.broadcast_cursors.get(&key).copied() else {
+            return;
+        };
+        while cursor < self.broadcast_log.len()
+            && !Self::entry_may_reach_listener(&self.broadcast_log[cursor], key)
+        {
+            cursor += 1;
+        }
+        self.broadcast_cursors.insert(key, cursor);
+    }
+
+    fn compact_broadcast_log(&mut self) {
+        if self.broadcast_log.is_empty() {
+            return;
+        }
+        let cursors: Vec<(u64, usize)> = self.broadcast_cursors.iter()
+            .map(|(&key, &cursor)| (key, cursor))
+            .collect();
+        let mut new_cursors: std::collections::BTreeMap<u64, usize> = cursors.iter()
+            .map(|(key, _)| (*key, 0))
+            .collect();
+        let mut compacted = Vec::with_capacity(self.broadcast_log.len());
+        let old_log = std::mem::take(&mut self.broadcast_log);
+        let mut retained_bytes = 0usize;
+
+        for (index, entry) in old_log.into_iter().enumerate() {
+            let can_remove = cursors.iter().all(|(key, cursor)| {
+                *cursor > index || !Self::entry_may_reach_listener(&entry, *key)
+            });
+            if can_remove {
+                continue;
+            }
+            retained_bytes = retained_bytes.saturating_add(entry.payload.capacity());
+            for (key, cursor) in &cursors {
+                if *cursor > index {
+                    *new_cursors.get_mut(key).expect("cursor snapshot key") += 1;
+                }
+            }
+            compacted.push(entry);
+        }
+
+        self.broadcast_log = compacted;
+        self.broadcast_log_payload_bytes = retained_bytes;
+        for (key, cursor) in new_cursors {
+            self.broadcast_cursors.insert(key, cursor);
+        }
+    }
+
+    fn select_broadcast_overflow_listener(&self) -> Option<u64> {
+        let listeners: Vec<(u64, usize)> = self.broadcast_cursors.iter()
+            .map(|(&key, &cursor)| (key, cursor))
+            .collect();
+        let mut exclusive: std::collections::BTreeMap<u64, (usize, usize)> = listeners.iter()
+            .map(|(key, _)| (*key, (0, 0)))
+            .collect();
+        for (index, entry) in self.broadcast_log.iter().enumerate() {
+            let blockers: Vec<u64> = listeners.iter()
+                .filter_map(|(key, cursor)| {
+                    (*cursor <= index && Self::entry_may_reach_listener(entry, *key)).then_some(*key)
+                })
+                .collect();
+            if blockers.len() == 1 {
+                let (bytes, count) = exclusive.get_mut(&blockers[0]).expect("live listener score");
+                *bytes = bytes.saturating_add(entry.payload.capacity());
+                *count = count.saturating_add(1);
+            }
+        }
+        if let Some((&key, _score)) = exclusive.iter()
+            .filter(|(_, score)| score.0 > 0 || score.1 > 0)
+            .max_by_key(|(_, score)| (score.0, score.1))
+        {
+            return Some(key);
+        }
+        // If every retained packet is shared by multiple stalled listeners,
+        // evict one of the earliest cursors, then recompute after compaction.
+        listeners.into_iter().min_by_key(|(key, cursor)| (*cursor, *key)).map(|(key, _)| key)
+    }
+
+    fn fail_broadcast_listener(&mut self, key: u64) {
+        if self.broadcast_cursors.remove(&key).is_some() {
+            self.overflowed_broadcast_listeners.insert(key);
+        }
+        self.trim_broadcast();
+    }
+
+    /// True while a connection key is sticky-failed due to missed broadcast
+    /// data. Cleanup removes this marker before the same runtime key can join.
+    pub fn broadcast_listener_overflowed(&self, key: u64) -> bool {
+        self.overflowed_broadcast_listeners.contains(&key)
+    }
+
+    /// Checked production API. An overflowed listener cannot skip to the tail.
+    pub fn take_broadcast_checked(
+        &mut self,
+        key: u64,
+    ) -> Result<Vec<(u32, Vec<u8>)>, BroadcastReadError> {
+        if self.overflowed_broadcast_listeners.contains(&key) {
+            return Err(BroadcastReadError::Overflowed);
+        }
+        Ok(self.take_broadcast_inner(key))
+    }
+
+    /// Compatibility helper for existing tests/tools. It panics on an
+    /// overflowed key so callers cannot accidentally hide data loss.
     pub fn take_broadcast(&mut self, key: u64) -> Vec<(u32, Vec<u8>)> {
+        assert!(
+            !self.overflowed_broadcast_listeners.contains(&key),
+            "overflowed broadcast listener must fail closed via take_broadcast_checked"
+        );
+        self.take_broadcast_inner(key)
+    }
+
+    /// Drain packets and advance the cursor, preserving visibility filtering.
+    fn take_broadcast_inner(&mut self, key: u64) -> Vec<(u32, Vec<u8>)> {
         let cursor = self
             .broadcast_cursors
             .get(&key)
@@ -8983,6 +9353,7 @@ impl BlockWorld {
     pub fn reclaim_broadcast_if_idle(&mut self) {
         if self.broadcast_cursors.is_empty() {
             self.broadcast_log.clear();
+            self.broadcast_log_payload_bytes = 0;
         }
     }
 
@@ -8991,13 +9362,16 @@ impl BlockWorld {
         let Some(&min) = self.broadcast_cursors.values().min() else {
             if self.broadcast_cursors.is_empty() {
                 self.broadcast_log.clear();
+                self.broadcast_log_payload_bytes = 0;
             }
             return;
         };
         if min == 0 {
             return;
         }
+        let removed_bytes: usize = self.broadcast_log.iter().take(min).map(|entry| entry.payload.capacity()).sum();
         self.broadcast_log.drain(..min);
+        self.broadcast_log_payload_bytes = self.broadcast_log_payload_bytes.saturating_sub(removed_bytes);
         for cursor in self.broadcast_cursors.values_mut() {
             *cursor -= min;
         }
@@ -9275,6 +9649,20 @@ impl BlockWorld {
         }
     }
 
+    fn solve_block_light_for_chunk(
+        &self,
+        center: (i32, i32),
+        overlays: &std::collections::HashMap<(i32, i32), Vec<(Pos, u32)>>,
+        measure: bool,
+    ) -> (
+        Option<Vec<((i32, i32), Vec<u8>)>>,
+        crate::light_engine::LightPerfTimes,
+    ) {
+        crate::light_engine::solve_loaded_block_neighborhood_with_timing(
+            center, &self.chunks, overlays, measure,
+        )
+    }
+
     ///
 /// E95 (M4-3): advance the generic `LevelTicks<BlockPos>` queue by one game
     /// tick, run `canSurvive` on everything that came due and remove the blocks
@@ -9424,12 +9812,18 @@ impl BlockWorld {
             "grass_block" => {
                 let Some(dirt) = crate::worldgen::block_id("dirt") else { return Vec::new() };
                 let Some(grass) = crate::worldgen::block_id("grass_block") else { return Vec::new() };
-                if !self.grass_can_stay_alive(pos) {
-                    return if self.set_block(pos, dirt) {
-                        vec![(pos, crate::block_states::state_of(dirt))]
-                    } else {
-                        Vec::new()
-                    };
+                match self.grass_can_stay_alive(pos) {
+                    Some(false) => {
+                        return if self.set_block(pos, dirt) {
+                            vec![(pos, crate::block_states::state_of(dirt))]
+                        } else {
+                            Vec::new()
+                        };
+                    }
+                    Some(true) => {}
+                    // The upper chunk or native state is not known. Vanilla's
+                    // decision cannot be reproduced, so leave this tick untouched.
+                    None => return Vec::new(),
                 }
                 if self.raw_brightness((x, y + 1, z)) < 9 {
                     return Vec::new();
@@ -9443,7 +9837,10 @@ impl BlockWorld {
                         y + (self.crops.next_u32() % 5) as i32 - 3,
                         z + (self.crops.next_u32() % 3) as i32 - 1,
                     );
-                    if self.block(target) != Some(dirt) || !self.grass_can_propagate(target) {
+                    if self.block(target) != Some(dirt)
+                        || self.grass_native_state_at(target, dirt).is_none()
+                        || self.grass_can_propagate(target) != Some(true)
+                    {
                         continue;
                     }
                     let above = (target.0, target.1 + 1, target.2);
@@ -9579,31 +9976,72 @@ impl BlockWorld {
         }
     }
 
-    /// `SpreadingSnowyBlock.canStayAlive`: a one-layer snow cover is allowed;
-    /// full fluids and a fully occluding block above kill grass. The opacity
-    /// table uses this server's documented solid-shape approximation.
-    fn grass_can_stay_alive(&self, pos: Pos) -> bool {
-        let above = (pos.0, pos.1 + 1, pos.2);
-        let Some(above_id) = self.block(above) else { return false };
-        if block_name_of(above_id) == "snow"
-            && crate::state_props::state_value(self.state_at(above), "layers") == Some("1")
-        {
-            return true;
+    /// Pinned 26.3 `SpreadingSnowyBlock.canStayAlive` decisions exported for
+    /// both grass `snowy` states and every Native upper block state. Unknown
+    /// world or registry data stays unknown and must not cause an edit.
+    fn grass_can_stay_alive(&self, pos: Pos) -> Option<bool> {
+        let current = self.block(pos)?;
+        if block_name_of(current) != "grass_block" {
+            return None;
         }
-        if self.fluid_state(above).is_some_and(|fluid| {
-            fluid.get_amount() >= crate::fluids::SOURCE_AMOUNT
-        }) {
-            return false;
-        }
-        crate::light_engine::opacity_for_block(above_id) < crate::lighting::MAX_LIGHT_LEVEL
+        let grass_state = self.grass_native_state_at(pos, current)?;
+        self.grass_state_can_stay_at(grass_state, pos)
     }
 
-    /// `SpreadingSnowyBlock.canPropagate`: dirt must stay alive, and any water
-    /// fluid above it blocks spread (including non-source water).
-    fn grass_can_propagate(&self, pos: Pos) -> bool {
-        self.grass_can_stay_alive(pos)
-            && self.fluid_kind_at((pos.0, pos.1 + 1, pos.2))
-                != Some(crate::fluids::FluidKind::Water)
+    /// Unlike `state_at`, which deliberately falls back to a block's default
+    /// state for malformed palettes, this proof path rejects an absent or
+    /// mismatched Native/overlay state instead of guessing.
+    fn grass_native_state_at(&self, pos: Pos, expected_block: u32) -> Option<u32> {
+        if let Some(&state) = self.states.get(&pos) {
+            return (crate::block_states::block_of_state(state) == Some(expected_block))
+                .then_some(state);
+        }
+        let (x, y, z) = pos;
+        let chunk = self.chunks.get(&(x >> 4, z >> 4))?;
+        let yi = y.checked_sub(chunk.min_y())?;
+        if yi < 0 {
+            return None;
+        }
+        let section = chunk.sections.get(usize::try_from(yi / 16).ok()?)?;
+        let state = section.get_state((x & 15) as usize, (yi & 15) as usize, (z & 15) as usize);
+        (crate::block_states::block_of_state(state) == Some(expected_block)).then_some(state)
+    }
+
+    /// Native `canPropagate` receives the default grass state while testing a
+    /// dirt target; randomTick's `canStayAlive` check above uses current state.
+    fn grass_state_can_stay_at(&self, grass_state: u32, pos: Pos) -> Option<bool> {
+        let grass = crate::worldgen::block_id("grass_block")?;
+        if crate::block_states::block_of_state(grass_state) != Some(grass) {
+            return None;
+        }
+        let above = (pos.0, pos.1 + 1, pos.2);
+        let above_id = self.block(above)?;
+        let above_state = self.grass_native_state_at(above, above_id)?;
+        if block_name_of(above_id) == "snow"
+            && crate::state_props::state_value(above_state, "layers") == Some("1")
+        {
+            return Some(true);
+        }
+        if self.fluid_occupancy_state(above).is_some_and(|fluid| {
+            fluid.get_amount() >= crate::fluids::SOURCE_AMOUNT
+        }) {
+            return Some(false);
+        }
+        grass_can_stay_data::decision(grass_state, above_state)
+    }
+
+    /// `randomTick` passes the default grass state into native `canPropagate`,
+    /// independently of the current snowy property used by `canStayAlive`.
+    /// Dirt must stay alive, and any water fluid above it blocks spread.
+    fn grass_can_propagate(&self, pos: Pos) -> Option<bool> {
+        let grass = crate::worldgen::block_id("grass_block")?;
+        let grass_state = crate::block_states::state_of(grass);
+        if !self.grass_state_can_stay_at(grass_state, pos)? {
+            return Some(false);
+        }
+        Some(self.fluid_occupancy_state((pos.0, pos.1 + 1, pos.2))
+            .map(|fluid| fluid.kind)
+            != Some(crate::fluids::FluidKind::Water))
     }
 
     /// Approximate TreeGrower/TreeFeature for single saplings. Vanilla checks
@@ -9821,9 +10259,7 @@ impl BlockWorld {
             "hopper" => Some((crate::block_entities::ContainerKind::Hopper, "minecraft:hopper")),
             _ => None,
         };
-        // Capture the old state before mutating the section. A same-ID raw
-        // update (fluid level, fire age, scheduled callback) does not change
-        // light optics and must not queue a 3x3 sky-light region solve.
+        // Same-ID raw updates do not change optical properties or require a light solve.
         let previous_state = self.state_at(pos);
         // Preserve same-block Native/runtime state (for example a fluid level
         // update), but invalidate block-specific overlays and crop ages when
@@ -9883,10 +10319,9 @@ impl BlockWorld {
         // E65: queue the chunk
 // for the next Anvil save.
         self.dirty_chunks.insert((cx, cz));
-        // E91: only an actual optical state change dirties the chunk's light.
-        // The old code always queued both block and 3x3 sky solves, even for a
-        // same-ID fluid/fire update; that made every active step pay a full
-        // region light solve.
+        // E91: a placed/removed emitter or an opaque block changes the
+        // chunk's light
+// field. Recompute once per tick, not per write.
         if previous_id != id {
             self.note_light_state_change(pos, previous_state, crate::block_states::state_of(id));
         }
@@ -9911,8 +10346,27 @@ impl BlockWorld {
         let mut block_solved = std::collections::BTreeMap::<(i32, i32), Vec<u8>>::new();
         let mut sky_solved = std::collections::BTreeMap::<(i32, i32), Vec<u8>>::new();
         let block_solve_started = trace_light.then(std::time::Instant::now);
+        let mut block_state_overlays = std::collections::HashMap::<(i32, i32), Vec<(Pos, u32)>>::new();
+        if !dirty.is_empty() {
+            for (&pos, &state) in &self.states {
+                if self.block(pos).is_some_and(|id| crate::block_states::block_of_state(state) == Some(id)) {
+                    block_state_overlays.entry((pos.0 >> 4, pos.2 >> 4)).or_default().push((pos, state));
+                }
+            }
+        }
         for &(cx, cz) in &dirty {
-            let (region_results, region_times) = crate::light_engine::solve_region_with_timing((cx, cz), &self.chunks, trace_light);
+            // A previous 5x5 solve may have covered only this center but not
+            // all of its neighbors. Skip only when every loaded output of
+            // this dirty source center has already been solved.
+            let outputs_covered = sky_region_chunk_positions((cx, cz)).is_some_and(|positions| {
+                positions.into_iter()
+                    .filter(|pos| self.chunks.contains_key(pos))
+                    .all(|pos| block_solved.contains_key(&pos))
+            });
+            if outputs_covered { continue; }
+            let (region_results, region_times) = self.solve_block_light_for_chunk(
+                (cx, cz), &block_state_overlays, trace_light,
+            );
             light_perf.accumulate(region_times);
             if let Some(results) = region_results {
                 for (pos, field) in results { block_solved.insert(pos, field); }
@@ -10085,6 +10539,289 @@ impl BlockWorld {
                 .copied()
                 .unwrap_or_else(|| crate::fluid_dynamics::FluidState::source(kind)),
         )
+    }
+
+    /// Fluid occupancy exposed by `BlockState#getFluidState` for read-only
+    /// entity and gameplay queries. Keep `fluid_state` restricted to actual
+    /// liquid block cells so the fluid scheduler never treats waterlogged
+    /// solids as replaceable fluid blocks.
+    pub fn fluid_occupancy_state(&self, pos: Pos) -> Option<crate::fluid_dynamics::FluidState> {
+        self.fluid_state(pos).or_else(|| {
+            (crate::state_props::state_value(self.state_at(pos), "waterlogged") == Some("true"))
+                .then(|| crate::fluid_dynamics::FluidState::source(crate::fluids::FluidKind::Water))
+        })
+    }
+
+    /// Refresh each live player's EntityFluidInteraction snapshot once per
+    /// logical server tick. This is deliberately separate from packet handling:
+    /// checkMovementStatistics reads the preceding entity-tick observation.
+    fn tick_player_fluid_interactions(&mut self) {
+        let keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
+        for key in keys {
+            let pose_latched_unknown = self.player_pose_unknown.contains(&key)
+                || self.player_shift_key_down.contains(&key);
+            let sleeping = self.sleeping_pos.contains_key(&key);
+            let passenger = self.cart_ridden_by(key).is_some();
+            let Some(&(x, y, z)) = self.players.get(&key) else {
+                self.player_water_trackers.insert(key, PlayerWaterTracker {
+                    knowledge: PlayerWaterKnowledge::Unknown,
+                    pose: PlayerPoseKnowledge::Unknown,
+                    sampled_game_time: Some(self.clock.game_time),
+                });
+                continue;
+            };
+            let dimension = self.player_dimensions.get(&key).copied();
+            if dimension != Some(crate::storage::DimensionKey::Overworld) {
+                self.player_water_trackers.insert(key, PlayerWaterTracker {
+                    knowledge: PlayerWaterKnowledge::Unknown,
+                    pose: PlayerPoseKnowledge::Unknown,
+                    sampled_game_time: Some(self.clock.game_time),
+                });
+                continue;
+            }
+
+            // Native's loaded gate resets trackers even when the prior tick was
+            // wet. For poses that change the horizontal interaction box (sleep
+            // and vehicles here), do not guess which chunks Native would test.
+            let unsupported_pose = pose_latched_unknown || sleeping || passenger;
+            let sample_result = if sleeping || passenger {
+                PlayerWaterSampleResult::Unknown
+            } else {
+                self.player_water_sample_for_tick(x, y, z, y + 1.62)
+            };
+            let (knowledge, pose) = match sample_result {
+                PlayerWaterSampleResult::ResetDry => (
+                    PlayerWaterKnowledge::Known(PlayerWaterSample {
+                        body_in_water: false,
+                        eye_in_water: false,
+                    }),
+                    if unsupported_pose { PlayerPoseKnowledge::Unknown } else { PlayerPoseKnowledge::Standing },
+                ),
+                PlayerWaterSampleResult::Unknown => {
+                    (PlayerWaterKnowledge::Unknown, PlayerPoseKnowledge::Unknown)
+                }
+                PlayerWaterSampleResult::Known(_) if unsupported_pose => {
+                    (PlayerWaterKnowledge::Unknown, PlayerPoseKnowledge::Unknown)
+                }
+                PlayerWaterSampleResult::Known(sample) => {
+                    let swimming_may_be_active = self.player_sprinting.contains(&key)
+                        && (sample.body_in_water || sample.eye_in_water);
+                    (
+                        PlayerWaterKnowledge::Known(sample),
+                        if swimming_may_be_active { PlayerPoseKnowledge::Unknown }
+                        else { PlayerPoseKnowledge::Standing },
+                    )
+                }
+            };
+            self.player_water_trackers.insert(key, PlayerWaterTracker {
+                knowledge,
+                pose,
+                sampled_game_time: Some(self.clock.game_time),
+            });
+        }
+    }
+
+    /// `hasFluidAndLoaded` only needs the one-block horizontal margin for its
+    /// chunk gate. `Some(false)` means Native resets the interaction tracker;
+    /// `None` means the box coordinates cannot be represented safely.
+    fn player_fluid_chunks_loaded(&self, x: f64, y: f64, z: f64) -> Option<bool> {
+        const HALF_WIDTH: f64 = 0.3;
+        const DEFLATE: f64 = 0.001;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let floor_i32 = |value: f64| -> Option<i32> {
+            (value >= i32::MIN as f64 && value < i32::MAX as f64)
+                .then(|| value.floor() as i32)
+        };
+        let ceil_last_i32 = |value: f64| -> Option<i32> {
+            (value > i32::MIN as f64 && value <= i32::MAX as f64)
+                .then(|| value.ceil() as i32 - 1)
+        };
+        let x0 = floor_i32(x - HALF_WIDTH + DEFLATE)?;
+        let x1 = ceil_last_i32(x + HALF_WIDTH - DEFLATE)?;
+        let z0 = floor_i32(z - HALF_WIDTH + DEFLATE)?;
+        let z1 = ceil_last_i32(z + HALF_WIDTH - DEFLATE)?;
+        let cx0 = x0.checked_sub(1)? >> 4;
+        let cx1 = x1.checked_add(1)? >> 4;
+        let cz0 = z0.checked_sub(1)? >> 4;
+        let cz1 = z1.checked_add(1)? >> 4;
+        for cx in cx0..=cx1 {
+            for cz in cz0..=cz1 {
+                if self.chunks.get(&(cx, cz)).is_none() {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
+
+    fn player_water_sample_for_tick(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        eye_y: f64,
+    ) -> PlayerWaterSampleResult {
+        match self.player_fluid_chunks_loaded(x, y, z) {
+            Some(false) => PlayerWaterSampleResult::ResetDry,
+            None => PlayerWaterSampleResult::Unknown,
+            Some(true) => self.sample_player_water(x, y, z, eye_y)
+                .map(PlayerWaterSampleResult::Known)
+                .unwrap_or(PlayerWaterSampleResult::Unknown),
+        }
+    }
+
+    /// Sample the modeled standing-player fluid interaction box without
+    /// loading chunks. `None` means a dynamic/invalid support or unavailable
+    /// required block, so callers must skip water-dependent accounting.
+    /// The current player model has no authoritative pose; dimensions and the
+    /// supplied eye height therefore represent standing only.
+    pub(crate) fn sample_player_water(
+        &self,
+        x: f64,
+        y: f64,
+        z: f64,
+        eye_y: f64,
+    ) -> Option<PlayerWaterSample> {
+        const HALF_WIDTH: f64 = 0.3;
+        const PLAYER_HEIGHT: f64 = 1.8;
+        const DEFLATE: f64 = 0.001;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !eye_y.is_finite() {
+            return None;
+        }
+        let min_x = x - HALF_WIDTH + DEFLATE;
+        let max_x = x + HALF_WIDTH - DEFLATE;
+        let min_y = y + DEFLATE;
+        let max_y = y + PLAYER_HEIGHT - DEFLATE;
+        let min_z = z - HALF_WIDTH + DEFLATE;
+        let max_z = z + HALF_WIDTH - DEFLATE;
+        let floor_i32 = |value: f64| -> Option<i32> {
+            (value >= i32::MIN as f64 && value < i32::MAX as f64)
+                .then(|| value.floor() as i32)
+        };
+        let ceil_last_i32 = |value: f64| -> Option<i32> {
+            (value > i32::MIN as f64 && value <= i32::MAX as f64)
+                .then(|| value.ceil() as i32 - 1)
+        };
+        let (x0, x1) = (floor_i32(min_x)?, ceil_last_i32(max_x)?);
+        let (y0, y1) = (floor_i32(min_y)?, ceil_last_i32(max_y)?);
+        let (z0, z1) = (floor_i32(min_z)?, ceil_last_i32(max_z)?);
+
+        // Native EntityFluidInteraction.hasFluidAndLoaded checks a one-block
+        // horizontal margin (but not a vertical margin) without chunk loads.
+        let (loaded_x0, loaded_x1) = (x0.checked_sub(1)? >> 4, x1.checked_add(1)? >> 4);
+        let (loaded_z0, loaded_z1) = (z0.checked_sub(1)? >> 4, z1.checked_add(1)? >> 4);
+        for cx in loaded_x0..=loaded_x1 {
+            for cz in loaded_z0..=loaded_z1 {
+                self.chunks.get(&(cx, cz))?;
+            }
+        }
+
+        // Validate the complete box before reading overlays, so an unloaded
+        // portion cannot be mistaken for dry air by the ordinary world query.
+        for bx in x0..=x1 {
+            for by in y0..=y1 {
+                for bz in z0..=z1 {
+                    if by >= self.min_y() && by < self.max_y() {
+                        self.block((bx, by, bz))?;
+                    }
+                }
+            }
+        }
+
+        let mut body_in_water = false;
+        for bx in x0..=x1 {
+            for by in y0..=y1 {
+                for bz in z0..=z1 {
+                    let pos = (bx, by, bz);
+                    let Some(fluid) = self.fluid_occupancy_state(pos)
+                        .filter(|fluid| fluid.kind == crate::fluids::FluidKind::Water)
+                    else { continue };
+                    let own_height = crate::fluids::own_height(fluid.get_amount()) as f64;
+                    let body_min = min_y - by as f64;
+                    let body_max = max_y - by as f64;
+                    let mut fluid_top = own_height;
+                    if body_min >= own_height {
+                        let above = (bx, by + 1, bz);
+                        if above.1 >= self.min_y() && above.1 < self.max_y() {
+                            self.block(above)?;
+                        }
+                        if self.fluid_occupancy_state(above)
+                            .is_some_and(|other| other.kind == crate::fluids::FluidKind::Water)
+                        {
+                            fluid_top = 1.0;
+                        }
+                    }
+                    if fluid_top >= body_min && body_max > 0.0 {
+                        body_in_water = true;
+                    }
+                }
+            }
+        }
+
+        let eye_x = floor_i32(x)?;
+        let eye_z = floor_i32(z)?;
+        let eye_cell_y = floor_i32(eye_y)?;
+        // The native scan floors the AABB bounds, then checks eyeY against
+        // every scanned fluid cell inclusively. At an integer eyeY, the fluid
+        // cell immediately below its floored BlockPos can still contain the eye.
+        let first_eye_cell_y = if eye_y == eye_cell_y as f64 {
+            eye_cell_y.checked_sub(1)?
+        } else {
+            eye_cell_y
+        };
+        let mut eye_in_water = false;
+        let mut eye_unknown = false;
+        for by in first_eye_cell_y..=eye_cell_y {
+            if by < y0 || by > y1 || by < self.min_y() || by >= self.max_y() {
+                continue;
+            }
+            let pos = (eye_x, by, eye_z);
+            self.block(pos)?;
+            let Some(fluid) = self.fluid_occupancy_state(pos)
+                .filter(|fluid| fluid.kind == crate::fluids::FluidKind::Water)
+            else { continue };
+            let local_eye_y = eye_y - by as f64;
+            if local_eye_y < 0.0 {
+                continue;
+            }
+            let own_height = crate::fluids::own_height(fluid.get_amount()) as f64;
+            // EntityFluidInteraction uses eyeY <= blockY + getHeightForCamera.
+            if local_eye_y <= own_height {
+                eye_in_water = true;
+                break;
+            }
+            if local_eye_y > 1.0 {
+                continue;
+            }
+            let above = (eye_x, by + 1, eye_z);
+            if above.1 >= self.min_y() && above.1 < self.max_y() {
+                self.block(above)?;
+            }
+            if self.fluid_occupancy_state(above)
+                .is_some_and(|other| other.kind == crate::fluids::FluidKind::Water)
+            {
+                eye_in_water = local_eye_y <= 1.0;
+                if eye_in_water { break; }
+            } else if fluid.source {
+                // Native camera height extends source fluid only for a FULL
+                // sturdy DOWN face; dynamic states remain Unknown.
+                match component_core::sturdy_faces::table().ok()?.full_down(self.state_at(above)) {
+                    Some(true) => {
+                        eye_in_water = true;
+                        break;
+                    }
+                    Some(false) => {}
+                    None => eye_unknown = true,
+                }
+            }
+        }
+        if !eye_in_water && eye_unknown {
+            return None;
+        }
+
+        Some(PlayerWaterSample { body_in_water, eye_in_water })
     }
 
     /// Write a fluid
@@ -10371,8 +11108,8 @@ impl BlockWorld {
         self.surface_height(pos) <= pos.1
     }
 
-    /// Fluid kind at a
-/// cell (`Level#getFluidState` reduced to the two fluids).
+    /// Fluid kind stored as a liquid block cell. State-level occupancy queries
+    /// (including waterlogged solids) use `fluid_occupancy_state` instead.
     pub fn fluid_kind_at(&self, pos: Pos) -> Option<crate::fluids::FluidKind> {
         self.fluid_state(pos).map(|s| s.kind)
     }
@@ -10683,6 +11420,9 @@ impl BlockWorld {
     /// 原生 `Player#stopSleepInBed`：清除睡眠位姿与计数器。返回是否确实在睡。
     pub fn stop_sleeping(&mut self, key: u64, forceful: bool) -> bool {
         let Some(head) = self.sleeping_pos.remove(&key) else { return false };
+        // Stop-sleeping changes the resolved box; until collision fitting is
+        // modeled, movement classification must not assume standing.
+        self.mark_player_pose_unknown(key);
         self.sleep_counter.insert(key, if forceful { 0 } else { 100 });
         if let Some(id) = self.block(head) {
             let name = crate::worldgen::block_name(id);
@@ -12197,6 +12937,204 @@ mod tests {
         }
     }
 
+    fn broadcast_has_light_update_for(
+        packets: &[(u32, Vec<u8>)],
+        expected_chunk: (i32, i32),
+    ) -> bool {
+        packets.iter().any(|(packet_id, payload)| {
+            if *packet_id != crate::game_packets_data::CB_LIGHT_UPDATE { return false; }
+            let mut offset = 0usize;
+            let chunk = (
+                crate::protocol::read_varint(payload, &mut offset) as i32,
+                crate::protocol::read_varint(payload, &mut offset) as i32,
+            );
+            chunk == expected_chunk
+        })
+    }
+
+    #[test]
+    fn same_id_lit_reset_updates_light_packet_and_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_same_id_lamp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let pos = (8, 80, 8);
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        let lit = crate::state_props::state_id(lamp, &[("lit", "true")]).unwrap();
+        let default = crate::block_states::state_of(lamp);
+        let mut world = BlockWorld::with_storage(42, &dir);
+        world.get_or_generate(0, 0);
+        assert!(world.set_block(pos, lamp));
+        assert!(world.set_block_with_props(pos, lamp, &[("lit", "true")]));
+        assert_eq!(world.state_at(pos), lit);
+        world.register_broadcast_listener(1);
+
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at(pos), 15, "lit state must emit block light");
+        assert!(world.take_broadcast(1).iter().any(|(id, _)| {
+            *id == crate::game_packets_data::CB_LIGHT_UPDATE
+        }), "lighting the lamp must emit a CB 49 update");
+
+        assert!(world.set_block(pos, lamp));
+        assert_eq!(world.state_at(pos), default, "same-ID set resets to default LIT=false");
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at(pos), 0, "reset lamp must stop emitting light");
+        assert!(world.take_broadcast(1).iter().any(|(id, _)| {
+            *id == crate::game_packets_data::CB_LIGHT_UPDATE
+        }), "same-ID optical state reset must emit a CB 49 update");
+
+        world.save_world().expect("persist the reset default lamp state and light");
+        drop(world);
+        let mut reopened = BlockWorld::with_storage(42, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        assert_eq!(reopened.state_at(pos), default, "cold reopen must retain the reset state");
+        assert_eq!(reopened.block_light_at(pos), 0, "cold reopen must retain the unlit field");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn furnace_tick_lit_state_updates_light_packet_and_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_furnace_lit_light_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let pos = (8, 80, 8);
+        let furnace_block = crate::worldgen::block_id("furnace").unwrap();
+        let lit = crate::state_props::state_id(
+            furnace_block,
+            &[("facing", "north"), ("lit", "true")],
+        ).unwrap();
+        let mut world = BlockWorld::with_storage(43, &dir);
+        world.get_or_generate(0, 0);
+        assert!(world.set_block_with_props(
+            pos,
+            furnace_block,
+            &[("facing", "north"), ("lit", "false")],
+        ));
+        let fkey = crate::furnace::FurnaceKey::new(pos);
+        let mut runtime = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        runtime.burn_time = 20;
+        runtime.burn_duration = 100;
+        world.furnaces.insert(fkey, runtime);
+        world.register_broadcast_listener(1);
+
+        world.tick_all_furnaces();
+        assert_eq!(world.state_at(pos), lit, "furnace tick must commit LIT=true");
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at(pos), 13, "lit furnace emits its state-specific light");
+        let packets = world.take_broadcast(1);
+        assert!(packets.iter().any(|(id, _)| *id == crate::game_packets_data::CB_BLOCK_UPDATE),
+            "furnace LIT transition must broadcast a block-state update");
+        assert!(packets.iter().any(|(id, _)| *id == crate::game_packets_data::CB_LIGHT_UPDATE),
+            "furnace emission must broadcast a light update");
+
+        world.save_world().expect("persist furnace palette state and block light");
+        drop(world);
+        let mut reopened = BlockWorld::with_storage(43, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        assert_eq!(reopened.state_at(pos), lit, "cold reopen must retain furnace LIT=true");
+        assert_eq!(reopened.block_light_at(pos), 13, "cold reopen must retain furnace light");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_light_respects_boundary_occluder_and_uses_direct_path_after_removal() {
+        let mut world = BlockWorld::new(44);
+        world.insert_chunk(0, 0, empty_light_chunk(0, 0), true);
+        world.insert_chunk(1, 0, empty_light_chunk(1, 0), true);
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        let stone = crate::worldgen::block_id("stone").unwrap();
+        world.register_broadcast_listener(1);
+        assert!(world.set_block_with_props((13, 80, 8), lamp, &[("lit", "true")]));
+        assert!(world.set_block((15, 80, 8), stone));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at((15, 80, 8)), 0,
+            "stone opacity 15 must block the direct path into the occluding cell");
+        assert_eq!(world.block_light_at((16, 80, 8)), 10,
+            "light can physically travel around a one-cell obstacle through adjacent air");
+
+        assert!(world.set_block((15, 80, 8), crate::worldgen::AIR));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at((16, 80, 8)), 12,
+            "removing the occluder opens the shorter direct path into the adjacent chunk");
+        assert!(broadcast_has_light_update_for(&world.take_broadcast(1), (1, 0)),
+            "removing the occluder must broadcast the neighboring chunk's light delta");
+    }
+
+    #[test]
+    fn sparse_chunk_edge_light_survives_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_sparse_edge_light_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        let source = (15, 80, 8);
+        let target = (16, 80, 8);
+        let mut world = BlockWorld::with_storage(47, &dir);
+        world.insert_chunk(0, 0, empty_light_chunk(0, 0), true);
+        world.insert_chunk(1, 0, empty_light_chunk(1, 0), true);
+        assert!(world.set_block_with_props(source, lamp, &[("lit", "true")]));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at(target), 14, "loaded east neighbor receives edge light");
+        world.save_world().expect("save sparse cross-chunk light fields");
+        drop(world);
+
+        let mut reopened = BlockWorld::with_storage(47, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        assert!(reopened.try_chunk_generation_job_if_missing(1, 0).unwrap().is_none());
+        assert_eq!(reopened.state_at(source), crate::state_props::state_id(lamp, &[("lit", "true")]).unwrap());
+        assert_eq!(reopened.block_light_at(target), 14,
+            "cold reopen must preserve edge light in the neighboring chunk");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_light_missing_chunk_blocks_diagonal_corner_until_neighbor_loads() {
+        let mut world = BlockWorld::new(45);
+        world.insert_chunk(0, 0, empty_light_chunk(0, 0), true);
+        world.insert_chunk(1, 1, empty_light_chunk(1, 1), true);
+        world.register_broadcast_listener(1);
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        assert!(world.set_block_with_props((16, 80, 16), lamp, &[("lit", "true")]));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at((15, 80, 15)), 0,
+            "diagonal chunks cannot exchange light through the two missing orthogonal chunks");
+        let _ = world.take_broadcast(1);
+
+        // Loading (1,0) opens one valid two-step path: the source reaches
+        // (16,80,15) in that chunk, then the center chunk at (15,80,15).
+        world.insert_chunk(1, 0, empty_light_chunk(1, 0), true);
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        assert_eq!(world.block_light_at((15, 80, 15)), 13,
+            "loading the orthogonal chunk must relight the already-loaded center");
+        assert!(broadcast_has_light_update_for(&world.take_broadcast(1), (0, 0)),
+            "neighbor loading must broadcast the changed center light field");
+    }
+
+    #[test]
+    fn block_light_overlapping_dirty_centers_still_update_outer_neighbor() {
+        let mut world = BlockWorld::new(46);
+        for cx in 0..=2 {
+            world.insert_chunk(cx, 0, empty_light_chunk(cx, 0), true);
+        }
+        world.register_broadcast_listener(1);
+        let lamp = crate::worldgen::block_id("redstone_lamp").unwrap();
+        assert!(world.set_block_with_props((15, 80, 8), lamp, &[("lit", "true")]));
+        assert!(world.set_block_with_props((31, 80, 8), lamp, &[("lit", "true")]));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+
+        assert_eq!(world.block_light_at((32, 80, 8)), 14,
+            "the second dirty source must update the outer chunk beyond the first window");
+        assert!(broadcast_has_light_update_for(&world.take_broadcast(1), (2, 0)),
+            "outer neighbor light must be emitted through CB 49");
+    }
+
     #[test]
     fn inserted_stale_chunk_is_settled_before_chunk_payload_and_delta_is_kept() {
         let mut world = BlockWorld::new(42);
@@ -13143,7 +14081,12 @@ mod tests {
         assert!(w.place_fire(pos));
         assert_eq!(w.block(pos), Some(fire));
         // The first fire tick is 30..39 ticks out, not 1.
-        let first = w.block_ticks.scheduled_tick(pos).unwrap();
+        // `set_block` can leave an older typed tick for the previous state at
+        // this position. Fire replaces only its own typed tick; inspect that
+        // entry instead of the compatibility helper's earliest tick of any type.
+        let first = w.block_ticks.saved_ticks().into_iter()
+            .find(|tick| tick.typed && tick.block_id == fire && tick.pos == pos)
+            .expect("fire owns a scheduled typed tick").trigger_tick;
         assert!(first >= w.block_ticks.ticks + 30 && first <= w.block_ticks.ticks + 39);
 
         // Force age to 15 and drive ticks until it burns out (bounded loop:
@@ -15052,8 +15995,20 @@ mod tests {
         use crate::containers::INPUT_PICKUP;
         let stone = pm_item("stone");
         let key = 142u64;
+        let token = 9702u64;
+        let uuid = [0xE3; 16];
+        let name = "E303ServerSwitch";
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_e303_server_switch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
         let pos = (16, 64, 16);
-        let mut world = BlockWorld::new(9702);
+        let mut world = BlockWorld::with_storage(9702, &dir);
+        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
+        world.commit_player_session_state(key, token, name, uuid, prepared).unwrap();
+        world.join_player_entity(key);
+        world.set_player_pos(key, (16.5, 65.0, 16.5));
 
         // --- phase 1: a chest window holds a cursor stack; player menu also has one.
         world.block_entities.ensure_container(pos, crate::block_entities::ContainerKind::Chest);
@@ -15086,25 +16041,28 @@ mod tests {
             + world.open_menu(key).map(|m| m.carried.count).unwrap_or(0)
             + world.craft_state(key).carried.count;
 
-        // --- the switch: disconnect teardown, then the same player rejoins.
-        world.close_container(key);
-        // `close_container` drains the player-menu cursor as well (E297).
+        // --- the switch uses the production token-owned teardown: close the
+        // remote window, return the player-menu cursor, then persist the snapshot.
+        let cleanup = world.leave_player_session(key, token, true).expect("owning disconnect");
+        assert!(cleanup.save_error.is_none(), "disconnect snapshot must persist");
         assert_eq!(world.craft_state(key).carried.count, 0, "player cursor drained");
-        assert_eq!(
-            world.inventories.get(&key).unwrap().total_items(),
-            before,
-            "both cursors were returned to the inventory before the switch"
-        );
         assert!(world.open_menu(key).is_none(), "no block window survives the switch");
+        drop(world);
 
-        // Rejoin: the inventory is intact and no cursor is stranded.
-        world.join_inventory(key);
+        // Rejoin from the UUID snapshot in a fresh world instance.
+        let mut world = BlockWorld::with_storage(9702, &dir);
+        let prepared = world.prepare_player_session_state(uuid, name).unwrap();
+        world.commit_player_session_state(key, token + 1, name, uuid, prepared).unwrap();
         assert_eq!(
             world.inventories.get(&key).unwrap().total_items(),
             before,
             "the rejoin sees exactly the items that existed before the switch"
         );
         assert!(world.craft_state(key).carried.is_empty(), "no stranded player cursor");
+        drop(world);
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     fn stale_container_click_is_rejected_and_preserves_authoritative_state() {
@@ -18459,6 +19417,289 @@ mod tests {
             (9, 65, 8), slab, &[("type", "bottom"), ("waterlogged", "true")],
         ));
         assert!(world.player_aabb_contains_liquid((9.5, 65.3, 8.5)));
+        assert_eq!(world.fluid_occupancy_state((9, 65, 8)).map(|state| state.kind),
+            Some(crate::fluids::FluidKind::Water),
+            "the player movement water query must see waterlogged occupancy");
+        assert!(world.fluid_state((9, 65, 8)).is_none(),
+            "waterlogged occupancy must not enter fluid block scheduling");
+    }
+
+    #[test]
+    fn player_water_sample_detects_waterlogged_fluid_across_aabb_cells_without_ticks() {
+        let mut world = BlockWorld::new(99705);
+        world.get_or_generate(0, 0);
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        let wet_pos = (9, 64, 8);
+        assert!(world.set_block((8, 64, 8), crate::worldgen::AIR));
+        assert!(world.set_block((8, 65, 8), crate::worldgen::AIR));
+        let props = [("facing", "north"), ("waterlogged", "false")];
+        assert!(world.set_block_with_props(wet_pos, sign, &props));
+        let player = (8.75, 63.2, 8.5);
+
+        let dry = world.sample_player_water(player.0, player.1, player.2, player.1 + 1.62)
+            .expect("loaded dry sample");
+        assert!(!dry.body_in_water && !dry.eye_in_water);
+
+        assert!(world.set_block_with_props(wet_pos, sign, &[("facing", "north"), ("waterlogged", "true")]));
+        let wet = world.sample_player_water(player.0, player.1, player.2, player.1 + 1.62)
+            .expect("loaded waterlogged sample");
+        assert!(wet.body_in_water, "player AABB overlaps x=9 although the feet cell is x=8");
+        assert!(!wet.eye_in_water, "eye remains in the dry neighboring cell x=8");
+        assert!(world.fluid_state(wet_pos).is_none(), "occupancy must not enter liquid-block state");
+        assert!(!world.fluid.has_scheduled_tick(wet_pos, crate::fluids::FluidKind::Water),
+            "read-only occupancy sampling must not schedule a fluid tick");
+    }
+
+    #[test]
+    fn player_water_eye_uses_eighth_ninth_surface_and_same_water_above() {
+        let mut world = BlockWorld::new(99706);
+        world.get_or_generate(0, 0);
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        let pos = (8, 64, 8);
+        assert!(world.set_block_with_props(pos, sign, &[("facing", "north"), ("waterlogged", "true")]));
+        assert!(world.set_block((8, 65, 8), crate::worldgen::AIR));
+
+        let below = world.sample_player_water(8.5, 63.26, 8.5, 63.26 + 1.62)
+            .expect("eye below source surface");
+        assert!(below.eye_in_water, "8/9 source surface is above local eye height 0.88");
+
+        let source_top = crate::fluids::own_height(8) as f64;
+        let exactly_at_source_top = world.sample_player_water(8.5, 63.0, 8.5, 64.0 + source_top)
+            .expect("eye at source fluid top");
+        assert!(exactly_at_source_top.eye_in_water, "Native compares eyeY <= fluidTop");
+
+        let above_without_extension = world.sample_player_water(8.5, 63.27, 8.5, 63.27 + 1.62);
+        assert_eq!(above_without_extension, Some(PlayerWaterSample { body_in_water: true, eye_in_water: false }),
+            "air above is known non-sturdy, so the camera surface remains 8/9");
+
+        let exactly_at_cell_top = world.sample_player_water(8.5, 63.2, 8.5, 65.0)
+            .expect("integer eyeY checks the fluid cell immediately below");
+        assert!(!exactly_at_cell_top.eye_in_water,
+            "floor(eyeY) is the upper cell, but the lower source only reaches 8/9");
+
+        assert!(world.set_block_with_props((8, 65, 8), sign, &[("facing", "north"), ("waterlogged", "true")]));
+        let extended = world.sample_player_water(8.5, 63.27, 8.5, 63.27 + 1.62)
+            .expect("same source above extends camera height");
+        assert!(extended.eye_in_water, "same water above extends FluidState height to 1.0");
+        assert!(world.sample_player_water(8.5, 63.2, 8.5, 65.0)
+            .expect("integer eye at extended fluid top").eye_in_water,
+            "same fluid above includes eyeY exactly at cell top");
+
+        assert!(world.set_block((8, 65, 8), crate::worldgen::AIR));
+        assert!(world.set_block((8, 65, 8), crate::worldgen::STONE));
+        let sturdy = world.sample_player_water(8.5, 63.2, 8.5, 65.0)
+            .expect("known stone lower face");
+        assert!(sturdy.eye_in_water, "known sturdy lower face extends source camera height to 1.0, inclusive");
+    }
+
+    #[test]
+    fn player_water_sample_fails_closed_for_unknown_face_or_unloaded_aabb() {
+        let mut world = BlockWorld::new(99707);
+        world.get_or_generate(0, 0);
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        assert!(world.set_block_with_props((8, 64, 8), sign, &[("facing", "north"), ("waterlogged", "true")]));
+        let unknown_face = block_registry().id_of("powder_snow").expect("dynamic powder snow") as u32;
+        assert!(world.set_block((8, 65, 8), unknown_face));
+        assert_eq!(world.sample_player_water(8.5, 63.27, 8.5, 64.95), None,
+            "dynamic support shapes must remain Unknown rather than guessing camera height");
+
+        let loaded_chunks = world.chunks.len();
+        assert_eq!(world.sample_player_water(14.8, 63.0, 8.5, 64.62), None,
+            "Native's one-block expanded x/z chunk gate makes the sample unknown near an unloaded neighbor");
+        assert_eq!(world.chunks.len(), loaded_chunks, "sampling must not generate or load chunks");
+        assert!(!world.fluid.has_scheduled_tick((8, 64, 8), crate::fluids::FluidKind::Water),
+            "unknown sampling must leave the fluid scheduler untouched");
+    }
+
+    #[test]
+    fn player_fluid_tracker_updates_once_for_each_frozen_logical_step() {
+        let mut world = BlockWorld::new(99709);
+        world.get_or_generate(0, 0);
+        let key = 8901;
+        world.join_player_entity(key);
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.players.insert(key, (8.5, 70.0, 8.5));
+        let start = std::time::Instant::now();
+        assert!(world.tick_simulation_at_with(start, |_, _| {}).steps.is_empty());
+        assert_eq!(world.player_water_tracker(key).sampled_game_time, None,
+            "new entity tracker starts empty until its first BaseTick");
+
+        world.tick_frozen = true;
+        world.tick_steps_remaining = 2;
+        let mut samples = Vec::new();
+        let batch = world.tick_simulation_at_with(
+            start + std::time::Duration::from_millis(100),
+            |world, _| samples.push(world.player_water_tracker(key).sampled_game_time),
+        );
+        assert_eq!(batch.steps.len(), 2, "the frozen step request advances two logical ticks");
+        assert_eq!(samples, vec![Some(1), Some(2)],
+            "each actual logical step refreshes the player tracker exactly once");
+        assert_eq!(world.player_water_tracker(key).sampled_game_time, Some(2));
+    }
+
+    #[test]
+    fn player_fluid_tracker_loaded_gate_resets_wet_state_to_dry() {
+        let mut world = BlockWorld::new(99710);
+        world.get_or_generate(0, 0);
+        world.get_or_generate(1, 0);
+        let key = 8902;
+        world.join_player_entity(key);
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.players.insert(key, (14.8, 63.2, 8.5));
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        assert!(world.set_block_with_props((15, 64, 8), sign, &[
+            ("facing", "north"), ("waterlogged", "true"),
+        ]));
+
+        world.tick_player_fluid_interactions();
+        assert_eq!(world.player_water_tracker(key).knowledge,
+            PlayerWaterKnowledge::Known(PlayerWaterSample { body_in_water: true, eye_in_water: false }));
+
+        world.chunks.remove(&(1, 0));
+        let loaded_chunks = world.chunks.len();
+        world.tick_player_fluid_interactions();
+        assert_eq!(world.player_water_tracker(key).knowledge,
+            PlayerWaterKnowledge::Known(PlayerWaterSample { body_in_water: false, eye_in_water: false }),
+            "Native resets all trackers before hasFluidAndLoaded returns false");
+        assert_eq!(world.chunks.len(), loaded_chunks, "the loaded gate must not load the missing chunk");
+        assert!(!world.fluid.has_scheduled_tick((15, 64, 8), crate::fluids::FluidKind::Water),
+            "sampling does not mutate the fluid tick scheduler");
+    }
+
+    #[test]
+    fn player_water_sample_treats_build_height_as_native_void_air_and_empty_fluid() {
+        let mut world = BlockWorld::new(99713);
+        world.get_or_generate(0, 0);
+        let water = crate::worldgen::WATER;
+        let max_y = world.max_y();
+        assert!(world.set_block((8, max_y - 1, 8), water));
+        let sample = world.sample_player_water(8.5, max_y as f64 - 1.62, 8.5, max_y as f64)
+            .expect("out-of-world cells are Native VOID_AIR/EMPTY, not missing chunks");
+        assert!(sample.body_in_water, "player body still overlaps the in-range source");
+        assert!(!sample.eye_in_water, "the eye at maxY is above the 8/9 source surface");
+    }
+
+    #[test]
+    fn player_fluid_tracker_dynamic_and_unresolved_pose_are_unknown_without_side_effects() {
+        let mut world = BlockWorld::new(99711);
+        world.get_or_generate(0, 0);
+        let key = 8903;
+        world.join_player_entity(key);
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.players.insert(key, (8.5, 63.27, 8.5));
+        let sign = block_registry().id_of("oak_wall_sign").expect("wall sign") as u32;
+        let powder_snow = block_registry().id_of("powder_snow").expect("dynamic block") as u32;
+        assert!(world.set_block_with_props((8, 64, 8), sign, &[
+            ("facing", "north"), ("waterlogged", "true"),
+        ]));
+        assert!(world.set_block((8, 65, 8), powder_snow));
+        let pos_before = world.players[&key];
+        let chunks_before = world.chunks.len();
+        world.tick_player_fluid_interactions();
+        assert_eq!(world.player_water_tracker(key).knowledge, PlayerWaterKnowledge::Unknown,
+            "dynamic camera support cannot be called dry");
+        assert_eq!(world.player_water_tracker(key).pose, PlayerPoseKnowledge::Unknown);
+        assert_eq!(world.players[&key], pos_before, "tracker update never changes position");
+        assert_eq!(world.chunks.len(), chunks_before, "Unknown sampling never loads chunks");
+        assert!(!world.fluid.has_scheduled_tick((8, 64, 8), crate::fluids::FluidKind::Water));
+
+        // A shift press does not become a pose. Its unresolved latch survives
+        // release until a supported pose/collision resolver exists.
+        world.set_block((8, 65, 8), crate::worldgen::AIR);
+        world.set_player_shift_key_down(key, true);
+        world.set_player_shift_key_down(key, false);
+        world.tick_player_fluid_interactions();
+        assert_eq!(world.player_water_tracker(key).pose, PlayerPoseKnowledge::Unknown);
+        assert_eq!(world.player_water_tracker(key).knowledge, PlayerWaterKnowledge::Unknown);
+    }
+
+    #[test]
+    fn player_fluid_tracker_resets_on_respawn_and_only_owner_leave_clears_it() {
+        let mut world = BlockWorld::new(99712);
+        world.get_or_generate(0, 0);
+        let key = 8904;
+        world.join_player_entity(key);
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.players.insert(key, (8.5, 70.0, 8.5));
+        world.vitals.insert(key, crate::vitals::Vitals::default());
+        world.player_session_tokens.insert(key, 77);
+        world.set_player_shift_key_down(key, true);
+        assert!(world.respawn_player(key));
+        assert_eq!(world.player_water_tracker(key), PlayerWaterTracker::native_empty(),
+            "replacement EntityFluidInteraction starts with empty trackers");
+        assert!(!world.player_shift_key_down(key));
+
+        world.player_water_trackers.insert(key, PlayerWaterTracker {
+            knowledge: PlayerWaterKnowledge::Known(PlayerWaterSample { body_in_water: true, eye_in_water: true }),
+            pose: PlayerPoseKnowledge::Standing,
+            sampled_game_time: Some(42),
+        });
+        assert!(world.leave_player_session(key, 76, false).is_none(), "stale lease cannot clear owner state");
+        assert_eq!(world.player_water_tracker(key).sampled_game_time, Some(42));
+        assert!(world.leave_player_session(key, 77, false).is_some());
+        assert_eq!(world.player_water_tracker(key).knowledge, PlayerWaterKnowledge::Unknown,
+            "the owner disconnect removes its runtime tracker");
+    }
+
+    #[test]
+    fn player_water_sampler_matches_pinned_sturdy_face_fixtures() {
+        let fixture = include_str!("../../component_core/data/sturdy_faces_26_3_fixture.tsv");
+        assert_eq!(fixture.lines().count(), 8);
+        for row in fixture.lines() {
+            let fields: Vec<_> = row.split('\t').collect();
+            assert_eq!(fields.len(), 5, "malformed Native fixture row: {row}");
+            let state_id: u32 = fields[1].parse().unwrap();
+            let native_label = fields[0];
+            let block_name = native_label.split('[').next().unwrap();
+            assert!(block_name.starts_with("minecraft:"), "fixture must name a Native block: {row}");
+            let native_state = if fields[2] == "-" {
+                block_name.to_owned()
+            } else {
+                format!("{block_name}[{}]", fields[2])
+            };
+            let (fixture_block, reconstructed_state) = crate::state_props::parse_native_state_name(&native_state)
+                .unwrap_or_else(|error| panic!("invalid fixture state {native_state}: {error}"));
+            assert_eq!(reconstructed_state, state_id,
+                "fixture block name and all properties must reconstruct its Java state ID: {row}");
+            assert_eq!(crate::block_states::block_of_state(state_id), Some(fixture_block),
+                "fixture state ID must belong to its named block: {row}");
+            let fixture_props: std::collections::BTreeMap<_, _> = if fields[2] == "-" {
+                std::collections::BTreeMap::new()
+            } else {
+                fields[2].split(',').map(|pair| pair.split_once('=').expect("fixture property pair"))
+                    .collect()
+            };
+            let rust_props: std::collections::BTreeMap<_, _> = crate::state_props::state_values(state_id)
+                .map(|(_, props)| props.into_iter().collect()).unwrap_or_default();
+            assert_eq!(fixture_props, rust_props, "fixture must include every Native state property: {row}");
+            if let Some((_, selector)) = native_label.split_once('[') {
+                let selector = selector.strip_suffix(']').expect("closed fixture selector");
+                if !matches!(selector, "default" | "dynamic") {
+                    for pair in selector.split(',') {
+                        let (name, value) = pair.split_once('=').expect("fixture selector pair");
+                        assert_eq!(fixture_props.get(name).copied(), Some(value),
+                            "fixture selector must agree with full Native properties: {row}");
+                    }
+                }
+            }
+            let dynamic: bool = fields[3] == "1";
+            let native_value: u8 = fields[4].parse().unwrap();
+            let expected = match native_value { 0 => None, 1 => Some(false), 2 => Some(true), _ => panic!("bad fixture") };
+            assert_eq!(component_core::sturdy_faces::table().unwrap().full_down(state_id), expected,
+                "table differs from pinned Java fixture {}", fields[0]);
+            assert_eq!(dynamic, native_value == 0, "dynamic states are exported as Unknown: {}", fields[0]);
+
+            let mut world = BlockWorld::new(99708);
+            world.get_or_generate(0, 0);
+            let sign = block_registry().id_of("oak_wall_sign").expect("built-in wall sign") as u32;
+            assert!(world.set_block_with_props((8, 64, 8), sign, &[("facing", "north"), ("waterlogged", "true")]));
+            let fixture_block = crate::block_states::block_of_state(state_id).expect("Native fixture block ID");
+            assert!(world.set_block((8, 65, 8), fixture_block));
+            assert!(world.set_chunk_state_exact((8, 65, 8), state_id), "fixture state is placed above the source");
+            let sample = world.sample_player_water(8.5, 63.27, 8.5, 64.95);
+            assert_eq!(sample.map(|sample| sample.eye_in_water), expected,
+                "sampler disagrees with Native source camera height for {} [{}]", fields[0], fields[2]);
+        }
     }
 
     #[test]
@@ -18850,6 +20091,7 @@ mod tests {
     #[test]
     fn mob_death_is_single_hit_and_cleans_up_after_twenty_world_ticks() {
         let mut world = BlockWorld::new(1234);
+        world.register_broadcast_listener(1);
         let type_id = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap() as u32;
         let category = crate::entity_types::ENTITY_TYPES.by_id(type_id as usize).unwrap().category;
         let id = world.take_entity_id();
@@ -18933,6 +20175,45 @@ mod tests {
             after_ground.vx
         );
         assert!((after_ground.pos.0 - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dropped_item_uses_waterlogged_fluid_surface_and_vanilla_overlap_threshold() {
+        use crate::inventory::DroppedItem;
+
+        let apple = crate::items::item_registry().id_of("apple").unwrap() as u32;
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("oak stairs");
+        let mut dry = BlockWorld::new(10101);
+        let mut wet = BlockWorld::new(10101);
+        let mut above_surface = BlockWorld::new(10101);
+        for world in [&mut dry, &mut wet, &mut above_surface] {
+            world.get_or_generate(0, 0);
+        }
+        assert!(dry.set_block_with_props((0, 64, 0), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "false"),
+        ]));
+        for world in [&mut wet, &mut above_surface] {
+            assert!(world.set_block_with_props((0, 64, 0), stairs, &[
+                ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "true"),
+            ]));
+        }
+
+        for (world, id, y) in [(&mut dry, 800, 64.7), (&mut wet, 801, 64.7), (&mut above_surface, 802, 64.8)] {
+            let mut item = DroppedItem::new(id, (0.5, y, 0.5), apple, 1);
+            item.vy = 0.0;
+            world.dropped_items.insert(id, item);
+            world.step_items();
+        }
+        let dry_item = &dry.dropped_items[&800];
+        let wet_item = &wet.dropped_items[&801];
+        let high_item = &above_surface.dropped_items[&802];
+        assert!(wet_item.pos.1 > 64.7 && wet_item.vy > 0.0,
+            "the item overlaps the waterlogged source surface by >0.1 and receives water buoyancy");
+        assert!(dry_item.vy < 0.0, "dry stairs do not produce fluid buoyancy");
+        assert!(high_item.vy < 0.0,
+            "the item only overlaps the 8/9 water surface by <0.1, below ItemEntity's threshold");
+        assert!(wet.fluid_state((0, 64, 0)).is_none(), "waterlogged stairs remain outside fluid ticking");
+        assert_eq!(crate::state_props::state_value(wet.state_at((0, 64, 0)), "waterlogged"), Some("true"));
     }
 
     /// E389: ground friction comes from the block below — ice/slime decay
@@ -19655,7 +20936,10 @@ mod tests {
         w.set_block((5, 70, 5), DIRT);
         w.set_block((6, 71, 5), GRASS_BLOCK);
         w.set_block((8, 80, 8), AIR);
+        let key = 1;
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
         let hit = BlockHit {
             hand: 0,
             pos: (5, 70, 5),
@@ -19691,6 +20975,7 @@ mod tests {
 // target (air) directly: the air cell at
         // (5,71,5) IS replaceable, so a hit on it places in
 // place.
+        w.set_player_pos(key, (8.5, 79.0, 8.5));
         let hit_air = BlockHit { pos: (8, 80, 8), ..hit };
         let fx = it.handle_use_item_on(&mut w, hit_air);
         assert_eq!(w.block((8, 80, 8)).unwrap(), DIRT);
@@ -19707,6 +20992,7 @@ mod tests {
         ]);
         // Non-replaceable neighbour -> no placement, but the ack still
 // records.
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         let hit_solid = BlockHit { pos: (5, 71, 5), direction: DIR_EAST, sequence: 9, ..hit };
         let fx = it.handle_use_item_on(&mut w, hit_solid);
         assert!(fx.is_empty());
@@ -20498,8 +21784,11 @@ mod e66_tests {
         let pos = (5, 70, 5);
         let mut w = BlockWorld::new(42);
         w.get_or_generate(0, 0);
+        let key = 66;
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         w.set_block(pos, crate::worldgen::DIRT);
         let mut it = PlayerInteraction::new();
+        it.player_key = Some(key);
         let action = |a: Action, p: Pos, d: u8, seq: u32| PlayerAction {
             action: a,
             pos: p,
@@ -20545,7 +21834,7 @@ mod e70_tests {
     fn world_with(key: u64, stack: Stack) -> BlockWorld {
         let mut w = BlockWorld::new(42);
         w.get_or_generate(0, 0);
-        w.set_player_pos(key, (8.0, 62.0, 8.0));
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         let inv = w.join_inventory(key);
         inv.set_slot(0, stack);
         inv.dirty = false;
@@ -20735,6 +22024,7 @@ mod e71_tests {
     fn world_with(key: u64, stack: Stack) -> BlockWorld {
         let mut w = BlockWorld::new(42);
         w.get_or_generate(0, 0);
+        w.set_player_pos(key, (5.5, 69.0, 5.5));
         let inv = w.join_inventory(key);
         inv.set_slot(0, stack);
         inv.dirty = false;
@@ -22185,6 +23475,8 @@ mod e71_tests {
     fn lethal_villager_closes_trade_window_returns_payments_and_rejects_stale_result() {
         let (mut w, key, villager) = merchant_world();
         let other_key = 8;
+        w.register_broadcast_listener(key);
+        w.register_broadcast_listener(other_key);
         w.open_merchant_menu(other_key, villager);
         w.selected_trades.insert(other_key, 2);
         w.join_inventory(key);
@@ -22891,6 +24183,210 @@ mod broadcast_tests {
     }
 
     #[test]
+    fn entry_limit_fails_only_the_listener_blocking_reclamation() {
+        let mut w = BlockWorld::new(39);
+        w.register_broadcast_listener(1); // deliberately stalled
+        w.register_broadcast_listener(2); // drains every packet
+        for id in 0..MAX_BROADCAST_LOG_ENTRIES as u32 {
+            w.broadcast(9, id.to_be_bytes().to_vec());
+            assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, id.to_be_bytes().to_vec())]);
+        }
+        assert_eq!(w.broadcast_log.len(), MAX_BROADCAST_LOG_ENTRIES);
+        w.broadcast(9, b"after-limit".to_vec());
+
+        assert!(w.broadcast_listener_overflowed(1));
+        assert!(!w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1), Err(BroadcastReadError::Overflowed));
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, b"after-limit".to_vec())]);
+        assert!(w.broadcast_log.is_empty());
+    }
+
+    #[test]
+    fn payload_byte_limit_accepts_exact_boundary_then_fails_the_stalled_listener() {
+        let mut w = BlockWorld::new(40);
+        w.register_broadcast_listener(1); // deliberately stalled
+        w.register_broadcast_listener(2);
+        let boundary = vec![0x5A; MAX_BROADCAST_LOG_PAYLOAD_BYTES];
+        w.broadcast(9, boundary.clone());
+        assert_eq!(w.broadcast_log_payload_bytes, MAX_BROADCAST_LOG_PAYLOAD_BYTES);
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, boundary)]);
+
+        w.broadcast(10, vec![1]);
+        assert!(w.broadcast_listener_overflowed(1));
+        assert!(!w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1), Err(BroadcastReadError::Overflowed));
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(10, vec![1])]);
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+    }
+
+    #[test]
+    fn individually_oversized_packet_fails_all_current_listeners() {
+        let mut w = BlockWorld::new(41);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        w.broadcast(9, vec![0; MAX_BROADCAST_LOG_PAYLOAD_BYTES + 1]);
+
+        assert!(w.broadcast_log.is_empty());
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+        for key in [1, 2] {
+            assert!(w.broadcast_listener_overflowed(key));
+            assert_eq!(w.take_broadcast_checked(key), Err(BroadcastReadError::Overflowed));
+        }
+    }
+
+    #[test]
+    fn oversized_targeted_packet_fails_only_its_live_recipient() {
+        let mut w = BlockWorld::new(44);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        w.send_to(2, 9, vec![0; MAX_BROADCAST_LOG_PAYLOAD_BYTES + 1]);
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(w.broadcast_listener_overflowed(2));
+        w.broadcast(10, vec![7]);
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(10, vec![7])]);
+        assert_eq!(w.take_broadcast_checked(2), Err(BroadcastReadError::Overflowed));
+
+        let mut absent = BlockWorld::new(45);
+        absent.register_broadcast_listener(1);
+        absent.send_to(99, 9, vec![0; MAX_BROADCAST_LOG_PAYLOAD_BYTES + 1]);
+        assert!(!absent.broadcast_listener_overflowed(1));
+        absent.broadcast(10, vec![8]);
+        assert_eq!(absent.take_broadcast_checked(1).unwrap(), vec![(10, vec![8])]);
+    }
+
+    #[test]
+    fn floods_definitely_irrelevant_to_a_listener_do_not_evict_it() {
+        let mut w = BlockWorld::new(46);
+        w.register_broadcast_listener(1); // floods are only for listener 2
+        w.register_broadcast_listener(2);
+        for id in 0..=MAX_BROADCAST_LOG_ENTRIES as u32 {
+            w.send_to(2, 9, id.to_be_bytes().to_vec());
+        }
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), Vec::new());
+        w.broadcast(10, vec![1]);
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(10, vec![1])]);
+        assert_eq!(w.take_broadcast_checked(2), Err(BroadcastReadError::Overflowed));
+
+        let mut excepted = BlockWorld::new(47);
+        excepted.register_broadcast_listener(1);
+        excepted.register_broadcast_listener(2);
+        for id in 0..=MAX_BROADCAST_LOG_ENTRIES as u32 {
+            excepted.broadcast_entity_except(9, id.to_be_bytes().to_vec(), (0.0, 0.0, 0.0), 64.0, Some(1));
+        }
+        assert!(!excepted.broadcast_listener_overflowed(1));
+        assert!(excepted.broadcast_listener_overflowed(2));
+        excepted.broadcast(10, vec![2]);
+        assert_eq!(excepted.take_broadcast_checked(1).unwrap(), vec![(10, vec![2])]);
+    }
+
+    #[test]
+    fn compaction_removes_interleaved_entries_consumed_or_irrelevant_to_everyone() {
+        let mut w = BlockWorld::new(49);
+        w.register_broadcast_listener(1); // leaves the shared packet unread
+        w.register_broadcast_listener(2); // drains its own packets
+        w.broadcast(1, vec![0xAA]);
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(1, vec![0xAA])]);
+        for id in 0..=(MAX_BROADCAST_LOG_ENTRIES + 2) as u32 {
+            w.send_to(2, 9, id.to_be_bytes().to_vec());
+            assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, id.to_be_bytes().to_vec())]);
+        }
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(!w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(1, vec![0xAA])]);
+        assert!(w.broadcast_log.is_empty());
+
+        let mut excepted = BlockWorld::new(50);
+        excepted.register_broadcast_listener(1);
+        excepted.register_broadcast_listener(2);
+        excepted.broadcast(1, vec![0xBB]);
+        assert_eq!(excepted.take_broadcast_checked(2).unwrap(), vec![(1, vec![0xBB])]);
+        for id in 0..=(MAX_BROADCAST_LOG_ENTRIES + 2) as u32 {
+            excepted.broadcast_entity_except(9, id.to_be_bytes().to_vec(), (0.0, 0.0, 0.0), 64.0, Some(1));
+            assert_eq!(excepted.take_broadcast_checked(2).unwrap(), vec![(9, id.to_be_bytes().to_vec())]);
+        }
+        assert!(!excepted.broadcast_listener_overflowed(1));
+        assert!(!excepted.broadcast_listener_overflowed(2));
+        assert_eq!(excepted.take_broadcast_checked(1).unwrap(), vec![(1, vec![0xBB])]);
+        assert!(excepted.broadcast_log.is_empty());
+    }
+
+    #[test]
+    fn few_shared_packets_do_not_make_the_lightly_lagging_listener_lose_to_flood() {
+        let mut w = BlockWorld::new(51);
+        w.register_broadcast_listener(1); // one unread shared packet
+        w.register_broadcast_listener(2);
+        w.broadcast(1, vec![0xCC]);
+        assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(1, vec![0xCC])]);
+        for id in 0..=MAX_BROADCAST_LOG_ENTRIES as u32 {
+            w.send_to(2, 9, id.to_be_bytes().to_vec());
+        }
+
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(w.broadcast_listener_overflowed(2));
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(1, vec![0xCC])]);
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+        assert!(w.broadcast_log.is_empty());
+    }
+
+    #[test]
+    fn listeners_consuming_at_the_same_rate_do_not_overflow() {
+        let mut w = BlockWorld::new(52);
+        w.register_broadcast_listener(1);
+        w.register_broadcast_listener(2);
+        for id in 0..(MAX_BROADCAST_LOG_ENTRIES as u32 + 100) {
+            let payload = id.to_be_bytes().to_vec();
+            w.broadcast(9, payload.clone());
+            assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(9, payload.clone())]);
+            assert_eq!(w.take_broadcast_checked(2).unwrap(), vec![(9, payload)]);
+        }
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert!(!w.broadcast_listener_overflowed(2));
+        assert!(w.broadcast_log.is_empty());
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+    }
+
+    #[test]
+    fn payload_capacity_is_shrunk_and_capacity_is_charged_to_the_budget() {
+        let mut w = BlockWorld::new(48);
+        w.register_broadcast_listener(1);
+        let mut payload = Vec::with_capacity(MAX_BROADCAST_LOG_PAYLOAD_BYTES * 2);
+        payload.push(1);
+        w.broadcast(9, payload);
+        assert!(!w.broadcast_listener_overflowed(1));
+        assert_eq!(w.broadcast_log_payload_bytes, w.broadcast_log[0].payload.capacity());
+        assert!(w.broadcast_log_payload_bytes <= MAX_BROADCAST_LOG_PAYLOAD_BYTES);
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(9, vec![1])]);
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+    }
+
+    #[test]
+    fn overflow_marker_is_sticky_until_cleanup_then_same_key_can_rejoin() {
+        let mut w = BlockWorld::new(42);
+        w.register_broadcast_listener(1);
+        w.broadcast(9, vec![0; MAX_BROADCAST_LOG_PAYLOAD_BYTES + 1]);
+        assert_eq!(w.take_broadcast_checked(1), Err(BroadcastReadError::Overflowed));
+
+        w.register_broadcast_listener(1);
+        assert_eq!(w.take_broadcast_checked(1), Err(BroadcastReadError::Overflowed));
+        w.drop_broadcast_listener(1);
+        w.register_broadcast_listener(1);
+        assert!(!w.broadcast_listener_overflowed(1));
+        w.broadcast(10, vec![7]);
+        assert_eq!(w.take_broadcast_checked(1).unwrap(), vec![(10, vec![7])]);
+    }
+
+    #[test]
+    fn no_listeners_never_accumulate_broadcast_payloads() {
+        let mut w = BlockWorld::new(43);
+        w.broadcast(9, vec![1; 1024]);
+        w.send_to(99, 10, vec![2; 2048]);
+        assert!(w.broadcast_log.is_empty());
+        assert_eq!(w.broadcast_log_payload_bytes, 0);
+    }
+
+    #[test]
     fn cactus_age_grows_segments_and_caps_the_column_at_three() {
         let mut w = BlockWorld::new(160);
         w.get_or_generate(0, 0);
@@ -23096,7 +24592,7 @@ mod broadcast_tests {
         w.set_block((covered.0, covered.1 - 1, covered.2), stone);
         w.set_block(covered, grass);
         w.set_block((covered.0, covered.1 + 1, covered.2), stone);
-        assert!(!w.grass_can_stay_alive(covered));
+        assert_eq!(w.grass_can_stay_alive(covered), Some(false));
         let changes = w.random_tick_other(covered, grass);
         assert_eq!(w.block(covered), Some(dirt));
         assert!(changes.iter().any(|(pos, state)| *pos == covered && *state == crate::block_states::state_of(dirt)));
@@ -23104,7 +24600,138 @@ mod broadcast_tests {
         w.set_block((snow_capped.0, snow_capped.1 - 1, snow_capped.2), dirt);
         w.set_block(snow_capped, grass);
         w.set_block((snow_capped.0, snow_capped.1 + 1, snow_capped.2), snow);
-        assert!(w.grass_can_stay_alive(snow_capped), "one snow layer does not smother grass");
+        assert_eq!(w.grass_can_stay_alive(snow_capped), Some(true), "one snow layer does not smother grass");
+    }
+
+    #[test]
+    fn grass_dies_under_a_waterlogged_block_with_full_source_fluid() {
+        let mut w = BlockWorld::new(1661);
+        w.get_or_generate(0, 0);
+        let grass = crate::worldgen::block_id("grass_block").expect("grass block");
+        let sign = crate::worldgen::block_id("oak_wall_sign").expect("oak wall sign");
+        let pos = (8, 120, 8);
+        w.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::STONE);
+        w.set_block((pos.0, pos.1 + 1, pos.2 + 1), crate::worldgen::STONE);
+        w.set_block(pos, grass);
+        assert!(w.set_block_with_props((pos.0, pos.1 + 1, pos.2), sign, &[
+            ("facing", "north"), ("waterlogged", "false"),
+        ]));
+        assert!(crate::light_engine::opacity_for_state(sign, w.state_at((pos.0, pos.1 + 1, pos.2)))
+            < crate::lighting::MAX_LIGHT_LEVEL,
+            "the dry sign fixture must not independently smother grass");
+        assert_eq!(w.grass_can_stay_alive(pos), Some(true), "dry sign does not smother grass");
+        w.random_tick_other(pos, grass);
+        assert_eq!(w.block(pos), Some(grass), "dry sign must not wilt grass during its real tick");
+
+        assert!(w.set_block_with_props((pos.0, pos.1 + 1, pos.2), sign, &[
+            ("facing", "north"), ("waterlogged", "true"),
+        ]));
+        assert_eq!(w.fluid_occupancy_state((pos.0, pos.1 + 1, pos.2)).map(|state| state.kind),
+            Some(crate::fluids::FluidKind::Water));
+        assert_eq!(w.grass_can_stay_alive(pos), Some(false),
+            "vanilla checks the full source FluidState before block opacity");
+        assert_eq!(w.grass_can_propagate(pos), Some(false));
+        let changes = w.random_tick_other(pos, grass);
+        let dirt = crate::worldgen::block_id("dirt").expect("dirt");
+        assert_eq!(w.block(pos), Some(dirt), "the actual grass random tick must revert to dirt");
+        assert!(changes.iter().any(|(changed, state)| *changed == pos
+            && *state == crate::block_states::state_of(dirt)));
+        assert!(!w.fluid.has_scheduled_tick((pos.0, pos.1 + 1, pos.2), crate::fluids::FluidKind::Water),
+            "waterlogged occupancy must not enqueue a liquid-block tick");
+        assert!(w.fluid_state((pos.0, pos.1 + 1, pos.2)).is_none(),
+            "waterlogged occupancy must not become a fluid-tick cell");
+    }
+
+    #[test]
+    fn grass_random_tick_uses_native_can_stay_fixture_states_and_unknown_is_noop() {
+        let fixtures: &[(&str, &[(&str, &str)], bool)] = &[
+            ("oak_stairs", &[
+                ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "false"),
+            ], false),
+            ("oak_slab", &[("type", "bottom"), ("waterlogged", "false")], false),
+            ("air", &[], true),
+            ("oak_wall_sign", &[("facing", "north"), ("waterlogged", "false")], true),
+            ("oak_wall_sign", &[("facing", "north"), ("waterlogged", "true")], false),
+        ];
+        for (index, (above_name, props, should_survive)) in fixtures.iter().enumerate() {
+            let mut w = BlockWorld::new(0x6a55 + index as u64);
+            w.get_or_generate(0, 0);
+            let grass = crate::worldgen::block_id("grass_block").expect("grass block");
+            let above_id = crate::worldgen::block_id(above_name).expect("fixture block");
+            let pos = (8, 120, 8);
+            let above = (pos.0, pos.1 + 1, pos.2);
+            // Keep the four random spread candidates from changing the fixture;
+            // only the upper state under test can affect this assertion.
+            for dy in -3..=1 {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let p = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+                        if p != pos && p != above {
+                            w.set_block(p, crate::worldgen::STONE);
+                        }
+                    }
+                }
+            }
+            w.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::STONE);
+            w.set_block(pos, grass);
+            if props.is_empty() {
+                w.set_block(above, above_id);
+            } else {
+                assert!(w.set_block_with_props(above, above_id, props), "fixture properties must resolve");
+                assert_eq!(crate::block_states::block_of_state(w.state_at(above)), Some(above_id),
+                    "fixture must retain the requested Native state");
+            }
+
+            let grass_state = w.state_at(pos);
+            assert_eq!(w.grass_can_stay_alive(pos), Some(*should_survive), "{above_name} {props:?}");
+            let changes = w.random_tick_other(pos, grass);
+            assert_eq!(w.block(pos) == Some(grass), *should_survive, "random tick: {above_name} {props:?}");
+            if !should_survive {
+                assert!(changes.iter().any(|(changed, _)| *changed == pos),
+                    "dead grass must publish its dirt transition");
+            }
+            assert_eq!(crate::block_states::block_of_state(grass_state), Some(grass));
+        }
+
+        // Exercise current snowy=true survival through the production
+        // random-tick handler. The data-module test separately checks both
+        // exported table rows directly; propagation itself uses default grass.
+        let mut snowy = BlockWorld::new(0x6a65);
+        snowy.get_or_generate(0, 0);
+        let grass = crate::worldgen::block_id("grass_block").expect("grass block");
+        let stairs = crate::worldgen::block_id("oak_stairs").expect("stairs");
+        let pos = (8, 120, 8);
+        snowy.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::STONE);
+        assert!(snowy.set_block_with_props(pos, grass, &[("snowy", "true")]));
+        assert_eq!(snowy.state_at(pos), 8, "fixture selects Native snowy=true grass row");
+        assert!(snowy.set_block_with_props((pos.0, pos.1 + 1, pos.2), stairs, &[
+            ("facing", "north"), ("half", "bottom"), ("shape", "straight"), ("waterlogged", "false"),
+        ]));
+        snowy.random_tick_other(pos, grass);
+        assert_eq!(snowy.block(pos), Some(crate::worldgen::block_id("dirt").expect("dirt")),
+            "the snowy=true row must retain its pinned state-aware occlusion decision");
+
+        let mut w = BlockWorld::new(0x6a66);
+        w.get_or_generate(0, 0);
+        let grass = crate::worldgen::block_id("grass_block").expect("grass block");
+        let pos = (8, w.max_y() - 1, 8);
+        w.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::STONE);
+        w.set_block(pos, grass);
+        assert_eq!(w.block((pos.0, pos.1 + 1, pos.2)), None, "upper state is outside the loaded world");
+        assert_eq!(w.grass_can_stay_alive(pos), None);
+        assert!(w.random_tick_other(pos, grass).is_empty(), "unknown upper state must not publish changes");
+        assert_eq!(w.block(pos), Some(grass), "unknown must not wilt grass");
+
+        let mut malformed = BlockWorld::new(0x6a67);
+        malformed.get_or_generate(0, 0);
+        malformed.set_block((8, 119, 8), crate::worldgen::STONE);
+        malformed.set_block((8, 121, 8), crate::worldgen::STONE);
+        malformed.set_block((8, 120, 8), grass);
+        malformed.states.insert((8, 120, 8), u32::MAX);
+        assert_eq!(malformed.grass_can_stay_alive((8, 120, 8)), None,
+            "a corrupt state overlay must not be hidden by state_at's default fallback");
+        assert!(malformed.random_tick_other((8, 120, 8), grass).is_empty());
+        assert_eq!(malformed.block((8, 120, 8)), Some(grass));
     }
 
     #[test]
@@ -23117,7 +24744,8 @@ mod broadcast_tests {
         let source = (8, 120, 8);
         let target = (9, 120, 8);
         w.set_block((8, 119, 8), crate::worldgen::STONE);
-        w.set_block(source, grass);
+        assert!(w.set_block_with_props(source, grass, &[("snowy", "true")]));
+        assert_eq!(w.state_at(source), 8, "random tick starts with snowy=true state");
         for dy in -3..=1 {
             for dz in -1..=1 {
                 for dx in -1..=1 {
@@ -23129,7 +24757,7 @@ mod broadcast_tests {
             }
         }
         w.set_block((target.0, target.1 + 1, target.2), snow);
-        assert!(w.grass_can_propagate(target));
+        assert_eq!(w.grass_can_propagate(target), Some(true));
 
         for _ in 0..512 {
             w.random_tick_other(source, grass);
@@ -23393,6 +25021,30 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
 
     fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
         self.inv.set_slot(inv_slot, stack);
+    }
+}
+
+#[cfg(test)]
+mod player_shift_input_tests {
+    use super::*;
+
+    #[test]
+    fn shift_input_is_session_runtime_state_and_clears_on_respawn_and_disconnect() {
+        let mut world = BlockWorld::new(42);
+        let key = 0x5151;
+        let token = 71;
+        let uuid = [0x51; 16];
+        let prepared = world.prepare_player_session_state(uuid, "ShiftInput").unwrap();
+        world.commit_player_session_state(key, token, "ShiftInput", uuid, prepared).unwrap();
+
+        world.set_player_shift_key_down(key, true);
+        assert!(world.player_shift_key_down(key));
+        assert!(world.respawn_player(key));
+        assert!(!world.player_shift_key_down(key), "respawn replaces the input-bearing entity");
+
+        world.set_player_shift_key_down(key, true);
+        world.leave_player_session(key, token, false).expect("disconnect cleanup owns the session");
+        assert!(!world.player_shift_key_down(key), "disconnect cannot leave a stale held key");
     }
 }
 
@@ -24240,7 +25892,7 @@ mod creative_mode_authority_tests {
     fn creative_world(key: u64, held: Stack) -> BlockWorld {
         let mut world = BlockWorld::new(42);
         world.get_or_generate(0, 0);
-        world.set_player_pos(key, (8.0, 62.0, 8.0));
+        world.set_player_pos(key, (5.5, 69.0, 5.5));
         world.set_player_game_mode(key, GameMode::Creative);
         world.join_inventory(key).set_slot(0, held);
         world

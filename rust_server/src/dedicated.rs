@@ -290,7 +290,18 @@ pub async fn run_dedicated() {
     // dropping `Lines<Stdin>` after stop can discard already-buffered retries.
     let stdin = tokio::io::stdin();
     let mut console = tokio::io::BufReader::new(stdin).lines();
-    run_console_loop(state.clone(), &mut console).await;
+    let console_result = tokio::select! {
+        biased;
+        result = &mut world_ticker => Some(result),
+        _ = run_console_loop(state.clone(), &mut console) => None,
+    };
+    let ticker_completed_in_supervisor = console_result.is_some();
+    let mut ticker_failure = console_result.and_then(|result| {
+        classify_ticker_completion(
+            result,
+            state.stop_requested.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    });
 
     // A console, RCON, or management stop command closes admission atomically.
     // Repeat it here for compatibility with callers that only set the legacy
@@ -298,15 +309,20 @@ pub async fn run_dedicated() {
     state.begin_draining();
     state.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
     game_shutdown_tx.send_replace(true);
-    match tokio::time::timeout(std::time::Duration::from_secs(60), &mut world_ticker).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => eprintln!("World ticker task ended with an error: {error}"),
-        Err(_) => {
-            eprintln!("World ticker did not stop before the shutdown barrier; retaining world lock instead of saving a racing snapshot");
-            std::future::pending::<()>().await;
+    if !ticker_completed_in_supervisor {
+        if let Err(error) = stop_and_join_world_ticker(
+            &mut world_ticker,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(5),
+        ).await {
+            ticker_failure = Some(error);
         }
     }
     await_game_listener_drain(state.clone(), game_listener.await).await;
+
+    if let Some(error) = ticker_failure {
+        return strand_after_ticker_failure(state, world_ticker, error).await;
+    }
 
     if let Err(error) = run_final_save_loop(&state, &mut console).await {
         eprintln!("Dedicated server stopped without a confirmed final save: {error}");
@@ -413,6 +429,54 @@ async fn await_game_listener_drain(
         }
     }
     let _state = state;
+    std::future::pending::<()>().await;
+}
+
+fn classify_ticker_completion(
+    result: Result<(), tokio::task::JoinError>,
+    expected_stop: bool,
+) -> Option<String> {
+    match result {
+        Ok(()) if expected_stop => None,
+        Ok(()) => Some("ticker exited while the dedicated server was accepting requests".into()),
+        Err(error) => Some(format!("ticker task ended unexpectedly: {error}")),
+    }
+}
+
+/// A stop timeout is only a request to cancel. The shutdown barrier advances
+/// only after JoinHandle completion is observed. The ticker has no await while
+/// it owns `world`, so cooperative cancellation lands between complete ticks.
+async fn stop_and_join_world_ticker(
+    ticker: &mut tokio::task::JoinHandle<()>,
+    grace: std::time::Duration,
+    cancel_grace: std::time::Duration,
+) -> Result<(), String> {
+    match tokio::time::timeout(grace, &mut *ticker).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!("ticker task ended unexpectedly: {error}")),
+        Err(_) => {
+            ticker.abort();
+            match tokio::time::timeout(cancel_grace, &mut *ticker).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) if error.is_cancelled() => Ok(()),
+                Ok(Err(error)) => Err(format!("ticker failed while stopping: {error}")),
+                Err(_) => Err("ticker abort was requested but task termination was not confirmed".into()),
+            }
+        }
+    }
+}
+
+/// Keep the dedicated owner and ticker handle alive when a tick may have
+/// stopped partway through. The listener has already been joined; no session
+/// recovery or final snapshot is safe after this point.
+async fn strand_after_ticker_failure(
+    state: Arc<ServerState>,
+    ticker: tokio::task::JoinHandle<()>,
+    error: String,
+) {
+    eprintln!("Dedicated server is stranded: world ticker termination was not a verified complete tick boundary ({error}); final save was skipped and the world lock remains held");
+    let _state = state;
+    let _ticker = ticker;
     std::future::pending::<()>().await;
 }
 
@@ -836,6 +900,85 @@ mod final_save_tests {
             "the explicitly completed listener path reaches final save");
 
         drop(state);
+        let name = world_dir.file_name().unwrap().to_string_lossy();
+        let _ = std::fs::remove_file(root.join(format!(".{name}.rust-local-server.lock")));
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ticker_abort_is_joined_before_shutdown_barrier() {
+        let mut ticker = tokio::spawn(std::future::pending::<()>());
+        stop_and_join_world_ticker(
+            &mut ticker,
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(1),
+        ).await.expect("abort completion must be awaited");
+        assert!(ticker.is_finished(), "shutdown must not pass before ticker JoinHandle completes");
+    }
+
+    #[tokio::test]
+    async fn ticker_panic_is_uncertain_even_after_shutdown_was_requested() {
+        let join_error = tokio::spawn(async { panic!("injected mid-tick failure") })
+            .await.expect_err("injected task must panic");
+        assert!(join_error.is_panic());
+        let failure = classify_ticker_completion(Err(join_error), true)
+            .expect("panic during a stop request still means tick completion is unproven");
+        assert!(failure.contains("ticker task ended unexpectedly"));
+
+        assert!(classify_ticker_completion(Ok(()), false).is_some(),
+            "normal early completion also closes admission as unexpected");
+        assert!(classify_ticker_completion(Ok(()), true).is_none(),
+            "only a clean exit after the stop barrier is normal");
+    }
+
+    #[tokio::test]
+    async fn uncertain_ticker_failure_keeps_dedicated_lock_and_skips_final_save() {
+        let root = std::env::temp_dir().join(format!(
+            "re_minecraft_dedicated_ticker_stranded_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let world_dir = root.join("world");
+        let state = ServerState::try_new_with_properties_path_at_world(
+            BTreeMap::from([("level-seed".to_string(), "42".to_string())]),
+            root.join("server.properties"),
+            world_dir.clone(),
+        ).expect("construct isolated dedicated world");
+        state.world.lock().unwrap_or_else(|error| error.into_inner())
+            .save_world().expect("write baseline world");
+        let level_path = world_dir.join("level.dat");
+        let sentinel = b"uncertain tick must not be finalized".to_vec();
+        std::fs::write(&level_path, &sentinel).unwrap();
+        state.begin_draining();
+
+        let mut ticker = tokio::spawn(async { panic!("injected tick panic") });
+        let join_error = (&mut ticker).await.expect_err("injected ticker must panic");
+        let failure = classify_ticker_completion(Err(join_error), true)
+            .expect("a panic leaves tick completion uncertain even during stop");
+        let mut strand_task = tokio::spawn(strand_after_ticker_failure(state, ticker, failure));
+        // The strand task itself must be the only remaining owner of ServerState;
+        // otherwise the caller's Arc would mask a missing lock retention.
+        let parked = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            &mut strand_task,
+        ).await;
+        assert!(parked.is_err(), "uncertain ticker failure must park without reporting success");
+        assert!(!strand_task.is_finished(), "stranded owner task must remain parked");
+        assert_eq!(std::fs::read(&level_path).unwrap(), sentinel,
+            "the stranded path must not call final_save_attempt");
+        assert!(acquire_dedicated_world_lock(&world_dir).unwrap_err().contains("already open"),
+            "the parked world owner keeps the lock");
+
+        strand_task.abort();
+        let join_error = strand_task.await.expect_err("test must stop the parked owner task");
+        assert!(join_error.is_cancelled());
+        let (locked_world, lock_file) = acquire_dedicated_world_lock(&world_dir)
+            .expect("world lock becomes available only after the strand task is joined");
+        assert_eq!(locked_world, std::fs::canonicalize(&world_dir).unwrap());
+        drop(lock_file);
         let name = world_dir.file_name().unwrap().to_string_lossy();
         let _ = std::fs::remove_file(root.join(format!(".{name}.rust-local-server.lock")));
         let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
