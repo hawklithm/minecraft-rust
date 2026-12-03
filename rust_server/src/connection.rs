@@ -3027,6 +3027,13 @@ async fn configuration_stage(
                         }
                         player.report(p.clone(), on_ground);
                         let previous_pos = world.players.get(&player_key).copied();
+                        // MC30-02: server-side fall damage from the reported Y
+                        // delta, mirroring `LivingEntity#checkFallDamage`. The
+                        // tracker reads the pre-update position for the water
+                        // sample, so this runs before `set_player_pos`.
+                        if let Some(prev) = previous_pos {
+                            world.record_player_fall(player_key, prev.1, p.y, on_ground);
+                        }
                         world.set_player_pos(player_key, (p.x, p.y, p.z));
                         let accepted_chunk = (
                             (p.x / 16.0).floor() as i32,

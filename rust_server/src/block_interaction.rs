@@ -1198,6 +1198,10 @@ pub struct BlockWorld {
     /// death loot/experience drops exactly once per death. This per-player
     /// marker mirrors that guard and is cleared on respawn/session commit.
     pub player_death_loot_dropped: std::collections::BTreeSet<u64>,
+    /// MC30-02: server-side `Entity.fallDistance` per player, accumulated from
+    /// the client-reported `move_player_*` Y deltas (`LivingEntity#checkFallDamage`).
+    /// Cleared on landing (after damage), in water, and on respawn/teleport.
+    pub player_fall_distance: std::collections::BTreeMap<u64, f64>,
     /// E76: world clock (gameTime + overworld totalTicks).
     pub clock: crate::worldclock::WorldClock,
     clock_saved_data: crate::clock_saved_data::WorldClocksSavedData,
@@ -1508,6 +1512,7 @@ impl BlockWorld {
             last_vitals_tick: None,
             last_death_pos: std::collections::BTreeMap::new(),
             player_death_loot_dropped: std::collections::BTreeSet::new(),
+            player_fall_distance: std::collections::BTreeMap::new(),
             clock: crate::worldclock::WorldClock::default(),
             clock_saved_data: crate::clock_saved_data::WorldClocksSavedData::fresh(),
             weather: crate::worldclock::Weather::default(),
@@ -1955,6 +1960,7 @@ impl BlockWorld {
         self.player_pose_unknown.remove(&key);
         self.player_sprinting.remove(&key);
         self.player_death_loot_dropped.remove(&key);
+        self.player_fall_distance.remove(&key);
         self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         let crate::storage::StoredPlayer {
             dimension: _,
@@ -4744,6 +4750,69 @@ impl BlockWorld {
         std::mem::take(&mut self.pending_game_events)
     }
 
+    /// MC30-02: server-side fall damage from the client-reported
+    /// `move_player_*` motion, mirroring `LivingEntity#checkFallDamage`:
+    ///   - a downward airborne step accumulates `fallDistance`;
+    ///   - water resets `fallDistance` every step (`isInWater` branch);
+    ///   - on landing, `calculateFallDamage(fallDistance + 1e-6 - 3, …)` is
+    ///     dealt through the standard `hurt_player` pipeline with the vanilla
+    ///     `fall` damage type;
+    ///   - a single-step drop larger than a terminal-velocity step (> 10
+    ///     blocks) is treated as a teleport and resets the tracker.
+    ///
+    /// Bounded: player climbing is client-authoritative and not reset here
+    /// (no server ladder state); creative/spectator are already invulnerable
+    /// in `hurt_player`. Returns true when landing damage was dealt.
+    pub fn record_player_fall(
+        &mut self,
+        key: u64,
+        previous_y: f64,
+        new_y: f64,
+        on_ground: bool,
+    ) -> bool {
+        let drop = previous_y - new_y;
+        if drop > 10.0 {
+            // One tick cannot fall faster than terminal velocity (~3.92 b/t):
+            // a bigger downward step is a teleport, not falling.
+            self.player_fall_distance.insert(key, 0.0);
+            return false;
+        }
+        let (px, _, pz) = self.players.get(&key).copied().unwrap_or((0.0, new_y, 0.0));
+        let feet = (px.floor() as i32, new_y.floor() as i32, pz.floor() as i32);
+        let in_water = self
+            .fluid_kind_at(feet)
+            .map(|k| k == crate::fluids::FluidKind::Water)
+            .unwrap_or(false);
+        if in_water {
+            // `if (this.isInWater()) this.resetFallDistance();`
+            self.player_fall_distance.insert(key, 0.0);
+            return false;
+        }
+        if on_ground {
+            let fall_distance = self.player_fall_distance.get(&key).copied().unwrap_or(0.0);
+            self.player_fall_distance.insert(key, 0.0);
+            if fall_distance <= 0.0 {
+                return false;
+            }
+            let damage = crate::player_physics::fall_damage(
+                fall_distance,
+                1.0, // damage modifier (no feather-falling attribute yet)
+                3.0, // safe_fall_distance attribute default
+                1.0, // fall_damage_multiplier attribute default
+                false, // players are not in #fall_damage_immune
+            );
+            if damage <= 0 {
+                return false;
+            }
+            let source = crate::damage::DamageSource::of_type("fall");
+            return self.hurt_player(key, damage as f32, &source).is_some();
+        }
+        if drop > 0.0 {
+            *self.player_fall_distance.entry(key).or_insert(0.0) += drop;
+        }
+        false
+    }
+
     pub fn record_death(&mut self, key: u64) -> Vec<(u32, f64, f64, f64)> {
         let pos = self.players.get(&key).copied().unwrap_or((0.0, 64.0, 0.0));
         self.last_death_pos.insert(
@@ -5281,6 +5350,24 @@ impl BlockWorld {
         };
         let mut rng = crate::damage::Rng::new(self.seed.rotate_left(11) ^ id as u64);
         let outcome = crate::damage::apply(vitals, source, &ctx, amount, &mut rng)?;
+        // MC30-02: server-side knockback — a full-damage hit carries its
+        // `dealDefaultKnockback` velocity into the mob brain so the AI tick
+        // integrates it into the authoritative position (the client-side
+        // `set_entity_motion` packet alone is reverted by the next server
+        // position broadcast).
+        if outcome.took_full_damage {
+            if let Some((vx, _, vz)) = outcome.knockback {
+                // Create the brain on demand so a hit before the first AI tick
+                // still carries its knockback into the authoritative position.
+                let brain = self
+                    .mob_ai
+                    .brains
+                    .entry(id)
+                    .or_insert_with(|| crate::mob_ai::MobBrain::new(pos));
+                brain.kb_x = vx;
+                brain.kb_z = vz;
+            }
+        }
         let died = vitals.is_dead();
         if !died {
             return Some(MobHit { outcome, died: false, pos, path, drops: Vec::new(), extended_drops: Vec::new() });
@@ -5779,6 +5866,7 @@ impl BlockWorld {
         self.player_pose_unknown.remove(&key);
         self.player_sprinting.remove(&key);
         self.player_death_loot_dropped.remove(&key);
+        self.player_fall_distance.remove(&key);
         self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         // Respawn replaces the Native ServerPlayer entity; stale intents and its
         // Entity.random stream must not cross that entity boundary.
@@ -22362,6 +22450,57 @@ mod e71_tests {
             w.record_death(key).len(), 1,
             "a later death drops again after respawn"
         );
+    }
+
+    #[test]
+    fn player_fall_damage_accumulates_and_applies_on_landing() {
+        let key = 71;
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        // Controlled column: stone floor at y=61, air above, so the water
+        // sample in `record_player_fall` is deterministic.
+        for y in 61..=80 {
+            w.set_block(
+                (8, y, 8),
+                if y == 61 { crate::worldgen::STONE } else { crate::worldgen::AIR },
+            );
+        }
+        w.set_player_pos(key, (8.5, 80.0, 8.5));
+        // Two 4-block downward steps accumulate an 8-block fall.
+        assert!(!w.record_player_fall(key, 80.0, 76.0, false));
+        assert!(!w.record_player_fall(key, 76.0, 72.0, false));
+        assert_eq!(w.player_fall_distance[&key], 8.0);
+        // Landing: fall_damage(8, 1, 3, 1, false) = floor(8 + 1e-6 - 3) = 5.
+        assert!(w.record_player_fall(key, 72.0, 72.0, true));
+        let vitals = w.player_vitals(key).expect("vitals exist");
+        assert_eq!(vitals.health, 15.0, "an 8-block fall deals 5 damage");
+        // The tracker resets on landing.
+        assert_eq!(w.player_fall_distance[&key], 0.0);
+    }
+
+    #[test]
+    fn player_fall_damage_is_zero_below_the_safe_distance_and_resets_in_water() {
+        let key = 72;
+        let mut w = BlockWorld::new(42);
+        w.get_or_generate(0, 0);
+        for y in 61..=80 {
+            w.set_block(
+                (8, y, 8),
+                if y == 61 { crate::worldgen::STONE } else { crate::worldgen::AIR },
+            );
+        }
+        w.set_player_pos(key, (8.5, 80.0, 8.5));
+        // A 3-block fall is exactly the safe distance: no damage on landing.
+        assert!(!w.record_player_fall(key, 80.0, 77.0, false));
+        assert!(!w.record_player_fall(key, 77.0, 77.0, true));
+
+        // Water at the landing feet resets the accumulated fall distance.
+        w.set_player_pos(key, (8.5, 80.0, 8.5));
+        assert!(!w.record_player_fall(key, 80.0, 76.0, false));
+        assert_eq!(w.player_fall_distance[&key], 4.0);
+        w.set_block((8, 72, 8), crate::worldgen::block_id("water").unwrap());
+        assert!(!w.record_player_fall(key, 76.0, 72.0, false));
+        assert_eq!(w.player_fall_distance[&key], 0.0, "water resets the tracker");
     }
 
     #[test]

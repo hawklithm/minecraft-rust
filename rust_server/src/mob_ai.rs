@@ -117,6 +117,9 @@ pub const MOVEMENT_SPEED_DEFAULT: f64 = 0.7;
 /// LivingEntity.java:166,189,200 / Entity.java:200.
 pub const DEFAULT_BASE_GRAVITY: f64 = 0.08;
 pub const WATER_DRAG: f64 = 0.8;
+/// MC30-02: per-tick decay of the server-side knockback velocity carried by a
+/// full-damage hit (vanilla integrates `deltaMovement` with drag each tick).
+pub const KNOCKBACK_DECAY: f64 = 0.8;
 pub const SWIMMING_VERTICAL_SPEED: f64 = 0.04;
 pub const WATER_FLOW_SCALE: f64 = 0.014;
 pub const BASE_SWIM_SPEED: f64 = 0.02;
@@ -342,6 +345,12 @@ pub struct MobBrain {
     pub love_ticks: u32,
     /// E122: 生完之后 6000 tick 内不能再次发情（`Animal#resetLove`）。
     pub breed_cooldown: u32,
+    /// MC30-02: server-side knockback velocity carried by a full-damage hit
+    /// (`LivingEntity#dealDefaultKnockback`). The AI tick integrates it into
+    /// the authoritative position and decays it; the client-only
+    /// `set_entity_motion` packet is reverted by the next position broadcast.
+    pub kb_x: f64,
+    pub kb_z: f64,
 }
 
 impl MobBrain {
@@ -362,6 +371,8 @@ impl MobBrain {
             attack_cooldown: 0,
             love_ticks: 0,
             breed_cooldown: 0,
+            kb_x: 0.0,
+            kb_z: 0.0,
         }
     }
 }
@@ -635,6 +646,22 @@ impl MobAi {
                 stride *= PANIC_SPEED_MODIFIER;
             }
             let (mut nx, mut ny, mut nz) = old_pos;
+            // MC30-02: apply the server-side knockback velocity accumulated by
+            // a full-damage hit, then decay it. This moves the authoritative
+            // position so the next position broadcast is not reverted by the
+            // client-only `set_entity_motion` packet.
+            if brain.kb_x != 0.0 || brain.kb_z != 0.0 {
+                nx += brain.kb_x;
+                nz += brain.kb_z;
+                brain.kb_x *= KNOCKBACK_DECAY;
+                brain.kb_z *= KNOCKBACK_DECAY;
+                if brain.kb_x.abs() < 1e-9 {
+                    brain.kb_x = 0.0;
+                }
+                if brain.kb_z.abs() < 1e-9 {
+                    brain.kb_z = 0.0;
+                }
+            }
             if let Some((dx, dz)) = dir {
                 let candidate_x = nx + dx * stride;
                 let candidate_z = nz + dz * stride;
@@ -1238,6 +1265,42 @@ mod tests {
         assert_eq!(mob.y, 62.0, "grounded mob stays on the stone floor");
         assert!(ai.brains.contains_key(&2001));
         assert!(ai.brains[&2001].on_ground);
+    }
+
+    #[test]
+    fn full_damage_hit_knockback_moves_the_mob_authoritatively() {
+        let mut w = flat_world();
+        // A player far beyond the zombie chase range (35) but inside the monster
+        // despawn range (128): no chase goal, so only knockback moves the mob.
+        w.set_player_pos(1, (58.0, 62.0, 8.0));
+        add_mob(&mut w, 2005, "zombie", 8.0, 62.0, 8.0);
+        // Source on the +X side: the mob is knocked in -X (away from the source).
+        let source = crate::damage::DamageSource {
+            position: Some((12.0, 62.0, 8.0)),
+            ..crate::damage::DamageSource::of_type("player_attack")
+        };
+        let hit = w.hurt_mob(2005, 1.0, &source).expect("a non-lethal hit");
+        assert!(!hit.died);
+        let kb_x = w
+            .mob_ai
+            .brains
+            .get(&2005)
+            .expect("brain created on hit")
+            .kb_x;
+        assert!(kb_x < 0.0, "knockback points away from the source: {kb_x}");
+        assert_eq!(w.mob_ai.brains.get(&2005).unwrap().kb_z, 0.0);
+
+        // Use the production `BlockWorld::tick_ai` path (which moves the
+        // world's own `MobAi`, carrying the knockback brain, through a tick).
+        let before = w.mobs.get(&2005).unwrap().x;
+        w.tick_ai();
+        let after = w.mobs.get(&2005).unwrap().x;
+        assert!(
+            after < before,
+            "the AI tick integrates the knockback into the authoritative position"
+        );
+        let decayed = w.mob_ai.brains.get(&2005).unwrap().kb_x;
+        assert!(decayed.abs() < kb_x.abs(), "the knockback velocity decays");
     }
 
     #[test]
