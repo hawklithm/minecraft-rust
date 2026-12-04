@@ -1070,6 +1070,8 @@ pub struct BlockWorld {
     /// Immediate block changes caused by chunk-generation post-processing,
     /// sent through the existing fluid update broadcast path on the next tick.
     pending_fluid_updates: Vec<(Pos,u32)>,
+    pending_tnt_power_checks: std::collections::BTreeSet<Pos>,
+    processing_tnt_power_checks: bool,
     /// Persisted generation markers waiting for their complete 3x3 horizontal
     /// neighborhood. The queue is runtime-only; the marker list in each chunk
     /// remains the durable source of truth.
@@ -1509,16 +1511,25 @@ impl BlockWorld {
     pub fn max_y(&self) -> i32 { self.min_y() + HEIGHT }
 
     pub(crate) fn prime_tnt(&mut self, pos: Pos, owner: Option<u32>, fuse: i32, play_sound: bool) -> bool {
-        if self.block(pos).map(block_name_of) != Some("tnt")
+        if !(1..=80).contains(&fuse) || (pos.0 as f64 + 0.5).abs() > 30_000_000.0
+            || (pos.2 as f64 + 0.5).abs() > 30_000_000.0 || (pos.1 as f64).abs() > 20_000_000.0
+            || self.block(pos).map(block_name_of) != Some("tnt")
             || matches!(self.game_rules.get("minecraft:tnt_explodes"),
                 Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return false; }
+        if !self.set_block(pos, crate::worldgen::AIR) { return false; }
+        self.spawn_primed_tnt(pos, owner, fuse, play_sound)
+    }
+
+    fn spawn_primed_tnt(&mut self, pos: Pos, owner: Option<u32>, fuse: i32, play_sound: bool) -> bool {
+        if matches!(self.game_rules.get("minecraft:tnt_explodes"),
+            Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) || !(1..=80).contains(&fuse) { return false; }
         let angle = self.next_item_random() * std::f64::consts::TAU;
         let id = self.take_entity_id();
         let entity = crate::primed_tnt::PrimedTnt {
             id, pos: (pos.0 as f64 + 0.5, pos.1 as f64, pos.2 as f64 + 0.5),
             velocity: (-angle.sin() * 0.02, 0.2, -angle.cos() * 0.02), fuse, owner,
         };
-        if !entity.validate() || !self.set_block(pos, crate::worldgen::AIR) { return false; }
+        if !entity.validate() { return false; }
         self.broadcast_entity(crate::game_packets_data::CB_ADD_ENTITY, entity.add_packet(), entity.pos, 160.0);
         self.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_DATA, entity.fuse_packet(), entity.pos, 160.0);
         if play_sound {
@@ -1552,6 +1563,8 @@ impl BlockWorld {
             fluid_levels: HashMap::new(),
             fluid: crate::fluid_dynamics::FluidRuntime::new(),
             pending_fluid_updates: Vec::new(),
+            pending_tnt_power_checks: std::collections::BTreeSet::new(),
+            processing_tnt_power_checks: false,
             pending_fluid_marker_chunks: std::collections::VecDeque::new(),
             queued_fluid_marker_chunks: std::collections::HashSet::new(),
             processing_fluid_marker_pump: false,
@@ -9448,6 +9461,7 @@ impl BlockWorld {
                 self.gravity_queue.insert((x, y + 1, z));
             }
         }
+        self.broadcast_tnt_power_changes();
         true
     }
 
@@ -9467,6 +9481,8 @@ impl BlockWorld {
         if !self.set_block(pos, block_id) {
             return false;
         }
+        // onPlace may already have primed and removed powered TNT.
+        if self.block(pos) != Some(block_id) { return true; }
         let default = crate::block_states::state_of(block_id);
         // Resolve through the checked property table. The current API retains
         // its default-state fallback for malformed input, but runtime stages
@@ -9489,6 +9505,8 @@ impl BlockWorld {
 // placed (the resolved state, not
         // the block's default state).
         self.prop_broadcast.push((pos, self.state_at(pos)));
+        self.queue_adjacent_tnt_power_checks(pos);
+        self.broadcast_tnt_power_changes();
         true
     }
 
@@ -11551,6 +11569,7 @@ impl BlockWorld {
     /// `LiquidBlock.neighborChanged` / `updateShape` (schedule a fluid tick) and
     /// `LiquidBlock.shouldSpreadLiquid` (the lava + water conversions).
     pub fn notify_block_change(&mut self, pos: Pos) {
+        self.queue_adjacent_tnt_power_checks(pos);
         // E141: `ServerLevel.tick` 的 debug listener —— 每次邻居更新广播一条
         // `neighbor_updates`（`DebugSubscription.Event`，值就是更新的方块坐标）。
         if self.has_debug_subscriber(crate::debug_sub::SUB_NEIGHBOR_UPDATES) {
@@ -11584,6 +11603,81 @@ impl BlockWorld {
             let delay = self.fluid.tick_delay(kind);
             self.fluid.schedule(p, kind, delay);
         }
+    }
+
+    fn queue_adjacent_tnt_power_checks(&mut self, pos: Pos) {
+        use crate::core::Direction;
+        for offset in std::iter::once((0, 0, 0)).chain(
+            [Direction::Down, Direction::Up, Direction::North, Direction::South, Direction::West, Direction::East]
+                .into_iter().map(Direction::as_vec)) {
+            let candidate = (pos.0 + offset.0, pos.1 + offset.1, pos.2 + offset.2);
+            if self.block(candidate).map(block_name_of) == Some("tnt") {
+                self.pending_tnt_power_checks.insert(candidate);
+            }
+        }
+    }
+
+    fn process_tnt_power_checks(&mut self) -> Vec<Pos> {
+        if self.processing_tnt_power_checks { return Vec::new(); }
+        self.processing_tnt_power_checks = true;
+        let mut ignited = Vec::new();
+        while !self.pending_tnt_power_checks.is_empty() {
+            let checks = std::mem::take(&mut self.pending_tnt_power_checks);
+            for pos in checks {
+                if self.block(pos).map(block_name_of) == Some("tnt") && self.tnt_has_neighbor_signal(pos)
+                    && self.prime_tnt(pos, None, 80, true) { ignited.push(pos); }
+            }
+        }
+        self.processing_tnt_power_checks = false;
+        ignited
+    }
+
+    fn broadcast_tnt_power_changes(&mut self) {
+        for pos in self.process_tnt_power_checks() {
+            self.prop_broadcast.push((pos, crate::block_states::state_of(crate::worldgen::AIR)));
+        }
+    }
+
+    /// Direct adjacent sources currently represented by block state or the
+    /// redstone runtime. Strong power relayed through conductors is separate.
+    fn tnt_has_neighbor_signal(&self, pos: Pos) -> bool {
+        use crate::core::Direction;
+        for direction in [Direction::Down, Direction::Up, Direction::North, Direction::South, Direction::West, Direction::East] {
+            let step = direction.as_vec();
+            let source = (pos.0 + step.0, pos.1 + step.1, pos.2 + step.2);
+            let Some(id) = self.block(source) else { continue };
+            let name = block_name_of(id);
+            let state = self.state_at(source);
+            let powered = crate::state_props::state_value(state, "powered") == Some("true");
+            let lit = crate::state_props::state_value(state, "lit") == Some("true");
+            let direction_name = match direction { Direction::North => "north", Direction::South => "south",
+                Direction::West => "west", Direction::East => "east", Direction::Up => "up", Direction::Down => "down" };
+            let emits = match name {
+                "redstone_block" => true,
+                "lever" => powered,
+                name if name.ends_with("_button") => powered,
+                name if name.ends_with("_pressure_plate") => powered || crate::state_props::state_value(state, "power")
+                    .and_then(|value| value.parse::<u8>().ok()).is_some_and(|power| power > 0),
+                "redstone_torch" => lit && direction != Direction::Up,
+                "redstone_wall_torch" => lit && crate::state_props::state_value(state, "facing") != Some(direction_name),
+                "repeater" | "comparator" => self.redstone.signal_from(source, direction) > 0
+                    || (powered && crate::state_props::state_value(state, "facing") == Some(direction_name)),
+                "redstone_wire" => {
+                    let power = self.redstone.wire_power(source).max(crate::state_props::state_value(state, "power")
+                        .and_then(|value| value.parse::<i32>().ok()).unwrap_or(0));
+                    let side = match direction { Direction::North => Some("south"), Direction::South => Some("north"),
+                        Direction::West => Some("east"), Direction::East => Some("west"), _ => None };
+                    power > 0 && (direction == Direction::Up || side.is_some_and(|side|
+                        crate::state_props::state_value(state, side).is_some_and(|value| value != "none")))
+                }
+                "daylight_detector" => self.redstone.devices.get(&source).is_some_and(|device| device.power > 0)
+                    || crate::state_props::state_value(state, "power").and_then(|value| value.parse::<u8>().ok())
+                        .is_some_and(|power| power > 0),
+                _ => false,
+            };
+            if emits { return true; }
+        }
+        false
     }
 
     /// `LiquidBlock.shouldSpreadLiquid`
@@ -11874,7 +11968,7 @@ impl BlockWorld {
 
         // 原生 checkBurnOut（FireBlock.java:148-155）：对 6 个直接邻居，
         // 以 burn odds / chance 掷骰；命中时按 1/(age+10)*5 概率把该邻居
-        // 变成更老的火，否则移除（TNT 引燃暂未实现）。
+        // 变成更老的火，否则移除；被烧到的 TNT 随后按原版点燃。
         for (dir, chance) in [
             ((1, 0, 0), 300u32), ((-1, 0, 0), 300),
             ((0, -1, 0), 250), ((0, 1, 0), 250),
@@ -11887,7 +11981,8 @@ impl BlockWorld {
             if burn == 0 || self.crops.next_u32() % chance >= burn {
                 continue;
             }
-            if self.crops.next_u32() % (new_age + 10) < 5 {
+            let was_tnt = self.block(n).map(block_name_of) == Some("tnt");
+            if self.crops.next_u32() % (new_age + 10) < 5 && !self.is_raining_at(n) {
                 let child_age = (new_age + self.crops.next_u32() % 5 / 4).min(15);
                 let fire = crate::worldgen::block_id("fire").unwrap_or(0);
                 let props = [
@@ -11913,6 +12008,7 @@ impl BlockWorld {
                 self.set_block_raw(n, crate::worldgen::AIR);
                 self.prop_broadcast.push((n, 0));
             }
+            if was_tnt { self.spawn_primed_tnt(n, None, 80, true); }
         }
 
         // 向邻居蔓延（FireBlock.java:156-180）：目标必须是空气，
@@ -12299,8 +12395,10 @@ impl BlockWorld {
 
     pub fn tick_redstone(&mut self) -> crate::redstone_runtime::RedstoneOutcome {
         let mut rt = std::mem::take(&mut self.redstone);
-        let outcome = rt.tick(self);
+        let mut outcome = rt.tick(self);
         self.redstone = rt;
+        for (pos, _) in &outcome.block_updates { self.queue_adjacent_tnt_power_checks(*pos); }
+        for pos in self.process_tnt_power_checks() { outcome.block_updates.push((pos, crate::worldgen::AIR)); }
         outcome
     }
 
@@ -13242,6 +13340,24 @@ impl PlayerInteraction {
         self.ack(hit.sequence);
         if !self.within_interaction_reach(world, hit.pos) {
             return Vec::new();
+        }
+        if hit.hand == 0 && world.block(hit.pos).map(block_name_of) == Some("lever") {
+            if self.player_key.and_then(|key| world.player_vitals(key))
+                .is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return Vec::new(); }
+            let state = world.state_at(hit.pos);
+            let Some((_, mut properties)) = crate::state_props::state_values(state) else { return Vec::new() };
+            let Some(id) = world.block(hit.pos) else { return Vec::new() };
+            let Some((_, powered)) = properties.iter_mut().find(|(name, _)| *name == "powered") else { return Vec::new() };
+            let enabled = *powered != "true";
+            *powered = if enabled { "true" } else { "false" };
+            if !world.set_block_with_props(hit.pos, id, &properties) { return Vec::new(); }
+            if let Some(sound) = crate::sound_particle::sound_holder_wire_id("block.lever.click") {
+                let seed = world.sound_seed_generator.next_long();
+                let pos = (hit.pos.0 as f64 + 0.5, hit.pos.1 as f64 + 0.5, hit.pos.2 as f64 + 0.5);
+                let payload = crate::game_packets_extra::encode_sound(sound, 4, pos, 0.3, if enabled { 0.6 } else { 0.5 }, seed);
+                world.broadcast_entity(crate::game_packets_data::CB_SOUND, payload, pos, 16.0);
+            }
+            return vec![Effect::BlockUpdate { pos: hit.pos, block_id: id }];
         }
         // E70: `ServerGamePacketListenerImpl.handleUseItemOn` reads the held
         // stack from the player's inventory; an empty
@@ -14948,6 +15064,82 @@ mod tests {
         assert_eq!(world.inventories[&key].held().count, 1);
         assert!(world.inventories[&key].state_id() > before);
         assert_eq!(world.primed_tnt.len(), 1);
+    }
+
+    #[test]
+    fn primed_tnt_by_adjacent_redstone_block_and_empty_hand_lever() {
+        let tnt = block_registry().id_of("tnt").unwrap() as u32;
+        let redstone = block_registry().id_of("redstone_block").unwrap() as u32;
+        for reverse in [false, true] {
+            let mut world = BlockWorld::new(42);
+            let bomb = (8, 100, 8); let source = (9, 100, 8);
+            if reverse { world.set_block(source, redstone); world.set_block(bomb, tnt); }
+            else { world.set_block(bomb, tnt); world.set_block(source, redstone); }
+            assert_eq!(world.block(bomb), Some(crate::worldgen::AIR));
+            assert!(world.take_prop_broadcast().contains(&(bomb, crate::block_states::state_of(crate::worldgen::AIR))));
+            assert_eq!(world.primed_tnt.len(), 1);
+            world.tick_redstone();
+            assert_eq!(world.primed_tnt.len(), 1, "neighbor updates must not prime twice");
+        }
+        let mut world = BlockWorld::new(42);
+        let bomb = (8, 100, 8); let lever = (9, 100, 8); let player = 10;
+        let lever_id = block_registry().id_of("lever").unwrap() as u32;
+        world.set_player_pos(player, (9.5, 100.0, 7.5));
+        world.join_vitals(player);
+        world.set_block(bomb, tnt);
+        world.set_block(lever, lever_id);
+        world.tick_redstone();
+        assert!(world.primed_tnt.is_empty(), "an unpowered lever must not ignite TNT");
+        let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(player);
+        let hit = BlockHit { hand: 0, pos: lever, direction: 1, click: (0.5, 0.5, 0.5),
+            inside: false, world_border_hit: false, sequence: 1 };
+        assert!(!interaction.handle_use_item_on(&mut world, hit).is_empty());
+        assert_eq!(crate::state_props::state_value(world.state_at(lever), "powered"), Some("true"));
+        assert_eq!(world.primed_tnt.len(), 1, "a short lever pulse primes TNT immediately");
+        world.tick_redstone();
+        assert_eq!(world.primed_tnt.len(), 1);
+        assert_eq!(world.block(bomb), Some(crate::worldgen::AIR));
+
+        let mut disabled = BlockWorld::new(42);
+        disabled.apply_game_rule("tnt_explodes", Some("false")).unwrap();
+        disabled.set_block(bomb, tnt);
+        disabled.set_block(lever, redstone);
+        disabled.tick_redstone();
+        assert_eq!(disabled.block(bomb), Some(tnt));
+        assert!(disabled.primed_tnt.is_empty());
+        disabled.apply_game_rule("tnt_explodes", Some("true")).unwrap();
+        disabled.set_block(lever, redstone); // a fresh neighbor notification
+        disabled.tick_redstone();
+        assert_eq!(disabled.primed_tnt.len(), 1);
+
+        let mut toggled = BlockWorld::new(42);
+        toggled.set_player_pos(player, (9.5, 100.0, 7.5));
+        toggled.join_vitals(player);
+        toggled.set_block(bomb, tnt);
+        toggled.set_block(lever, lever_id);
+        interaction.handle_use_item_on(&mut toggled, hit);
+        interaction.handle_use_item_on(&mut toggled, hit);
+        toggled.tick_redstone();
+        assert_eq!(toggled.primed_tnt.len(), 1, "short pulses are not lost or duplicated");
+        assert_eq!(toggled.block(bomb), Some(crate::worldgen::AIR));
+    }
+
+    #[test]
+    fn primed_tnt_by_scheduled_fire_burnout() {
+        let mut world = BlockWorld::new(42);
+        let fire = (8, 100, 8); let bomb = (9, 100, 8);
+        let tnt = block_registry().id_of("tnt").unwrap() as u32;
+        let fire_id = block_registry().id_of("fire").unwrap() as u32;
+        world.set_block((8, 99, 8), crate::worldgen::STONE);
+        world.set_block(bomb, tnt);
+        for _ in 0..2000 {
+            if world.block(fire) != Some(fire_id) { assert!(world.place_fire(fire)); }
+            world.tick_block_ticks();
+            if !world.primed_tnt.is_empty() { break; }
+        }
+        assert_eq!(world.primed_tnt.len(), 1, "burned TNT must enter the primed-entity runtime");
+        assert_ne!(world.block(bomb), Some(tnt));
+        assert_eq!(world.primed_tnt.values().next().unwrap().fuse, 80);
     }
 
     #[test]

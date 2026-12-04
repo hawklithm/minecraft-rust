@@ -602,6 +602,61 @@ mod tests {
     }
 
     #[test]
+    fn local_powered_tnt_ignites_and_explodes_on_owned_socket() {
+        let world = TestWorld::new();
+        let mut settings = config(&world);
+        settings.world_preset = rust_server::WorldPreset::Flat;
+        settings.allow_commands = true;
+        let mut server = IntegratedServerController::start(settings).unwrap();
+        wait_ready(&mut server);
+        let stream = server.take_host_stream().expect("owned socket");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (result, live) = crate::client::LiveClient::connect_local(stream, "RedstoneOwner").await;
+            let mut live = live.expect("joined");
+            let spawn = if let Some(position) = result.player_position { position.pos } else {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        for event in live.poll_game_events(Duration::from_millis(100)).await {
+                            if let crate::client::GameEvent::PlayerPosition(position) = event { return position.pos; }
+                        }
+                    }
+                }).await.expect("spawn position")
+            };
+            let pos = (spawn.0.floor() as i32 + 1, spawn.1.floor() as i32, spawn.2.floor() as i32);
+            for (x, block) in [(pos.0, "tnt"), (pos.0 + 1, "redstone_block")] {
+                let command = format!("/setblock {x} {} {} {block}", pos.1, pos.2);
+                let (id, body) = crate::chat::encode_submission(&command, 0, 0).unwrap();
+                live.send_game_packet(id, &body).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        for event in live.poll_game_events(Duration::from_millis(100)).await {
+                            if let crate::client::GameEvent::Packet { id, payload } = event {
+                                if id == crate::packet_ids::CB_SYSTEM_CHAT
+                                    && String::from_utf8_lossy(&payload).contains("Changed the block") { return; }
+                            }
+                        }
+                    }
+                }).await.expect("setblock response");
+            }
+            let registry = live.registry_context();
+            tokio::time::timeout(Duration::from_secs(45), async {
+                loop {
+                    for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::Packet { id, payload } = event {
+                            if id == crate::packet_ids::CB_EXPLODE {
+                                assert!(crate::audio::decode_explosion(&payload, registry.as_ref()).is_some());
+                                return;
+                            }
+                        }
+                    }
+                }
+            }).await.expect("powered TNT explosion packet");
+        });
+        wait_stopped(&mut server).expect("save isolated world");
+    }
+
+    #[test]
     fn local_teleport_command_updates_client_and_saved_position() {
         use md5::Digest;
         let world = TestWorld::new();
