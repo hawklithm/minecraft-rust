@@ -718,6 +718,31 @@ mod tests {
     }
 
     #[test]
+    fn generated_ancient_debris_survives_nether_save_and_reopen() {
+        let root = test_dir("debris_cold_reopen");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let debris = crate::worldgen::block_id("ancient_debris").unwrap();
+        let mut found = None;
+        for (cx, cz) in [(0, 0), (1, 0), (-1, 1), (0, -1)] {
+            let NetherChunkRequest::Generate(job) = worlds.request_nether_chunk(cx, cz).unwrap() else { panic!("fresh chunk"); };
+            let chunk = job.generate();
+            for y in 0..128 { for z in 0..16 { for x in 0..16 {
+                if chunk.block_at(x, y, z) == debris { found = Some((cx, cz, (cx*16+x as i32, y, cz*16+z as i32))); }
+            } } }
+            worlds.publish_nether_chunk_if_missing(chunk).unwrap();
+            if found.is_some() { break; }
+        }
+        let (cx, cz, position) = found.expect("generated chunks contain debris");
+        worlds.save_nether_runtime().unwrap();
+        drop(worlds);
+        let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(matches!(cold.request_nether_chunk(cx, cz).unwrap(), NetherChunkRequest::Ready));
+        assert_eq!(cold.nether_block(position), Some(debris));
+        drop(cold);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
     fn missing_nether_mcc_fails_closed_without_changing_legacy_overworld() {
         let root = test_dir("missing_mcc");
         std::fs::create_dir_all(root.join("region")).unwrap();

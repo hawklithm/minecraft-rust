@@ -811,6 +811,18 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
         |x, y, z| Ok(matches!(biome_at(x, y, z)?, "nether_wastes" | "soul_sand_valley" | "crimson_forest" | "warped_forest")),
         &mut height_at,
     ).expect("pinned Nether ore features must evaluate");
+    crate::feature_placement::apply_nether_ancient_debris(
+        &mut sections, chunk_x, chunk_z, seed as i64,
+        |x, y, z| Ok(matches!(biome_at(x, y, z)?, "nether_wastes" | "soul_sand_valley" | "crimson_forest" | "warped_forest" | "basalt_deltas")),
+        |x, y, z| {
+            if !(0..128).contains(&y) { return Ok(true); }
+            if y < sampler.sea_level() { return Ok(false); }
+            if !legacy_vertical_gradient(bedrock_roof_factory, x, y, z, noise_top_y - 5, noise_top_y) {
+                return Ok(false);
+            }
+            Ok(!crate::terrain::is_solid_density(sampler.sample_final_density(x, y, z)?))
+        },
+    ).expect("pinned Nether ancient debris features must evaluate");
 
     let heightmaps = compute_heightmaps_for_min_y(
         &sections, profile.min_y, &std::collections::HashMap::new(),
@@ -2233,6 +2245,15 @@ mod tests {
             if seen.iter().all(|v| *v) { break; }
         }
         assert_eq!(seen, [true, true], "gold and quartz should both appear in actual Nether chunks");
+    }
+
+    #[test]
+    fn nether_generation_places_ancient_debris_in_real_chunks() {
+        let debris = block_id("ancient_debris").unwrap();
+        let found = [(0, 0), (1, 0), (-1, 1), (0, -1)].into_iter().any(|(x, z)| {
+            generate_nether_chunk(x, z, 42).sections.iter().any(|section| section.blocks.contains(&debris))
+        });
+        assert!(found, "actual Nether generation should produce buried ancient debris");
     }
 
     #[test]

@@ -364,6 +364,64 @@ where F: FnMut(i32, i32, i32) -> Result<bool, String>, H: FnMut(i32, i32) -> Res
     Ok(placed)
 }
 
+/// Place both Native scattered ancient-debris features into one destination chunk.
+pub fn apply_nether_ancient_debris<F, A>(sections: &mut [WorldSection], chunk_x: i32, chunk_z: i32,
+    seed: i64, mut biome_at: F, mut external_air: A) -> Result<usize, String>
+where F: FnMut(i32, i32, i32) -> Result<bool, String>, A: FnMut(i32, i32, i32) -> Result<bool, String>,
+{
+    let min_x = chunk_x.checked_mul(16).ok_or("Nether chunk x overflows")?;
+    let min_z = chunk_z.checked_mul(16).ok_or("Nether chunk z overflows")?;
+    let max_x = min_x.checked_add(15).ok_or("Nether chunk x bounds overflow")?;
+    let max_z = min_z.checked_add(15).ok_or("Nether chunk z bounds overflow")?;
+    let debris = block_id("ancient_debris").ok_or("missing ancient debris")?;
+    let targets = [block_id("netherrack").ok_or("missing netherrack")?,
+        block_id("basalt").ok_or("missing basalt")?, block_id("blackstone").ok_or("missing blackstone")?];
+    let mut placed = 0;
+    for (index, size) in [(21, 3), (22, 2)] {
+        for dz in -1..=1 {
+            let source_z = chunk_z.checked_add(dz).and_then(|v| v.checked_mul(16)).ok_or("Nether debris source z overflows")?;
+            for dx in -1..=1 {
+                let source_x = chunk_x.checked_add(dx).and_then(|v| v.checked_mul(16)).ok_or("Nether debris source x overflows")?;
+                let decoration = native_worldgen_decoration_seed(seed, source_x, source_z);
+                let mut rng = NativeWorldgenRandom::new(feature_seed(decoration, index, 7));
+                let origin_x = source_x + rng.next_int_bounded(16);
+                let origin_z = source_z + rng.next_int_bounded(16);
+                let origin_y = if size == 3 { 8 + rng.next_int_bounded(9) + rng.next_int_bounded(9) }
+                    else { 8 + rng.next_int_bounded(112) };
+                if !biome_at(origin_x, origin_y, origin_z)? { continue; }
+                let count = rng.next_int_bounded(size + 1);
+                for i in 0..count {
+                    let mut offset = || ((rng.next_float() - rng.next_float()) * i.min(7) as f32 + 0.5).floor() as i32;
+                    let x = origin_x.checked_add(offset()).ok_or("Nether debris x overflows")?;
+                    let y = origin_y + offset();
+                    let z = origin_z.checked_add(offset()).ok_or("Nether debris z overflows")?;
+                    if x < min_x || x > max_x || z < min_z || z > max_z || !(0..256).contains(&y) { continue; }
+                    let lx = (x - min_x) as usize;
+                    let lz = (z - min_z) as usize;
+                    let yi = y as usize;
+                    if !targets.contains(&sections[yi / 16].get(lx, yi % 16, lz)) { continue; }
+                    let mut exposed = false;
+                    let left = x.checked_sub(1).ok_or("Nether debris neighbor x underflows")?;
+                    let right = x.checked_add(1).ok_or("Nether debris neighbor x overflows")?;
+                    let north = z.checked_sub(1).ok_or("Nether debris neighbor z underflows")?;
+                    let south = z.checked_add(1).ok_or("Nether debris neighbor z overflows")?;
+                    for (nx, ny, nz) in [(left,y,z), (right,y,z), (x,y-1,z), (x,y+1,z), (x,y,north), (x,y,south)] {
+                        let air = if nx >= min_x && nx <= max_x && nz >= min_z && nz <= max_z && (0..256).contains(&ny) {
+                            sections[ny as usize / 16].get((nx-min_x) as usize, ny as usize % 16, (nz-min_z) as usize) == AIR
+                        } else { external_air(nx, ny, nz)? };
+                        if air { exposed = true; break; }
+                    }
+                    if !exposed {
+                        sections[yi / 16].set(lx, yi % 16, lz, debris);
+                        placed += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(placed)
+}
+
 fn nether_gravel_height_preflight<F>(
     wx: i32,
     y: i32,
@@ -1078,6 +1136,43 @@ mod tests {
                 |_, _, _| Ok(false), |_, _| panic!("rejected biome must not query height")).unwrap(), 0);
             assert!(rejected.iter().flat_map(|s| &s.blocks).all(|id| *id == netherrack));
         }
+    }
+
+    #[test]
+    fn native_ancient_debris_candidates_and_air_exposure_match_pinned_probe() {
+        let debris = block_id("ancient_debris").unwrap();
+        let netherrack = block_id("netherrack").unwrap();
+        // Native WorldgenRandom seed 42, source chunk (0,0), feature 21:
+        // origin (11,17,11), candidates (11,17,11) and (10,17,11).
+        let mut sections = netherrack_nether_sections();
+        let changed = apply_nether_ancient_debris(&mut sections, 0, 0, 42,
+            |x, y, z| Ok((x, y, z) == (11, 17, 11)), |_, _, _| Ok(false)).unwrap();
+        assert_eq!(changed, 2);
+        assert_eq!(nether_chunk_block(&sections, 0, 0, 11, 17, 11), debris);
+        assert_eq!(nether_chunk_block(&sections, 0, 0, 10, 17, 11), debris);
+        let mut exposed = netherrack_nether_sections();
+        exposed[1].set(11, 2, 11, AIR);
+        let changed = apply_nether_ancient_debris(&mut exposed, 0, 0, 42,
+            |x, y, z| Ok((x, y, z) == (11, 17, 11)), |_, _, _| Ok(false)).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(nether_chunk_block(&exposed, 0, 0, 11, 17, 11), netherrack);
+        assert_eq!(nether_chunk_block(&exposed, 0, 0, 10, 17, 11), debris);
+    }
+
+    #[test]
+    fn ancient_debris_checks_air_across_chunk_boundaries() {
+        let debris = block_id("ancient_debris").unwrap();
+        let netherrack = block_id("netherrack").unwrap();
+        // Native seed 25, source chunk (-1,0), small feature crosses x=0.
+        let mut sections = netherrack_nether_sections();
+        apply_nether_ancient_debris(&mut sections, 0, 0, 25,
+            |x, y, z| Ok((x, y, z) == (-1, 43, 4)), |_, _, _| Ok(false)).unwrap();
+        assert_eq!(nether_chunk_block(&sections, 0, 0, 0, 44, 4), debris);
+        let mut exposed = netherrack_nether_sections();
+        apply_nether_ancient_debris(&mut exposed, 0, 0, 25,
+            |x, y, z| Ok((x, y, z) == (-1, 43, 4)),
+            |x, y, z| Ok((x, y, z) == (-1, 44, 4))).unwrap();
+        assert_eq!(nether_chunk_block(&exposed, 0, 0, 0, 44, 4), netherrack);
     }
 
     #[test]
