@@ -684,6 +684,15 @@ mod tests {
 
     #[test]
     fn local_powered_tnt_ignites_and_explodes_on_owned_socket() {
+        local_powered_tnt_circuit(false);
+    }
+
+    #[test]
+    fn local_redstone_wire_circuit_ignites_tnt_on_owned_socket() {
+        local_powered_tnt_circuit(true);
+    }
+
+    fn local_powered_tnt_circuit(use_wire: bool) {
         let world = TestWorld::new();
         let mut settings = config(&world);
         settings.world_preset = rust_server::WorldPreset::Flat;
@@ -705,7 +714,11 @@ mod tests {
                 }).await.expect("spawn position")
             };
             let pos = (spawn.0.floor() as i32 + 1, spawn.1.floor() as i32, spawn.2.floor() as i32);
-            for (x, block) in [(pos.0, "tnt"), (pos.0 + 1, "redstone_block")] {
+            let blocks = if use_wire {
+                vec![(pos.0, "tnt"), (pos.0 + 1, "redstone_wire"),
+                    (pos.0 + 2, "redstone_wire"), (pos.0 + 3, "redstone_block")]
+            } else { vec![(pos.0, "tnt"), (pos.0 + 1, "redstone_block")] };
+            for (x, block) in blocks {
                 let command = format!("/setblock {x} {} {} {block}", pos.1, pos.2);
                 let (id, body) = crate::chat::encode_submission(&command, 0, 0).unwrap();
                 live.send_game_packet(id, &body).await.unwrap();

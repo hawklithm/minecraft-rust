@@ -403,7 +403,7 @@ const REDSTONE_WIRE: &str = "redstone_wire";
 /// cube". Redstone wire itself is excluded even though `is_solid` says
 /// otherwise, because `canSurviveOn(wire)` must be false in
 /// `RedStoneWireBlock#getConnectingSide`.
-fn is_redstone_conductor(id: u32) -> bool {
+pub(crate) fn is_redstone_conductor(id: u32) -> bool {
     if id == crate::worldgen::AIR || crate::worldgen::is_fluid(id) {
         return false;
     }
@@ -8695,6 +8695,7 @@ impl BlockWorld {
         self.light_dirty.insert((cx, cz));
         self.mark_sky_dirty_neighborhood(cx, cz);
         self.register_native_crop_states(cx, cz);
+        self.register_loaded_redstone_devices(cx, cz);
         // E82: restore chest/hopper contents from the block-entity `Items` list.
         let restored=match Self::container_items_from_chunk_with_context(&self.chunks[&(cx,cz)],self.component_context.as_ref()){
             Ok(restored)=>restored,Err(error)=>{eprintln!("component storage chunk ({cx},{cz}): {error}");self.component_storage_error=Some(error);return;}
@@ -8789,6 +8790,48 @@ impl BlockWorld {
         }
         for (pos, age) in loaded_ages {
             self.crops.register_native_age(pos, age);
+        }
+    }
+
+    fn register_loaded_redstone_devices(&mut self, cx: i32, cz: i32) {
+        let (Some(base_x), Some(base_z)) = (cx.checked_mul(16), cz.checked_mul(16)) else { return };
+        let ids: Vec<u32> = ["redstone_wire", "redstone_block", "lever"].into_iter()
+            .filter_map(crate::worldgen::block_id).collect();
+        let mut positions = Vec::new();
+        if let Some(chunk) = self.chunks.get(&(cx, cz)) {
+            for section in &chunk.sections {
+                for (index, id) in section.blocks.iter().enumerate() {
+                    if ids.contains(id) {
+                        if let (Some(x), Some(z)) = (base_x.checked_add((index & 15) as i32),
+                            base_z.checked_add(((index >> 4) & 15) as i32)) {
+                            positions.push((x, section.y as i32 * 16 + ((index >> 8) & 15) as i32, z));
+                        }
+                    }
+                }
+            }
+        }
+        for pos in positions { self.refresh_world_redstone_device(pos); }
+    }
+
+    fn refresh_world_redstone_device(&mut self, pos: Pos) {
+        use crate::redstone_runtime::DeviceKind;
+        let Some(id) = self.block(pos) else { return };
+        match block_name_of(id) {
+            "redstone_wire" => {
+                if !self.redstone.devices.get(&pos).is_some_and(|device| device.kind == DeviceKind::Wire) {
+                    self.redstone.place_wire(pos);
+                }
+            }
+            "redstone_block" => self.redstone.set_static_source(pos, 15),
+            "lever" => {
+                let power = if crate::state_props::state_value(self.state_at(pos), "powered") == Some("true") { 15 } else { 0 };
+                self.redstone.set_static_source(pos, power);
+            }
+            _ => {
+                if self.redstone.devices.get(&pos).is_some_and(|device| matches!(device.kind, DeviceKind::Wire | DeviceKind::StaticSource)) {
+                    self.redstone.devices.remove(&pos);
+                }
+            }
         }
     }
 
@@ -9461,6 +9504,7 @@ impl BlockWorld {
         self.states.remove(&pos);
         let default_state = crate::block_states::state_of(id);
         self.set_chunk_state_exact(pos, default_state);
+        self.refresh_world_redstone_device(pos);
         if previous_state != default_state {
             self.note_light_state_change(pos, previous_state, default_state);
         }
@@ -9549,6 +9593,7 @@ impl BlockWorld {
 // placed (the resolved state, not
         // the block's default state).
         self.prop_broadcast.push((pos, self.state_at(pos)));
+        self.refresh_world_redstone_device(pos);
         self.queue_adjacent_tnt_power_checks(pos);
         self.broadcast_tnt_power_changes();
         true
@@ -11018,6 +11063,7 @@ impl BlockWorld {
         } else if !is_detector {
             self.redstone.remove_source(pos);
         }
+        self.refresh_world_redstone_device(pos);
         // A block write resets the fluid state: a fluid block becomes a
 // source.
         self.fluid_levels.remove(&pos);
@@ -12441,6 +12487,21 @@ impl BlockWorld {
         let mut rt = std::mem::take(&mut self.redstone);
         let mut outcome = rt.tick(self);
         self.redstone = rt;
+        let changed_wires: std::collections::BTreeMap<_, _> = outcome.signal_changes.iter().copied().collect();
+        for (pos, power) in changed_wires {
+            let Some(id) = self.block(pos) else { continue };
+            if block_name_of(id) != "redstone_wire" { continue; }
+            let Some((_, properties)) = crate::state_props::state_values(self.state_at(pos)) else { continue };
+            let power_text = power.to_string();
+            if properties.iter().any(|(name, _)| *name == "power") {
+                let updated: Vec<(&str, &str)> = properties.iter().map(|(name, value)|
+                    (*name, if *name == "power" { power_text.as_str() } else { *value })).collect();
+                if let Some(state) = crate::state_props::state_id(id, &updated) {
+                    self.states.remove(&pos);
+                    if self.set_chunk_state_exact(pos, state) { self.prop_broadcast.push((pos, state)); }
+                }
+            }
+        }
         for (pos, _) in &outcome.block_updates { self.queue_adjacent_tnt_power_checks(*pos); }
         for pos in self.process_tnt_power_checks() { outcome.block_updates.push((pos, crate::worldgen::AIR)); }
         outcome
@@ -24964,6 +25025,52 @@ mod e71_tests {
             side_value(state, "west"),
             side_value(state, "east"),
         ]
+    }
+
+    #[test]
+    fn redstone_wire_world_circuit_propagates_and_survives_cold_restart() {
+        let dir = std::env::temp_dir().join(format!("re_minecraft_wire_circuit_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let wire = block_registry().id_of(REDSTONE_WIRE).unwrap() as u32;
+        let lever = block_registry().id_of("lever").unwrap() as u32;
+        let source = (5, 100, 5);
+        let positions = [(6, 100, 5), (7, 100, 5), (8, 100, 5)];
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            for pos in positions { assert!(world.set_block(pos, wire)); }
+            assert!(world.set_block_with_props(source, lever, &[("face", "floor"), ("facing", "north"), ("powered", "true")]));
+            world.tick_redstone();
+            for (pos, expected) in positions.into_iter().zip(["15", "14", "13"]) {
+                assert_eq!(crate::state_props::state_value(world.state_at(pos), "power"), Some(expected));
+            }
+            world.save_world().unwrap();
+        }
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+            world.tick_redstone();
+            for (pos, expected) in positions.into_iter().zip(["15", "14", "13"]) {
+                assert_eq!(crate::state_props::state_value(world.state_at(pos), "power"), Some(expected));
+            }
+            assert!(world.set_block_with_props(source, lever, &[("face", "floor"), ("facing", "north"), ("powered", "false")]));
+            for _ in 0..4 { world.tick_redstone(); }
+            for pos in positions {
+                assert_eq!(crate::state_props::state_value(world.state_at(pos), "power"), Some("0"));
+            }
+            world.save_world().unwrap();
+        }
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+            world.tick_redstone();
+            for pos in positions {
+                assert_eq!(crate::state_props::state_value(world.state_at(pos), "power"), Some("0"));
+            }
+        }
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap();
+        assert!(path.starts_with(&temp) && path != temp);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

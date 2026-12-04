@@ -22,18 +22,15 @@
 //!   tick (:366); block events are broadcast within 64 blocks (:1190).
 //!
 //! ## Documented boundaries
-//! - Wire POWER / device state live in a side table (`RedstoneRuntime`), just
-//!   like S2's fluid LEVEL: the chunk wire format carries the block id only,
-//!   so a POWER-only change is reported to clients as a CB 9 `block_update`
-//!   with the same block id (vanilla sends a block-state change). The client
-//!   does not render wire power (C4-3 only consumes the block id).
+//! - Runtime wire POWER is synchronized into Native chunk block states for
+//!   world-placed wire. The signal solver is still an approximation and does
+//!   not cover every source, conductor, ordering or update path.
 //! - No block entities / containers for the comparator's container readback,
 //!   no quasi-connectivity, no redstone block events (CB 10), no piston
 //!   moving-block entities (CB 36): piston movement is an instantaneous
 //!   block-id migration with the vanilla 12-block limit.
-//! - The world generator never places redstone, so circuits are installed
-//!   through the runtime API (unit tests) or the optional `MC_DEBUG_SIM=1`
-//!   demo circuit (end-to-end probe). Default servers are untouched.
+//! - World placements and loaded chunks register wire, redstone blocks and
+//!   levers. Other production devices are not yet registered here.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -69,6 +66,7 @@ pub fn offset(pos: Pos, d: Direction) -> Pos {
 pub enum DeviceKind {
     Wire,
     Source,
+    StaticSource,
     Repeater,
     Comparator,
     Piston,
@@ -159,6 +157,13 @@ impl RedstoneRuntime {
         self.devices.insert(pos, d);
     }
 
+    pub fn set_static_source(&mut self, pos: Pos, power: i32) {
+        if !self.devices.get(&pos).is_some_and(|d| d.kind == DeviceKind::StaticSource) {
+            self.devices.insert(pos, Device::new(DeviceKind::StaticSource));
+        }
+        if let Some(device) = self.devices.get_mut(&pos) { device.power = power.clamp(0, MAX_SIGNAL); }
+    }
+
     /// 方块被替换/破坏时移除对应的 daylight_detector Source，
     /// 避免陈旧设备继续参与红线计算。
     pub fn remove_source(&mut self, pos: Pos) {
@@ -223,6 +228,7 @@ impl RedstoneRuntime {
         let Some(d) = self.devices.get(&pos) else { return 0 };
         match d.kind {
             DeviceKind::Source => SignalSource::Daylight { power: d.power }.get_signal(toward),
+            DeviceKind::StaticSource => d.power,
             DeviceKind::Wire => SignalSource::Wire {
                 power: d.power, north: true, south: true, west: true, east: true,
             }
@@ -267,14 +273,16 @@ impl RedstoneRuntime {
     pub fn incoming_at(&self, world: &BlockWorld, pos: Pos) -> i32 {
         let mut neighbour_wire = [0i32; 4];
         let mut is_conductor = [false; 4];
-        let above_conductor = [true; 4];
-        let above_wire = [0i32; 4];
+        let blocked_above = world.block(offset(pos, Direction::Up))
+            .is_some_and(crate::block_interaction::is_redstone_conductor);
+        let above_conductor = [blocked_above; 4];
+        let mut above_wire = [0i32; 4];
         let mut below_wire = [0i32; 4];
         for (i, dir) in HORIZONTAL.iter().enumerate() {
             let n = offset(pos, *dir);
             neighbour_wire[i] = self.wire_power(n);
-            is_conductor[i] = self.devices.contains_key(&n)
-                || matches!(world.block(n), Some(b) if is_solid(b));
+            is_conductor[i] = world.block(n).is_some_and(crate::block_interaction::is_redstone_conductor);
+            above_wire[i] = self.wire_power(offset(n, Direction::Up));
             below_wire[i] = self.wire_power(offset(n, Direction::Down));
         }
         incoming_wire_signal(neighbour_wire, is_conductor, above_conductor, above_wire, below_wire)
@@ -339,7 +347,7 @@ impl RedstoneRuntime {
             // Source devices (daylight detectors) are refreshed above; the
             // generic scheduled-tick path has no state transition for them and
             // must not overwrite the power computed there.
-            if matches!(d.kind, DeviceKind::Source) {
+            if matches!(d.kind, DeviceKind::Source | DeviceKind::StaticSource) {
                 continue;
             }
             match d.kind {
