@@ -56,6 +56,34 @@ impl ServerAccess {
         }
     }
 
+    pub fn set_operator_file(&mut self, path: &Path, uuid: [u8; 16], name: &str, level: Option<u8>) -> Result<bool, String> {
+        let already = self.operators.contains(&uuid);
+        if already == level.is_some() { return Ok(false); }
+        let mut entries = match crate::clock_saved_data::read_bounded(path, "ops")? {
+            None => Vec::new(),
+            Some(bytes) => {
+                let value: Value = serde_json::from_slice(&bytes).map_err(|e| format!("invalid ops.json: {e}"))?;
+                value.as_array().cloned().ok_or("ops.json root must be an array")?
+            }
+        };
+        entries.retain(|entry| entry.get("uuid").and_then(Value::as_str).and_then(parse_uuid) != Some(uuid));
+        if let Some(level) = level {
+            let hex: String = uuid.iter().map(|byte| format!("{byte:02x}")).collect();
+            let id = format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]);
+            entries.push(serde_json::json!({"uuid": id, "name": name, "level": level, "bypassesPlayerLimit": false}));
+        }
+        let mut bytes = serde_json::to_vec_pretty(&entries).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        crate::clock_saved_data::install_same_directory(path, &bytes)?;
+        if let Some(level) = level {
+            self.operators.insert(uuid); self.operator_levels.insert(uuid, level);
+            self.operator_limit_bypass.remove(&uuid);
+        } else {
+            self.operators.remove(&uuid); self.operator_levels.remove(&uuid); self.operator_limit_bypass.remove(&uuid);
+        }
+        Ok(true)
+    }
+
     pub fn operator_access(&self) -> OperatorAccess {
         OperatorAccess {
             operators: self.operators.clone(),

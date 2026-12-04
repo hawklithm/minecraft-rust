@@ -2544,6 +2544,7 @@ async fn configuration_stage(
     let latency_update = Arc::new(std::sync::atomic::AtomicI32::new(-1));
     let mut previous_loop_start = trace_keepalive.then(std::time::Instant::now);
     let mut game_entered = false;
+    let mut last_command_level: Option<Option<u8>> = None;
     let mut player_entity_id: Option<u32> = None;
     let mut sim_player: Option<crate::simulation::SimPlayer> = None;
     // S1 (E55): per-player block interaction runtime (dig/place/drop).
@@ -2654,6 +2655,15 @@ async fn configuration_stage(
                 last_ka = std::time::Instant::now();
                 let flush_started = trace_keepalive.then(std::time::Instant::now);
                 movement_session.tick();
+                let operator_level = state.player_operator_level(&player_uuid);
+                if last_command_level != Some(operator_level) {
+                    if let Some(entity_id) = player_entity_id {
+                        let permission = crate::death::encode_entity_event(entity_id as i32, 24 + operator_level.unwrap_or(0).min(4));
+                        conn.write_packet_plain(CB_ENTITY_EVENT, &permission).await?;
+                        conn.write_packet_plain(crate::game_packets_data::CB_COMMANDS, &session_command_tree(operator_level)).await?;
+                        last_command_level = Some(operator_level);
+                    }
+                }
                 // E150: 补发进入视图的既有实体要在本 tick 的实体/掉落物更新之前处理，
                 // 让重入时序稳定；精确 chunk watcher 由上一轮 chunk 同步发布。
                 {
@@ -2929,8 +2939,12 @@ async fn configuration_stage(
                 // the all-zero survival abilities the client otherwise assumes.
                 let abilities = crate::vitals::encode_player_abilities(&initial_vitals);
                 let _ = conn.write_packet_plain(crate::game_packets_data::CB_PLAYER_ABILITIES, &abilities).await;
-                let commands = session_command_tree(state.player_operator_level(&player_uuid));
+                let operator_level = state.player_operator_level(&player_uuid);
+                let permission = crate::death::encode_entity_event(admitted_entity_id as i32, 24 + operator_level.unwrap_or(0).min(4));
+                conn.write_packet_plain(CB_ENTITY_EVENT, &permission).await?;
+                let commands = session_command_tree(operator_level);
                 conn.write_packet_plain(crate::game_packets_data::CB_COMMANDS, &commands).await?;
+                last_command_level = Some(operator_level);
                 let default_spawn_packet =
                     crate::game_login::encode_set_default_spawn_position(&shared_spawn);
                 let _ = conn
@@ -9726,6 +9740,15 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
     let mut parts: Vec<&str> = cmd.trim().split_whitespace().collect();
     let head = parts.first().copied().unwrap_or("");
     match head {
+        "op" | "deop" => {
+            if parts.len() != 2 || parts[1].starts_with('@') { return "Usage: op|deop <online player>".into(); }
+            let grant = head == "op";
+            match state.change_online_operator(parts[1], grant) {
+                Ok(true) => format!("{} {}", if grant { "Granted operator to" } else { "Revoked operator from" }, parts[1]),
+                Ok(false) => if grant { "Player is already an operator".into() } else { "Player is not an operator".into() },
+                Err(error) => format!("Operator change failed: {error}"),
+            }
+        }
         "whitelist" => {
             if parts.len() != 2 {
                 return "Usage: whitelist <on|off|list|reload>".to_owned();
@@ -12957,6 +12980,34 @@ mod r07_chunk_generation_tests {
         assert_eq!(super::trigger_command(&mut world, "Alice", &["vote", "set", "17"]), "Trigger vote = 17");
         assert_eq!(world.scoreboard.score_locked("Alice", "vote"), Some(true));
         drop(world); std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn operator_commands_persist_and_update_authoritative_permissions() {
+        let dir = std::env::temp_dir().join(format!("mc_ops_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = isolated_state();
+        Arc::get_mut(&mut state).unwrap().access_directory = dir.clone();
+        let uuid = [0x42; 16];
+        state.players_mutex.lock().unwrap().push(crate::server::GameProfile { uuid, name: "Alice".into() });
+        std::fs::write(dir.join("ops.json"), b"[{\"uuid\":\"bad\",\"name\":\"retained\",\"extra\":123}]").unwrap();
+        assert_eq!(super::run_command(&state, "op Alice"), "Granted operator to Alice");
+        assert_eq!(state.player_operator_level(&uuid), Some(4));
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("ops.json")).unwrap()).unwrap();
+        assert_eq!(saved.as_array().unwrap().len(), 2);
+        assert_eq!(saved[0]["extra"], 123);
+        assert_eq!(crate::server_access::ServerAccess::load(&dir, false).operator_level(&uuid), Some(4));
+        assert!(super::player_command_allowed(state.player_operator_level(&uuid), "scoreboard objectives list"));
+        assert_eq!(super::run_command(&state, "deop Alice"), "Revoked operator from Alice");
+        assert_eq!(state.player_operator_level(&uuid), None);
+        assert!(!super::player_command_allowed(state.player_operator_level(&uuid), "scoreboard objectives list"));
+        assert_eq!(crate::server_access::ServerAccess::load(&dir, false).operator_level(&uuid), None);
+        std::fs::write(dir.join("ops.json"), b"not json").unwrap();
+        assert!(super::run_command(&state, "op Alice").contains("invalid ops.json"));
+        assert_eq!(state.player_operator_level(&uuid), None);
+        assert_eq!(std::fs::read(dir.join("ops.json")).unwrap(), b"not json");
+        drop(state); std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

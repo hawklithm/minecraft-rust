@@ -355,7 +355,17 @@ impl ServerState {
     }
 
     pub fn player_bypasses_limit(&self, uuid: &[u8; 16]) -> bool {
-        self.operator_player_limit_bypass.contains(uuid)
+        self.access.read().unwrap_or_else(|error| error.into_inner()).operator_bypasses_limit(uuid)
+    }
+
+    pub fn change_online_operator(&self, name: &str, grant: bool) -> Result<bool, String> {
+        let _admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        let mut access = self.access.write().unwrap_or_else(|error| error.into_inner());
+        let online = self.players_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        let profile = online.iter().find(|profile| profile.name.eq_ignore_ascii_case(name)).ok_or("Player is not online")?;
+        let level = grant.then(|| self.properties.get("op-permission-level")
+            .and_then(|value| value.parse::<u8>().ok()).filter(|level| *level <= 4).unwrap_or(4));
+        access.set_operator_file(&self.access_directory.join("ops.json"), profile.uuid, &profile.name, level)
     }
 
     pub fn player_operator_level(&self, uuid: &[u8; 16]) -> Option<u8> {
@@ -454,12 +464,13 @@ impl ServerState {
         if admission.is_draining() {
             return Err(crate::session::AdmissionFailure::ServerStopping);
         }
+        let bypass = self.player_bypasses_limit(&uuid);
         let online = self.players_mutex.lock().unwrap_or_else(|error| error.into_inner());
         admission.capacity_then_request_duplicate_disconnect(
             uuid,
             online.len(),
             self.max_players,
-            self.player_bypasses_limit(&uuid),
+            bypass,
         )
     }
 
@@ -492,7 +503,7 @@ impl ServerState {
                 lease,
                 online.len(),
                 self.max_players,
-                self.player_bypasses_limit(&lease.uuid),
+                access.operator_bypasses_limit(&lease.uuid),
             )
             .map_err(PlayerActivationError::Admission)?;
         let dimension = lease.prepared_dimension()
