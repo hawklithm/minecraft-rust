@@ -390,7 +390,7 @@ fn arrow_can_hit_player_from_state(world: &BlockWorld, arrow: &Arrow, target: u6
             Ok(None) => true,
             _ => false,
         };
-        return arrow.left_owner && pvp_enabled;
+        return arrow.left_owner && pvp_enabled && world.players_team_can_harm(target, target);
     }
     world.arrow_can_hit_player(arrow.owner, target)
 }

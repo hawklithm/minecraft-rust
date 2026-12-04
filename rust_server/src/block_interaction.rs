@@ -3089,7 +3089,14 @@ impl BlockWorld {
             Ok(None) => true,
             _ => false,
         };
-        pvp_enabled && owner != target
+        if !pvp_enabled { return false; }
+        self.players_team_can_harm(owner, target)
+    }
+
+    pub(crate) fn players_team_can_harm(&self, attacker: u64, target: u64) -> bool {
+        let attacker_team = self.player_names.get(&attacker).and_then(|name| self.scoreboard.team_of(name));
+        let target_team = self.player_names.get(&target).and_then(|name| self.scoreboard.team_of(name));
+        self.scoreboard.can_attack(attacker_team, target_team)
     }
 
     /// Apply arrow damage through the player pipeline and mark its combat

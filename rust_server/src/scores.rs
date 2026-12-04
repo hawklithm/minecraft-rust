@@ -129,12 +129,18 @@ pub enum DisplaySlot {
     TeamWhite = 18,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Team {
     pub color: Option<TeamColor>,
     pub friendly_fire: bool,
     pub name_tag_visible: bool,
     pub members: Vec<String>,
+}
+
+impl Default for Team {
+    fn default() -> Self {
+        Self { color: None, friendly_fire: true, name_tag_visible: true, members: Vec::new() }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -198,6 +204,17 @@ impl Scoreboard {
         Ok(())
     }
 
+    pub fn team_of(&self, holder: &str) -> Option<&str> {
+        self.teams.iter().find_map(|(name, team)| team.members.iter().any(|member| member == holder).then_some(name.as_str()))
+    }
+
+    pub fn join_team(&mut self, team: &str, holder: &str) -> Result<(), String> {
+        if !self.teams.contains_key(team) { return Err("unknown team".into()); }
+        for entry in self.teams.values_mut() { entry.members.retain(|member| member != holder); }
+        self.teams.get_mut(team).unwrap().members.push(holder.to_string());
+        Ok(())
+    }
+
     /// Team friendly-fire rule: a team with friendly_fire enabled takes
     /// damage from its own members (Team.isFriendlyFire).
     pub fn can_attack(&self, attacker_team: Option<&str>, victim_team: Option<&str>) -> bool {
@@ -255,10 +272,9 @@ mod tests {
     fn team_friendly_fire_rule() {
         let mut sb = Scoreboard::default();
         sb.add_team("alpha").unwrap();
-        // vanilla default: friendly fire is OFF
-        assert!(!sb.can_attack(Some("alpha"), Some("alpha")));
-        sb.teams.get_mut("alpha").unwrap().friendly_fire = true;
         assert!(sb.can_attack(Some("alpha"), Some("alpha")));
+        sb.teams.get_mut("alpha").unwrap().friendly_fire = false;
+        assert!(!sb.can_attack(Some("alpha"), Some("alpha")));
         assert!(sb.can_attack(Some("alpha"), Some("beta")));
         assert!(sb.can_attack(None, Some("alpha")));
     }

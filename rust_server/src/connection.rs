@@ -2835,6 +2835,7 @@ async fn configuration_stage(
                     // Start receiving world broadcasts only after the player is
                     // admitted and has an entity in the shared World.
                     world.register_broadcast_listener(player_key);
+                    queue_team_snapshot(world, player_key);
                     world.set_player_chunk_view(player_key, (0, 0));
                     let vitals = *world.join_vitals(player_key);
                     let latency = world.player_latency_ms(player_key);
@@ -6053,6 +6054,17 @@ mod piercing_sb_attack_gate_tests {
         world.inventories.insert(player_key, inventory);
         assert_eq!(sb_attack_piercing_gate(&world, player_key, &payload), (Some(77), false));
     }
+}
+
+fn queue_team_snapshot(world: &mut crate::block_interaction::BlockWorld, viewer: u64) {
+    let snapshots: Vec<_> = world.scoreboard.teams.iter().map(|(name, team)| {
+        let mut packet = crate::game_packets_extra::encode_set_player_team_add(
+            name, name, "", "", 0, 0, 0, if team.friendly_fire { 3 } else { 2 });
+        crate::protocol::write_varint(&mut packet, team.members.len() as u32);
+        for member in &team.members { crate::protocol::write_string(&mut packet, member); }
+        packet
+    }).collect();
+    for packet in snapshots { world.send_to(viewer, crate::game_packets_data::CB_SET_PLAYER_TEAM, packet); }
 }
 
 /// E150：`ChunkMap.TrackedEntity.updatePlayers` —— 玩家进入视图时补发
@@ -11998,6 +12010,60 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 .push((crate::game_packets_data::CB_SECTION_BLOCKS_UPDATE, payload));
             format!("section_blocks_update 1 change")
         }
+        "team" => {
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let args = &parts[1..];
+            match args {
+                ["add", name] => {
+                    if name.is_empty() || name.chars().count() > 16 { return "Invalid team name".into(); }
+                    if let Err(error) = w.scoreboard.add_team(name) { return error; }
+                    let mut packet = crate::game_packets_extra::encode_set_player_team_add(name, name, "", "", 0, 0, 0, 3);
+                    crate::protocol::write_varint(&mut packet, 0);
+                    w.broadcast(crate::game_packets_data::CB_SET_PLAYER_TEAM, packet);
+                    format!("Created team {name}")
+                }
+                ["remove", name] => {
+                    if w.scoreboard.teams.remove(*name).is_none() { return "Unknown team".into(); }
+                    w.broadcast(crate::game_packets_data::CB_SET_PLAYER_TEAM, crate::game_packets_extra::encode_set_player_team_team_remove(name));
+                    format!("Removed team {name}")
+                }
+                ["modify", name, "friendlyFire", setting] => {
+                    let value = match *setting { "true" => true, "false" => false, _ => return "Expected true or false".into() };
+                    let Some(team) = w.scoreboard.teams.get_mut(*name) else { return "Unknown team".into() };
+                    team.friendly_fire = value;
+                    let mut packet = crate::game_packets_extra::encode_set_player_team_add(name, name, "", "", 0, 0, 0, if value { 3 } else { 2 });
+                    let mut header = Vec::new(); crate::protocol::write_string(&mut header, name);
+                    packet[header.len()] = 2;
+                    w.broadcast(crate::game_packets_data::CB_SET_PLAYER_TEAM, packet);
+                    format!("Team {name} friendlyFire = {value}")
+                }
+                ["join", name, members @ ..] if !members.is_empty() => {
+                    if !w.scoreboard.teams.contains_key(*name) { return "Unknown team".into(); }
+                    if members.iter().any(|m| m.starts_with('@')) { return "Team selectors are not supported yet".into(); }
+                    for member in members {
+                        if let Some(old) = w.scoreboard.team_of(member).map(str::to_owned) {
+                            if old != *name {
+                                w.broadcast(crate::game_packets_data::CB_SET_PLAYER_TEAM, crate::game_packets_extra::encode_set_player_team_members(4, &old, &[member]));
+                            }
+                        }
+                        w.scoreboard.join_team(name, member).expect("team was checked");
+                    }
+                    w.broadcast(crate::game_packets_data::CB_SET_PLAYER_TEAM, crate::game_packets_extra::encode_set_player_team_members(3, name, members));
+                    format!("Joined team {name}")
+                }
+                ["leave", members @ ..] if !members.is_empty() => {
+                    if members.iter().any(|m| m.starts_with('@')) { return "Team selectors are not supported yet".into(); }
+                    for member in members {
+                        if let Some(old) = w.scoreboard.team_of(member).map(str::to_owned) {
+                            w.scoreboard.teams.get_mut(&old).unwrap().members.retain(|m| m != member);
+                            w.broadcast(crate::game_packets_data::CB_SET_PLAYER_TEAM, crate::game_packets_extra::encode_set_player_team_members(4, &old, &[member]));
+                        }
+                    }
+                    "Left team".into()
+                }
+                _ => "Usage: team add|remove|join|leave|modify".into(),
+            }
+        }
         "teamremove" => {
             let name = parts.get(1).copied().unwrap_or("red");
             let payload = crate::game_packets_extra::encode_set_player_team_team_remove(name);
@@ -12686,6 +12752,52 @@ mod r07_chunk_generation_tests {
     use super::*;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
+
+    #[test]
+    fn team_commands_control_real_player_and_arrow_admission() {
+        let state = isolated_state();
+        assert_eq!(super::run_command(&state, "team add red"), "Created team red");
+        assert_eq!(super::run_command(&state, "team join red Alice Bob"), "Joined team red");
+        {
+            let mut world = state.world.lock().unwrap();
+            world.register_player_name(1, "Alice"); world.register_player_name(2, "Bob");
+            assert!(world.arrow_can_hit_player(Some(1), 2), "native teams allow friendly fire by default");
+        }
+        assert_eq!(super::run_command(&state, "team modify red friendlyFire false"), "Team red friendlyFire = false");
+        {
+            let mut world = state.world.lock().unwrap();
+            for (key, z) in [(1, 8.0), (2, 10.0)] {
+                world.set_player_pos(key, (8.0, 100.0, z));
+                world.join_vitals(key); world.join_inventory(key); world.join_player_entity(key);
+            }
+            assert!(!world.arrow_can_hit_player(Some(1), 2));
+            world.get_or_generate(0, 0);
+            for x in 6..=10 { for y in 99..=103 { for z in 7..=12 {
+                world.set_block((x, y, z), crate::worldgen::AIR);
+            } } }
+            world.set_player_rot(1, 0.0, 0.0);
+            let spear = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+            world.inventories.get_mut(&1).unwrap().set_slot(0, crate::inventory::Stack::of(spear, 1));
+            assert!(!crate::piercing::living_targets(&world, 1).contains(&crate::piercing::Target::Player(2)));
+            let (attacker_id, victim_id) = (world.player_entity_ids[&1], world.player_entity_ids[&2]);
+            assert!(super::attack_other_player(&mut world, 1, 2, attacker_id, victim_id, true).is_none());
+            assert_eq!(world.player_vitals(2).unwrap().health, 20.0);
+        }
+        assert_eq!(super::run_command(&state, "team add blue"), "Created team blue");
+        assert_eq!(super::run_command(&state, "team join blue Bob"), "Joined team blue");
+        assert!(state.world.lock().unwrap().arrow_can_hit_player(Some(1), 2));
+        {
+            let mut world = state.world.lock().unwrap();
+            world.register_broadcast_listener(3);
+            super::queue_team_snapshot(&mut world, 3);
+            let snapshots = world.take_broadcast(3).into_iter().filter(|(id, _)| *id == crate::game_packets_data::CB_SET_PLAYER_TEAM).collect::<Vec<_>>();
+            assert_eq!(snapshots.len(), 2, "new listener receives both current teams");
+            assert!(snapshots.iter().any(|(_, data)| data.windows(5).any(|bytes| bytes == b"Alice")));
+            assert!(snapshots.iter().any(|(_, data)| data.windows(3).any(|bytes| bytes == b"Bob")));
+        }
+        assert_eq!(super::run_command(&state, "team join red @a"), "Team selectors are not supported yet");
+        assert_eq!(state.world.lock().unwrap().scoreboard.team_of("Bob"), Some("blue"));
+    }
 
     pub(super) fn isolated_state() -> Arc<ServerState> {
         let (rsa_public, rsa_private) = crate::crypt::generate_key_pair();
