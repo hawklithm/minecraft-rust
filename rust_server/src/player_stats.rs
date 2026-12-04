@@ -158,6 +158,12 @@ impl PlayerStats {
         self.increment("minecraft:used", &item, 1);
     }
 
+    pub fn increment_damage_dealt(&mut self, damage: f32) {
+        // Java Math.round(actualHealthLost * 10.0f), with saturating stat sum.
+        let amount = (damage * 10.0 + 0.5).floor().clamp(0.0, i32::MAX as f32) as i32;
+        self.increment("minecraft:custom", "minecraft:damage_dealt", amount);
+    }
+
     pub fn increment_item_dropped(&mut self, item: &str, count: u32) {
         let item = component_core::identifier::canonical(item)
             .expect("built-in item statistics use valid identifiers");

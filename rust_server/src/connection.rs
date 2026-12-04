@@ -246,7 +246,7 @@ fn attack_other_player(
         ..crate::damage::DamageSource::of_type("player_attack")
     };
     let outcome = world.hurt_player(victim, amount, &source)?;
-    wear_melee_weapon(world, attacker);
+    finish_melee_hit(world, attacker, outcome.health_lost);
     // Queue combat visuals to all tracking players, while the shared death
     // queue still owns death messages and drop materialization exactly once.
     if let Some(event) = world.pending_damage.iter_mut().rev().find(|event|
@@ -271,6 +271,18 @@ fn attack_other_player(
         world.broadcast_entity(CB_ENTITY_EVENT, payload, victim_pos, 160.0);
     }
     Some(outcome)
+}
+
+/// Common Player.attack effects after a living target accepts a hit.
+fn finish_melee_hit(world: &mut crate::block_interaction::BlockWorld, attacker: u64, health_lost: f32) {
+    if let Some(stack) = world.inventories.get(&attacker).map(|inventory| inventory.held()) {
+        if stack.builtin_weapon_damage_per_attack().is_some() {
+            world.award_item_used(attacker, &stack);
+        }
+    }
+    wear_melee_weapon(world, attacker);
+    world.award_melee_damage_dealt(attacker, health_lost);
+    world.cause_exhaustion(attacker, crate::food::EXHAUSTION_ATTACK);
 }
 
 /// Apply built-in WEAPON post-hit durability and publish hand changes.
@@ -3644,7 +3656,7 @@ async fn configuration_stage(
                             .unwrap_or(true);
                         if amount > 0.0 {
                             let hit = w.hurt_mob(target, amount, &source);
-                            if hit.is_some() { wear_melee_weapon(&mut w, player_key); }
+                            if let Some(hit) = &hit { finish_melee_hit(&mut w, player_key, hit.outcome.health_lost); }
                             hit.map(|h| (h, crit, track_deltas))
                         } else {
                             None
@@ -14178,6 +14190,19 @@ mod shutdown_socket_tests {
             world.set_entity_seen_by(attacker_id, observer, true);
             let hit = super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true);
             assert_eq!(hit.is_some(), !creative_victim, "{name}");
+            let fatigue = world.player_vitals(attacker).unwrap().exhaustion;
+            let expected_fatigue = if hit.is_some() && !creative_attacker { 0.1 } else { 0.0 };
+            assert!((fatigue - expected_fatigue).abs() < 1e-6, "{name}");
+            if let Some(outcome) = &hit {
+                let stats = &world.player_stats[&attacker];
+                let used = stats.value("minecraft:used", &format!("minecraft:{name}"));
+                assert_eq!(used, i32::from(name != "stick"), "{name}");
+                let dealt = (outcome.health_lost * 10.0 + 0.5).floor() as i32;
+                assert_eq!(stats.value("minecraft:custom", "minecraft:damage_dealt"), dealt);
+                assert!(!world.take_player_stats_update(attacker).is_empty());
+            } else {
+                assert!(world.take_player_stats_update(attacker).is_empty());
+            }
             let held = world.inventories[&attacker].held();
             assert_eq!(held.is_empty(), nearly_broken, "{name}");
             if !nearly_broken { assert_eq!(held.damage(), start_damage + wear, "{name}"); }

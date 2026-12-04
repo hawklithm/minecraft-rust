@@ -5922,7 +5922,7 @@ impl BlockWorld {
         let arrow_id = self.shoot_bow_projectile(
             Some(key), origin, velocity, power == 1.0, creative, kind, pickup_stack,
         );
-        self.award_consumable_item_used(key, &current.1);
+        self.award_item_used(key, &current.1);
 
         if !creative {
             if let Some((slot, _)) = arrow_slot { self.join_inventory(key).remove_one(slot); }
@@ -6038,12 +6038,17 @@ impl BlockWorld {
             .is_some_and(|(end, _)| *end > now)
     }
 
-    /// `Consumable.onConsume` awards `Stats.ITEM_USED` before listeners/effects.
-    fn award_consumable_item_used(&mut self, key: u64, stack: &crate::inventory::Stack) {
+    /// Award `Stats.ITEM_USED` and preserve the pending statistics save.
+    pub fn award_item_used(&mut self, key: u64, stack: &crate::inventory::Stack) {
         let Some(item) = stack.item else { return };
         let Some(name) = crate::items::item_registry().name_of(item as usize) else { return };
         let stat_name = format!("minecraft:{name}");
         self.player_stats.entry(key).or_default().increment_item_used(&stat_name);
+        self.player_stats_persistence_dirty.insert(key);
+    }
+
+    pub fn award_melee_damage_dealt(&mut self, key: u64, damage: f32) {
+        self.player_stats.entry(key).or_default().increment_damage_dealt(damage);
         self.player_stats_persistence_dirty.insert(key);
     }
 
@@ -6104,7 +6109,7 @@ impl BlockWorld {
     ) -> bool {
         let Some(inventory) = self.inventories.get(&key) else { return false };
         if (hand == 0 && inventory.selected() != slot) || inventory.slot(slot) != held { return false; }
-        self.award_consumable_item_used(key, &held);
+        self.award_item_used(key, &held);
         let vitals = self.join_vitals(key);
         // `ItemStack#consume(1, owner)` does not shrink for infinite materials
         // (creative), so the stack is returned unchanged.
