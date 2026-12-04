@@ -563,8 +563,22 @@ mod tests {
                     }
                 }
             }).await.expect("command position update and client acknowledgement");
+            let (id, payload) = crate::chat::encode_submission("/tp @s ^ ^ ^2 90 -10", 0, 0).unwrap();
+            live.send_game_packet(id, &payload).await.unwrap();
+            let local_destination = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::PlayerPosition(pos) = event {
+                            if (pos.yaw, pos.pitch) == (90.0, -10.0) { return pos.pos; }
+                        }
+                    }
+                }
+            }).await.expect("local-coordinate and rotation update");
+            assert!((local_destination.0 - expected.0).abs() < 1e-4);
+            assert!((local_destination.1 - expected.1).abs() < 1e-4);
+            assert!((local_destination.2 - (expected.2 + 2.0)).abs() < 1e-4);
             tokio::time::sleep(Duration::from_millis(250)).await;
-            expected
+            local_destination
         });
         wait_stopped(&mut server).expect("save teleported player");
         let mut hash = md5::Md5::new();
@@ -575,6 +589,7 @@ mod tests {
         let mut storage = rust_server::WorldStorage::try_open_with_seed(&world.0, 42).unwrap();
         let player = storage.load_player_uuid_checked(&uuid).unwrap().expect("saved owner");
         assert_eq!(player.pos, Some(destination));
+        assert_eq!(player.rotation, Some((90.0, -10.0)));
         drop(storage);
         let mut reopened = IntegratedServerController::start(settings).unwrap();
         wait_ready(&mut reopened);

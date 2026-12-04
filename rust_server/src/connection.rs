@@ -4174,7 +4174,7 @@ async fn configuration_stage(
                             // The player may have turned during the wait. Native
                             // snaps position to the saved target but keeps its
                             // current rotation before ack movement admission.
-                            sim_player = Some(crate::simulation::SimPlayer::new(target));
+                            update_sim_after_teleport_ack(&mut sim_player, target);
                         }
                     }
                 }
@@ -5623,7 +5623,8 @@ fn player_teleport_intent_packets(
 ) -> Vec<(u32, Vec<u8>)> {
     let mut packets = Vec::new();
     for intent in intents {
-        let pending = movement_session.begin_teleport(intent.target, rotation.0, rotation.1);
+        let target_rotation = intent.rotation.unwrap_or(rotation);
+        let pending = movement_session.begin_teleport(intent.target, target_rotation.0, target_rotation.1);
         let target = crate::core::Vec3::new(intent.target.0, intent.target.1, intent.target.2);
         if let Some(sim) = sim_player.as_mut() {
             // Relative DELTA leaves velocity and ground state alone; only the
@@ -5637,21 +5638,31 @@ fn player_teleport_intent_packets(
                 sim.on_ground = true;
             }
         }
-        let flags = match intent.command_relative_velocity {
+        let mut flags = match intent.command_relative_velocity {
             None => 0x1f8,
             Some((relative_x, relative_z)) => 0x18 | if relative_x { 0x20 } else { 0 } | if relative_z { 0x80 } else { 0 },
         };
+        if intent.rotation.is_some() { flags &= !0x18; }
         packets.push((CB_PLAYER_POSITION, crate::death::encode_player_position(
             pending.teleport_id,
             intent.target,
             (0.0, 0.0, 0.0),
-            0.0,
-            0.0,
+            intent.rotation.map_or(0.0, |value| value.0),
+            intent.rotation.map_or(0.0, |value| value.1),
             flags,
         )));
         packets.extend(intent.side_effect_packets);
     }
     packets
+}
+
+fn update_sim_after_teleport_ack(sim_player: &mut Option<crate::simulation::SimPlayer>, target: crate::core::Vec3) {
+    if let Some(sim) = sim_player.as_mut() {
+        sim.pos = target;
+        sim.reported = Some(target);
+    } else {
+        *sim_player = Some(crate::simulation::SimPlayer::new(target));
+    }
 }
 
 /// Drain successful world intents under the mutex, then send after releasing
@@ -5685,7 +5696,7 @@ mod player_teleport_intent_tests {
     #[test]
     fn command_teleport_resets_vertical_and_absolute_axis_velocities() {
         let intent = crate::block_interaction::PlayerTeleportIntent {
-            target: (3.5, 80.0, 7.5), command_relative_velocity: Some((true, false)), side_effect_packets: Vec::new(),
+            target: (3.5, 80.0, 7.5), rotation: None, command_relative_velocity: Some((true, false)), side_effect_packets: Vec::new(),
         };
         let mut movement = crate::session::MovementSessionState::new();
         let mut sim = Some(crate::simulation::SimPlayer::new(crate::core::Vec3::new(0.0, 64.0, 0.0)));
@@ -5697,17 +5708,21 @@ mod player_teleport_intent_tests {
         assert!(sim.as_ref().unwrap().on_ground);
         assert_eq!(&packets[0].1[packets[0].1.len()-4..], &0x38i32.to_be_bytes());
         assert_eq!(movement.pending_teleport().unwrap().target, (3.5, 80.0, 7.5));
+        super::update_sim_after_teleport_ack(&mut sim, crate::core::Vec3::new(3.5, 80.0, 7.5));
+        assert_eq!(sim.as_ref().unwrap().vel, crate::core::Vec3::new(0.4, 0.0, 0.0));
     }
 
     #[test]
     fn ordered_teleports_advance_ack_id_and_ignore_the_stale_first_ack() {
         let first = crate::block_interaction::PlayerTeleportIntent {
             target: (12.0, 70.0, -4.0),
+            rotation: None,
             command_relative_velocity: None,
             side_effect_packets: vec![(901, vec![1])],
         };
         let second = crate::block_interaction::PlayerTeleportIntent {
             target: (-8.0, 66.0, 21.0),
+            rotation: None,
             command_relative_velocity: None,
             side_effect_packets: vec![(902, vec![2])],
         };
@@ -9258,31 +9273,78 @@ fn teleport_coordinate(text: &str, origin: Option<f64>, center: bool) -> Option<
     value.is_finite().then_some((value, relative))
 }
 
+fn teleport_local_coordinates(parts: &[&str], origin: (f64, f64, f64), rotation: (f32, f32)) -> Option<(f64, f64, f64)> {
+    if parts.len() != 3 { return None; }
+    let mut values = [0.0; 3];
+    for (index, text) in parts.iter().enumerate() {
+        let number = text.strip_prefix('^')?;
+        if !number.bytes().all(|ch| ch.is_ascii_digit() || ch == b'-' || ch == b'.') { return None; }
+        values[index] = if number.is_empty() { 0.0 } else { number.parse::<f64>().ok()? };
+        if !values[index].is_finite() { return None; }
+    }
+    use component_core::minecraft_math::{cos, sin};
+    let yaw = f64::from((rotation.0 + 90.0) * 0.017453292_f32);
+    let pitch = f64::from(-rotation.1 * 0.017453292_f32);
+    let pitch_up = f64::from((-rotation.1 + 90.0) * 0.017453292_f32);
+    let (yc, ys, xc, xs, uc, us) = (cos(yaw), sin(yaw), cos(pitch), sin(pitch), cos(pitch_up), sin(pitch_up));
+    let forward = [f64::from(yc * xc), f64::from(xs), f64::from(ys * xc)];
+    let up = [f64::from(yc * uc), f64::from(us), f64::from(ys * uc)];
+    let left = [forward[2] * up[1] - forward[1] * up[2],
+        forward[0] * up[2] - forward[2] * up[0], forward[1] * up[0] - forward[0] * up[1]];
+    let mut result = [origin.0, origin.1, origin.2];
+    for axis in 0..3 { result[axis] += forward[axis] * values[2] + up[axis] * values[1] + left[axis] * values[0]; }
+    result.iter().all(|value| value.is_finite()).then_some((result[0], result[1], result[2]))
+}
+
+fn wrap_command_angle(value: f64) -> Option<f32> {
+    let value = value as f32;
+    if !value.is_finite() { return None; }
+    let mut wrapped = value % 360.0;
+    if wrapped >= 180.0 { wrapped -= 360.0; }
+    if wrapped < -180.0 { wrapped += 360.0; }
+    Some(wrapped)
+}
+
 fn teleport_command(state: &Arc<ServerState>, source: Option<[u8; 16]>, parts: &[&str]) -> String {
     let (target_spec, destination) = match parts.len() {
         1 | 3 => ("@s", parts),
-        2 | 4 => (parts[0], &parts[1..]),
-        _ => return "Usage: tp [targets] <player|x y z>".into(),
+        2 | 4 | 6 => (parts[0], &parts[1..]),
+        _ => return "Usage: tp [targets] <player|x y z [yaw pitch]>".into(),
     };
     let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
     let targets = match resolve_command_players(&world, source, target_spec) {
         Ok(targets) => targets, Err(error) => return error,
     };
-    let source_pos = source.and_then(|uuid| world.player_uuids.iter()
-        .find_map(|(&key, &candidate)| (candidate == uuid).then_some(key)))
-        .and_then(|key| world.players.get(&key).copied());
-    let (target, relative_x, relative_z) = if destination.len() == 1 {
+    let source_key = source.and_then(|uuid| world.player_uuids.iter()
+        .find_map(|(&key, &candidate)| (candidate == uuid).then_some(key)));
+    let source_pos = source_key.and_then(|key| world.players.get(&key).copied());
+    let source_rotation = source_key.and_then(|key| world.player_rot.get(&key).copied()).unwrap_or((0.0, 0.0));
+    let (target, relative_x, relative_z, rotation) = if destination.len() == 1 {
         let matches = match resolve_command_players(&world, source, destination[0]) {
             Ok(matches) => matches, Err(error) => return error,
         };
         if matches.len() != 1 { return "Destination must select one player".into(); }
         let Some(pos) = world.players.get(&matches[0]).copied() else { return "Destination position unavailable".into() };
-        (pos, false, false)
+        (pos, false, false, Some(world.player_rot.get(&matches[0]).copied().unwrap_or((0.0, 0.0))))
     } else {
-        let Some((x, rx)) = teleport_coordinate(destination[0], source_pos.map(|p| p.0), true) else { return "Invalid x coordinate".into() };
-        let Some((y, _)) = teleport_coordinate(destination[1], source_pos.map(|p| p.1), false) else { return "Invalid y coordinate".into() };
-        let Some((z, rz)) = teleport_coordinate(destination[2], source_pos.map(|p| p.2), true) else { return "Invalid z coordinate".into() };
-        ((x, y, z), rx, rz)
+        let (pos, rx, rz) = if destination[0].starts_with('^') {
+            let Some(origin) = source_pos else { return "Local coordinates require a player source".into() };
+            let Some(pos) = teleport_local_coordinates(&destination[..3], origin, source_rotation) else { return "Invalid local coordinates".into() };
+            (pos, true, true)
+        } else {
+            let Some((x, rx)) = teleport_coordinate(destination[0], source_pos.map(|p| p.0), true) else { return "Invalid x coordinate".into() };
+            let Some((y, _)) = teleport_coordinate(destination[1], source_pos.map(|p| p.1), false) else { return "Invalid y coordinate".into() };
+            let Some((z, rz)) = teleport_coordinate(destination[2], source_pos.map(|p| p.2), true) else { return "Invalid z coordinate".into() };
+            ((x, y, z), rx, rz)
+        };
+        let rotation = if destination.len() == 5 {
+            let Some((yaw, _)) = teleport_coordinate(destination[3], source.map(|_| f64::from(source_rotation.0)), false) else { return "Invalid yaw".into() };
+            let Some((pitch, _)) = teleport_coordinate(destination[4], source.map(|_| f64::from(source_rotation.1)), false) else { return "Invalid pitch".into() };
+            let Some(yaw) = wrap_command_angle(yaw) else { return "Invalid yaw".into() };
+            let Some(pitch) = wrap_command_angle(pitch) else { return "Invalid pitch".into() };
+            Some((yaw, pitch))
+        } else { None };
+        (pos, rx, rz, rotation)
     };
     if !(-30_000_000.0..30_000_000.0).contains(&target.0.floor())
         || !(-20_000_000.0..20_000_000.0).contains(&target.1.floor())
@@ -9292,7 +9354,7 @@ fn teleport_command(state: &Arc<ServerState>, source: Option<[u8; 16]>, parts: &
     if targets.iter().any(|key| !world.players.contains_key(key) || !world.player_entity_ids.contains_key(key)) {
         return "Target position unavailable".into();
     }
-    for key in &targets { world.queue_command_teleport(*key, target, relative_x, relative_z); }
+    for key in &targets { world.queue_command_teleport(*key, target, relative_x, relative_z, rotation); }
     format!("Teleported {} player(s) to {:.2} {:.2} {:.2}", targets.len(), target.0, target.1, target.2)
 }
 
@@ -9493,8 +9555,21 @@ mod dispatch_player_command_tests {
         }
         assert!(dispatch_command(&state, source, "teleport 2 80 3").unwrap().starts_with("Teleported"));
         assert_eq!(state.world.lock().unwrap().players[&1], (2.5, 80.0, 3.5));
+        state.world.lock().unwrap().set_player_rot(1, 0.0, 0.0);
+        assert!(dispatch_command(&state, source, "tp Alice ^ ^ ^2 ~90 ~-10").unwrap().starts_with("Teleported"));
+        {
+            let mut world = state.world.lock().unwrap();
+            let pos = world.players[&2];
+            assert!((pos.0 - 2.5).abs() < 1e-4 && (pos.1 - 80.0).abs() < 1e-4 && (pos.2 - 5.5).abs() < 1e-4);
+            assert_eq!(world.player_rot[&2], (90.0, -10.0));
+            assert_eq!(world.take_player_teleport_intents(2)[0].rotation, Some((90.0, -10.0)));
+        }
+        assert!(dispatch_command(&state, source, "tp Alice ^ ~ ^").unwrap().contains("Invalid"));
+        state.world.lock().unwrap().set_player_rot(1, 35.0, 12.0);
+        assert!(dispatch_command(&state, source, "tp Alice Gamemaster").unwrap().starts_with("Teleported"));
+        assert_eq!(state.world.lock().unwrap().player_rot[&2], (35.0, 12.0), "entity destination copies facing");
         assert!(dispatch_command(&state, source, "tp Alice 30000000 80 3").unwrap().contains("outside"));
-        assert_eq!(state.world.lock().unwrap().players[&2], (11.0, 70.0, 18.0));
+        assert_eq!(state.world.lock().unwrap().players[&2], (2.5, 80.0, 3.5));
         assert!(dispatch_command(&state, CommandSource::Player { uuid: [0x22; 16], name: "Alice" }, "tp @s 1 80 1")
             .unwrap().contains("permission"));
         std::fs::remove_dir_all(dir).unwrap();

@@ -972,6 +972,7 @@ struct PendingUuidPlayerSave {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerTeleportIntent {
     pub target: (f64, f64, f64),
+    pub rotation: Option<(f32, f32)>,
     /// Command teleports clear vertical velocity and retain horizontal
     /// components only for relative coordinates; random teleports use None.
     pub command_relative_velocity: Option<(bool, bool)>,
@@ -2680,7 +2681,7 @@ impl BlockWorld {
         self.player_teleport_intents.remove(&key).unwrap_or_default()
     }
 
-    pub(crate) fn queue_command_teleport(&mut self, key: u64, target: (f64, f64, f64), relative_x: bool, relative_z: bool) -> bool {
+    pub(crate) fn queue_command_teleport(&mut self, key: u64, target: (f64, f64, f64), relative_x: bool, relative_z: bool, rotation: Option<(f32, f32)>) -> bool {
         let Some(&entity_id) = self.player_entity_ids.get(&key) else { return false };
         if !self.players.contains_key(&key) { return false; }
         if let Some(cart) = self.cart_ridden_by(key) { self.dismount_minecart(cart, key); }
@@ -2688,13 +2689,14 @@ impl BlockWorld {
         self.player_on_ground.insert(key, true);
         self.player_fall_distance.insert(key, 0.0);
         self.player_known_movement.remove(&key);
-        let (yaw, pitch) = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
+        let (yaw, pitch) = rotation.unwrap_or_else(|| self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0)));
+        self.set_player_rot(key, yaw, pitch);
         let viewers: Vec<_> = self.entity_seen_by.get(&entity_id).into_iter().flatten()
             .copied().filter(|viewer| *viewer != key && self.player_entity_broadcast_to(entity_id, *viewer)).collect();
         let packet = crate::game_packets_extra::encode_entity_position_sync(entity_id, target, yaw, pitch, true);
         for viewer in viewers { self.send_to(viewer, crate::game_packets_data::CB_ENTITY_POSITION_SYNC, packet.clone()); }
         self.player_teleport_intents.entry(key).or_default().push(PlayerTeleportIntent {
-            target, command_relative_velocity: Some((relative_x, relative_z)), side_effect_packets: Vec::new(),
+            target, rotation: Some((yaw, pitch)), command_relative_velocity: Some((relative_x, relative_z)), side_effect_packets: Vec::new(),
         });
         true
     }
@@ -2753,7 +2755,7 @@ impl BlockWorld {
             self.player_teleport_intents
                 .entry(key)
                 .or_default()
-                .push(PlayerTeleportIntent { target, command_relative_velocity: None, side_effect_packets });
+                .push(PlayerTeleportIntent { target, rotation: None, command_relative_velocity: None, side_effect_packets });
             break;
         }
         self.player_teleport_rng.insert(key, rng);
