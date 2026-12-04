@@ -42,6 +42,15 @@ pub struct MapColors {
     block_colors: BTreeMap<String, String>,
 }
 
+/// The pinned table is immutable, so it is parsed once.
+static PINNED: std::sync::OnceLock<MapColors> = std::sync::OnceLock::new();
+
+impl MapColors {
+    pub fn pinned() -> &'static MapColors {
+        PINNED.get_or_init(MapColors::builtin)
+    }
+}
+
 impl MapColors {
     pub fn builtin() -> Self {
         let raw: RawColors = serde_json::from_str(include_str!("../data/map_colors_26_3.json"))
@@ -149,6 +158,9 @@ impl MapData {
 /// The world surface a map pixel samples, as seen through a heightmap query
 /// and a block-at query.
 pub struct MapSample<'a> {
+    /// The dimension the sample reads from; `MapItem.update` returns
+    /// immediately when it differs from the map's own dimension.
+    pub dimension: &'a str,
     /// `chunk.getHeight(WORLD_SURFACE, x, z)`.
     pub surface_height: &'a dyn Fn(i32, i32) -> Option<i32>,
     /// The block path at a position.
@@ -243,6 +255,167 @@ pub fn sample_pixel(
         else if diff < -0.6 { BRIGHTNESS_LOW } else { BRIGHTNESS_NORMAL }
     };
     (MapColors::packed(color, brightness), average_height)
+}
+
+/// `MapIndex`: the persisted last map id; `getNextMapId` is `last + 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapIndex {
+    last_map_id: i32,
+}
+
+impl Default for MapIndex {
+    fn default() -> Self { Self { last_map_id: -1 } }
+}
+
+impl MapIndex {
+    /// `MapIndex()`: the native default is `-1`, so the first id is 0.
+    pub fn new() -> Self { Self::default() }
+    pub fn from_last(last_map_id: i32) -> Self { Self { last_map_id } }
+    pub fn last_map_id(&self) -> i32 { self.last_map_id }
+
+    /// `MapIndex.getNextMapId`.
+    pub fn next_map_id(&mut self) -> u32 {
+        self.last_map_id = self.last_map_id.wrapping_add(1);
+        self.last_map_id.max(0) as u32
+    }
+}
+
+/// The server-wide map registry: a `MapIndex` plus one `MapData` per id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapRegistry {
+    index: MapIndex,
+    maps: BTreeMap<u32, MapData>,
+}
+
+impl MapRegistry {
+    pub fn new() -> Self { Self::default() }
+    pub fn last_map_id(&self) -> i32 { self.index.last_map_id() }
+    pub fn get(&self, id: u32) -> Option<&MapData> { self.maps.get(&id) }
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut MapData> { self.maps.get_mut(&id) }
+    pub fn len(&self) -> usize { self.maps.len() }
+    pub fn is_empty(&self) -> bool { self.maps.is_empty() }
+
+    /// `ServerLevel.setMapData`.
+    pub fn set(&mut self, id: u32, data: MapData) { self.maps.insert(id, data); }
+
+    /// `MapItem.createNewSavedData`: allocate the next id, then store fresh data.
+    pub fn create(
+        &mut self,
+        dimension: &str,
+        center_x: i32,
+        center_z: i32,
+        scale: u8,
+        tracking_position: bool,
+        unlimited_tracking: bool,
+    ) -> u32 {
+        let id = self.index.next_map_id();
+        let mut data = MapData::new(dimension, center_x, center_z, scale);
+        data.tracking_position = tracking_position;
+        data.unlimited_tracking = unlimited_tracking;
+        self.maps.insert(id, data);
+        id
+    }
+
+    /// `MapItem.update` for one player: refresh the pixels around them and
+    /// return the dirty rectangle to push, or `None` when nothing changed.
+    pub fn update_from_player(
+        &mut self,
+        id: u32,
+        dimension: &str,
+        player: (f64, f64, f64),
+        colors: &MapColors,
+        sample: &MapSample,
+    ) -> Option<MapPatch> {
+        // `MapItem.update` returns immediately in the wrong dimension.
+        let Some(data) = self.maps.get_mut(&id) else { return None };
+        if data.dimension != dimension { return None; }
+        update_map_data(data, colors, sample, player)
+    }
+}
+
+/// `MapItem.update` applied to one map's saved data. Separate from the
+/// registry so a world-backed sample (which borrows the world) and the
+/// registry (which must be mutated) never borrow the same data at once.
+pub fn update_map_data(
+    data: &mut MapData,
+    colors: &MapColors,
+    sample: &MapSample,
+    player: (f64, f64, f64),
+) -> Option<MapPatch> {
+    if data.dimension != sample_dimension(sample) { return None; }
+    let scale = 1i32 << data.scale;
+    let center_x = data.center_x;
+    let center_z = data.center_z;
+    let player_img_x = ((player.0.floor() as i32 - center_x) / scale) + 64;
+    let player_img_y = ((player.2.floor() as i32 - center_z) / scale) + 64;
+    let mut radius = 128 / scale;
+    if sample.has_ceiling { radius /= 2; }
+    let mut min_x = MAP_SIZE;
+    let mut min_y = MAP_SIZE;
+    let mut max_x = -1;
+    let mut max_y = -1;
+    for img_x in (player_img_x - radius + 1)..(player_img_x + radius) {
+        let mut previous_height = 0.0f64;
+        for img_y in (player_img_y - radius - 1)..(player_img_y + radius) {
+            if !(0..MAP_SIZE).contains(&img_x) || !(0..MAP_SIZE).contains(&img_y) { continue; }
+            let distance_sqr = (img_x - player_img_x).pow(2) + (img_y - player_img_y).pow(2);
+            if distance_sqr >= radius * radius { continue; }
+            let dither_black = distance_sqr > (radius - 2) * (radius - 2);
+            if dither_black && (img_x + img_y) & 1 == 0 { continue; }
+            let block_min_x = ((center_x / scale) + img_x - 64) * scale;
+            let block_min_z = ((center_z / scale) + img_y - 64) * scale;
+            let (packed, height) = sample_pixel(
+                sample, colors, data.scale, block_min_x, block_min_z, img_x, img_y,
+                previous_height);
+            previous_height = height;
+            if data.update_color(img_x, img_y, packed) {
+                min_x = min_x.min(img_x);
+                min_y = min_y.min(img_y);
+                max_x = max_x.max(img_x);
+                max_y = max_y.max(img_y);
+            }
+        }
+    }
+    if max_x < 0 { return None; }
+    Some(MapPatch {
+        start_x: min_x as u8,
+        start_y: min_y as u8,
+        width: (max_x - min_x + 1) as u8,
+        height: (max_y - min_y + 1) as u8,
+        scale: data.scale,
+        locked: data.locked,
+    })
+}
+
+/// The dimension a `MapSample` samples, so the map's own dimension can be
+/// checked without a second argument.
+fn sample_dimension<'a>(sample: &'a MapSample<'a>) -> &'a str { sample.dimension }
+
+impl MapRegistry {
+    /// The colours of a patch, row-major, for `encode_map_item_data`.
+    pub fn patch_colors(&self, id: u32, patch: &MapPatch) -> Vec<u8> {
+        let Some(data) = self.maps.get(&id) else { return Vec::new() };
+        let mut out = Vec::with_capacity(patch.width as usize * patch.height as usize);
+        for row in 0..patch.height as i32 {
+            for column in 0..patch.width as i32 {
+                let x = patch.start_x as i32 + column;
+                let y = patch.start_y as i32 + row;
+                out.push(MapData::index(x, y).map(|i| data.colors[i]).unwrap_or(0));
+            }
+        }
+        out
+    }
+}
+
+/// The dirty rectangle `MapItem.update` produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapPatch {
+    pub start_x: u8,
+    pub start_y: u8,
+    pub width: u8,
+    pub height: u8,
+    pub scale: u8,
+    pub locked: bool,
 }
 
 fn is_fluid(name: &str) -> bool {
@@ -350,6 +523,7 @@ mod tests {
             Some(if y >= 64 { "air" } else { "grass_block" })
         };
         let sample = MapSample {
+            dimension: "minecraft:overworld",
             surface_height: &surface, block_at: &block, min_y: -64, has_ceiling: false,
         };
         let (packed, height) = sample_pixel(&sample, &colors, 0, 0, 0, 0, 0, 0.0);
@@ -368,6 +542,7 @@ mod tests {
             Some(if y >= 62 { "water" } else { "stone" })
         };
         let water_sample = MapSample {
+            dimension: "minecraft:overworld",
             surface_height: &surface, block_at: &water_block, min_y: -64, has_ceiling: false,
         };
         let (packed, _) = sample_pixel(&water_sample, &colors, 0, 0, 0, 0, 0, 0.0);
@@ -376,6 +551,7 @@ mod tests {
 
         // The Nether dithers dirt and stone at height 100.
         let nether = MapSample {
+            dimension: "minecraft:the_nether",
             surface_height: &surface, block_at: &block, min_y: 0, has_ceiling: true,
         };
         let (packed, height) = sample_pixel(&nether, &colors, 0, 0, 0, 0, 0, 0.0);
@@ -383,6 +559,58 @@ mod tests {
         let dirt = colors.palette_id("dirt").unwrap();
         let stone = colors.palette_id("stone").unwrap();
         assert!(packed >> 2 == dirt || packed >> 2 == stone);
+    }
+
+    #[test]
+    fn map_registry_allocates_ids_and_updates_pixels() {
+        let mut registry = MapRegistry::new();
+        assert_eq!(registry.last_map_id(), -1);
+        // `MapIndex.getNextMapId` starts at 0 and increments.
+        assert_eq!(registry.create("minecraft:overworld", 0, 0, 0, true, false), 0);
+        assert_eq!(registry.create("minecraft:overworld", 32, -16, 0, true, false), 1);
+        assert_eq!(registry.last_map_id(), 1);
+        assert_eq!(registry.len(), 2);
+        assert_eq!(registry.get(0).unwrap().center_x, 0);
+        assert!(registry.get(7).is_none());
+
+        // `MapItem.update` refuses a map whose stored dimension differs.
+        let mut wrong = MapData::new("minecraft:the_nether", 0, 0, 0);
+        let colors = MapColors::pinned();
+        let surface = |_x: i32, _z: i32| Some(64);
+        let block = |_x: i32, y: i32, _z: i32| -> Option<&'static str> {
+            Some(if y >= 64 { "air" } else { "grass_block" })
+        };
+        let sample = MapSample {
+            dimension: "minecraft:overworld", surface_height: &surface,
+            block_at: &block, min_y: -64, has_ceiling: false,
+        };
+        assert!(update_map_data(&mut wrong, colors, &sample, (0.5, 64.0, 0.5)).is_none(),
+            "a map from another dimension is not updated");
+
+        // A matching dimension updates the player's pixels and reports the
+        // dirty rectangle; the registry entry is updated in place.
+        let patch = {
+            let data = registry.get_mut(0).unwrap();
+            update_map_data(data, colors, &sample, (0.5, 64.0, 0.5))
+                .expect("the map around the player updates")
+        };
+        assert!(patch.width > 0 && patch.height > 0);
+        assert!(patch.start_x <= 64 && patch.start_y <= 64);
+        // The patch colours are row-major samples of the updated map.
+        let patch_colors = registry.patch_colors(0, &patch);
+        assert_eq!(patch_colors.len(), patch.width as usize * patch.height as usize);
+        assert!(patch_colors.iter().any(|color| *color != 0));
+
+        // A flat world with no surface height is sampled as bedrock NONE.
+        let flat = MapSample {
+            dimension: "minecraft:overworld",
+            surface_height: &|_x, _z| None,
+            block_at: &block, min_y: -64, has_ceiling: false,
+        };
+        let mut blank = MapData::new("minecraft:overworld", 0, 0, 0);
+        let patch = update_map_data(&mut blank, colors, &flat, (0.5, 64.0, 0.5))
+            .expect("even a blank map reports the touched rectangle");
+        assert!(patch.width > 0);
     }
 
     #[test]

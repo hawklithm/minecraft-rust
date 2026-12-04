@@ -827,6 +827,15 @@ pub fn item_id_of(name: &str) -> Option<usize> {
     crate::items::item_registry().id_of(name)
 }
 
+/// `DataComponents.MAP_ID` on a stack, or `None` when the stack is not a map
+/// with saved data.
+pub fn map_id_of(stack: &crate::inventory::Stack) -> Option<u32> {
+    match stack.effective_value(component_core::component_ids::MAP_ID) {
+        Some(component_core::Value::Int(id)) if *id >= 0 => Some(*id as u32),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Server-side world storage
 // ---------------------------------------------------------------------------
@@ -1388,6 +1397,8 @@ pub struct BlockWorld {
     pub player_portal_cooldowns: std::collections::BTreeMap<u64, i32>,
     /// Queued `Entity.changeDimension` transfers, consumed by the connection.
     pub pending_dimension_travel: std::collections::BTreeMap<u64, crate::dimension_travel::PendingTravel>,
+    /// `MapIndex` + `MapItemSavedData` registry (`ServerLevel.setMapData`).
+    pub map_registry: crate::maps::MapRegistry,
     /// Last offers computed for this player's open enchantment menu.
     pub enchanting_offers: std::collections::BTreeMap<u64, EnchantingOffers>,
     /// `Player.enchantmentSeed` (`XpSeed`), retained while no menu is open.
@@ -1804,6 +1815,7 @@ impl BlockWorld {
             player_portal_processes: std::collections::BTreeMap::new(),
             player_portal_cooldowns: std::collections::BTreeMap::new(),
             pending_dimension_travel: std::collections::BTreeMap::new(),
+            map_registry: crate::maps::MapRegistry::new(),
             enchanting_offers: std::collections::BTreeMap::new(),
             enchantment_seeds: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
@@ -3421,6 +3433,9 @@ impl BlockWorld {
             self.tick_all_food();
             // E361: `LivingEntity#updateUsingItem` runs on the entity tick.
             self.tick_all_using_items();
+            // `MapItem.update` runs on the player tick: each held map samples its
+            // own pixels and the server pushes the changed rectangle.
+            self.tick_all_maps();
             // E369: `ItemCooldowns#tick` runs on the player tick.
             self.tick_all_item_cooldowns();
             self.tick_all_furnaces();
@@ -5118,10 +5133,22 @@ impl BlockWorld {
         if !has_map_id {
             return (crate::inventory::Stack::EMPTY, None);
         }
-        // The scale and lock flags live on the saved data; without a persisted
-        // map registry the pinned defaults (scale 0, unlocked) apply.
-        let scale = 0u8;
-        let locked = false;
+        // The scale and lock flags live on the saved data; a `map_id` that the
+        // registry does not know falls back to the pinned defaults.
+        let scale = map.effective_value(component_core::component_ids::MAP_ID)
+            .and_then(|value| match value {
+                component_core::Value::Int(id) => self.map_registry.get(*id as u32)
+                    .map(|data| data.scale),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let locked = map.effective_value(component_core::component_ids::MAP_ID)
+            .and_then(|value| match value {
+                component_core::Value::Int(id) => self.map_registry.get(*id as u32)
+                    .map(|data| data.locked),
+                _ => None,
+            })
+            .unwrap_or(false);
         let extendable = map_name == "filled_map";
         match crate::maps::cartography_result(extendable, scale, locked, additional_name) {
             CartographyResult::Scale => {
@@ -7080,6 +7107,48 @@ impl BlockWorld {
         if self.item_on_cooldown(key, &held) {
             return false;
         }
+        // `EmptyMapItem.use` (the item is `minecraft:map`, not `empty_map`):
+        // consume one, then create a fresh filled map at the player's block
+        // position with scale 0, tracking on, unlimited off.
+        if held.item == item_id_of("map").map(|id| id as u32) {
+            let Some(&(x, y, z)) = self.players.get(&key) else { return false };
+            let dimension = self.player_dimension(key).as_resource_location().to_string();
+            let map_id = self.map_registry.create(
+                &dimension, x.floor() as i32, z.floor() as i32, 0, true, false);
+            let mut map = crate::inventory::Stack::of(
+                item_id_of("filled_map").map(|id| id as u32)
+                    .unwrap_or_else(|| held.item.unwrap_or(0)), 1);
+            let mut patch = crate::inventory::component_patch(&map);
+            patch.set(component_core::component_ids::MAP_ID,
+                component_core::Value::Int(map_id as i32));
+            map = crate::inventory::Stack::with_patch(map.item.unwrap_or(0), 1, patch);
+            self.award_item_used(key, &held);
+            let inv = self.join_inventory(key);
+            let slot = if hand == 0 { inv.selected() } else { crate::inventory::SLOT_OFFHAND };
+            let mut remaining = held.clone();
+            remaining.count = remaining.count.saturating_sub(1);
+            if remaining.count == 0 { remaining = crate::inventory::Stack::EMPTY; }
+            if remaining.is_empty() {
+                inv.set_slot(slot, map);
+            } else {
+                inv.set_slot(slot, remaining);
+            if inv.add_stack(map.clone()) != 0 {
+                    self.dropped_items.insert(
+                        self.next_entity_id,
+                        crate::inventory::DroppedItem::from_stack(
+                            self.next_entity_id, (x, y, z), map));
+                    self.next_entity_id += 1;
+                }
+            }
+            if let Some(sound) = crate::sound_particle::sound_holder_wire_id(
+                "ui.cartography_table.take_result") {
+                let seed = self.sound_seed_generator.next_long();
+                let packet = crate::game_packets_extra::encode_sound(
+                    sound, 0, (x, y, z), 1.0, 1.0, seed);
+                self.broadcast_entity(crate::game_packets_data::CB_SOUND, packet, (x, y, z), 16.0);
+            }
+            return true;
+        }
         if held.item == item_id_of("ender_pearl").map(|id| id as u32) {
             if self.player_vitals(key).is_some_and(|v| v.is_dead() || v.game_mode == crate::vitals::GameMode::Spectator) { return false; }
             let Some(&(x,y,z))=self.players.get(&key) else { return false };
@@ -7654,6 +7723,44 @@ impl BlockWorld {
             self.player_portal_cooldowns.insert(
                 key, crate::dimension_travel::DIMENSION_CHANGING_DELAY);
             self.queue_dimension_travel(key, entry, axis);
+        }
+    }
+
+    /// `MapItem.update` for every player holding a map. A changed pixel rectangle
+    /// is pushed as CB 52 `map_item_data` to the holding player only.
+    pub(crate) fn tick_all_maps(&mut self) {
+        if self.player_entity_ids.is_empty() { return; }
+        let keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
+        for key in keys {
+            let Some(&pos) = self.players.get(&key) else { continue };
+            let held = {
+                let Some(inv) = self.inventories.get(&key) else { continue };
+                inv.slot(inv.selected())
+            };
+            let Some(map_id) = map_id_of(&held) else { continue; };
+            let dimension = self.player_dimension(key);
+            let dimension_name = dimension.as_resource_location().to_string();
+            // `MapItem.update` returns in the wrong dimension or for a map the
+            // server no longer has stored.
+            let Some(mut data) = self.map_registry.get(map_id).cloned() else { continue };
+            if data.dimension != dimension_name { continue; }
+            // The sample closures borrow `self` immutably while the map data is
+            // cloned out, so the registry is written back after sampling.
+            let sample = crate::maps::MapSample {
+                dimension: &dimension_name,
+                surface_height: &|x, z| Some(self.surface_height((x, 0, z))),
+                block_at: &|x, y, z| self.block((x, y, z)).map(block_name_of),
+                min_y: self.min_y(),
+                has_ceiling: dimension == crate::storage::DimensionKey::TheNether,
+            };
+            let Some(patch) = crate::maps::update_map_data(
+                &mut data, crate::maps::MapColors::pinned(), &sample, pos) else { continue };
+            self.map_registry.set(map_id, data);
+            let colors = self.map_registry.patch_colors(map_id, &patch);
+            let payload = crate::game_packets_extra::encode_map_item_data(
+                map_id, patch.scale, patch.locked,
+                Some((patch.width, patch.height, patch.start_x, patch.start_y, &colors)));
+            self.send_to(key, crate::game_packets_data::CB_MAP_ITEM_DATA, payload);
         }
     }
 
@@ -29442,6 +29549,81 @@ mod player_shift_input_tests {
             &crate::inventory::Stack::of(ect_item("paper"), 1)));
         assert!(!crate::containers::SlotAccess::may_place(
             &view, crate::containers::CARTOGRAPHY_RESULT_SLOT, &filled));
+    }
+
+    #[test]
+    fn using_an_empty_map_creates_a_registered_map_and_its_tick_pushes_pixels() {
+        let mut world = BlockWorld::new(5201);
+        world.get_or_generate(0, 0);
+        let key = 561;
+        let empty = crate::inventory::Stack::of(ect_item("map"), 1);
+        world.player_entity_ids.insert(key, 961);
+        world.players.insert(key, (8.5, 64.0, 8.5));
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.vitals.insert(key, crate::vitals::Vitals::default());
+        // Broadcast delivery requires a registered listener and a chunk view.
+        world.register_broadcast_listener(key);
+        world.set_player_chunk_view(key, (0, 0));
+        world.join_inventory(key).set_slot(0, empty.clone());
+
+        // `EmptyMapItem.use`: consume one, create a map at the block position.
+        assert!(world.start_using_item(key, 0));
+        // The held empty map transforms into the fresh filled map.
+        assert_ne!(world.inventories[&key].slot(0).item,
+            Some(ect_item("map") as u32), "the empty map was replaced");
+        assert_eq!(world.map_registry.len(), 1, "a fresh map is registered");
+        assert_eq!(world.map_registry.last_map_id(), 0);
+        let created = world.inventories[&key].slot(0);
+        let map_id = map_id_of(&created).expect("the created map carries a map_id");
+        let data = world.map_registry.get(map_id).expect("the id is resolvable");
+        assert_eq!(data.scale, 0);
+        assert_eq!(data.dimension, "minecraft:overworld");
+        assert_eq!(data.center_x, 8, "the map centres on the player's block column");
+        assert_eq!(data.center_z, 8);
+        assert!(!data.locked);
+
+        // The cartography table now reads the real scale, not a hardcoded 0.
+        // Paper extends a scale-0, unlocked, extendable map.
+        let (result, processing) = world.cartography_result_preview(
+            &created, &crate::inventory::Stack::of(ect_item("paper"), 1));
+        assert_eq!(processing, Some(crate::maps::MAP_POST_PROCESSING_SCALE));
+        assert_eq!(result.count, 1);
+
+        // The map tick samples the world around the player and queues CB 52.
+        world.tick_all_maps();
+        let (packet_id, payload) = world.take_broadcast(key).into_iter()
+            .find(|(id, _)| *id == crate::game_packets_data::CB_MAP_ITEM_DATA)
+            .expect("the map tick pushes map_item_data");
+        assert_eq!(packet_id, crate::game_packets_data::CB_MAP_ITEM_DATA);
+        let mut offset = 0usize;
+        let read_varint = |buf: &[u8], off: &mut usize| -> u32 {
+            let mut value = 0u32;
+            for shift in 0..5 {
+                let byte = buf[*off];
+                *off += 1;
+                value |= u32::from(byte & 0x7f) << (7 * shift);
+                if byte & 0x80 == 0 { break; }
+            }
+            value
+        };
+        assert_eq!(read_varint(&payload, &mut offset) as u32, map_id);
+        assert_eq!(payload[offset], 0, "scale 0");
+        assert_eq!(payload[offset + 1], 0, "unlocked");
+        assert_eq!(payload[offset + 2], 0, "no decorations");
+        // Layout after the header: width, height, start_x, start_y, colour count.
+        let width = payload[offset + 3] as usize;
+        let height = payload[offset + 4] as usize;
+        assert!(width > 0 && height > 0, "the touched rectangle is non-empty");
+        let mut count_offset = offset + 7;
+        let colours_len = read_varint(&payload, &mut count_offset) as usize;
+        assert_eq!(colours_len, width * height);
+
+        // The map's own dimension differs from the player's: no update.
+        world.map_registry.set(map_id, crate::maps::MapData::new("minecraft:the_nether", 8, 8, 0));
+        world.tick_all_maps();
+        let remaining = world.take_broadcast(key);
+        assert!(remaining.iter().all(|(id, _)| *id != crate::game_packets_data::CB_MAP_ITEM_DATA),
+            "a map from another dimension is not updated");
     }
 
     #[test]
