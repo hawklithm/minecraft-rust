@@ -845,7 +845,7 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
 }
 
 /// Generate the End's 0..128 noise fill within its 0..256 dimension.
-/// End spikes, platform, outer-island features and lighting are separate stages.
+/// End spikes, outer-island features and entity generation are separate stages.
 pub fn generate_end_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
     use crate::density_dag::{DagWorld, DensityVolume};
     let profile = DimensionProfile::THE_END;
@@ -873,6 +873,18 @@ pub fn generate_end_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
             sections[((y - profile.min_y) / 16) as usize].set(x as usize, (y & 15) as usize, z as usize, end_stone);
         }
     } } }
+    // FixedPlacement emits the End platform at (100,49,0); clip its 5x5
+    // footprint to this destination chunk, including the negative-Z neighbor.
+    if chunk_x == 6 && (chunk_z == -1 || chunk_z == 0) {
+        let obsidian = block_id("obsidian").expect("obsidian must be registered");
+        for x in 98..=102 { for z in -2i32..=2 {
+            if (x >> 4, z >> 4) != (chunk_x, chunk_z) { continue; }
+            for y in 48..=51 {
+                sections[y as usize / 16].set((x & 15) as usize, (y & 15) as usize,
+                    (z & 15) as usize, if y == 48 { obsidian } else { AIR });
+            }
+        } }
+    }
     crate::light_engine::recompute(&mut sections);
     crate::light_engine::recompute_generated_sky(&mut sections, profile).expect("End sky lighting");
     let heightmaps = compute_heightmaps_for_min_y(&sections, profile.min_y, &std::collections::HashMap::new());

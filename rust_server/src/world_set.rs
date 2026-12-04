@@ -1030,6 +1030,32 @@ mod tests {
     }
 
     #[test]
+    fn end_spawn_platform_crosses_chunks_and_preserves_player_edits_on_reopen() {
+        let root = test_dir("end_spawn_platform");
+        let obsidian = crate::worldgen::block_id("obsidian").unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        for (cx,cz) in [(6,-1),(6,0)] {
+            let EndChunkRequest::Generate(job) = worlds.request_end_chunk(cx,cz).unwrap() else { panic!("fresh chunk"); };
+            assert!(worlds.publish_end_chunk_if_missing(job.generate()).unwrap());
+        }
+        for x in 98..=102 { for z in -2..=2 {
+            assert_eq!(worlds.end_block((x,48,z)),Some(obsidian));
+            for y in 49..=51 { assert_eq!(worlds.end_block((x,y,z)),Some(crate::worldgen::AIR)); }
+        } }
+        assert!(worlds.set_end_block((100,48,-1),crate::worldgen::STONE).unwrap());
+        worlds.save_world().unwrap();
+        drop(worlds);
+        let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        for (cx,cz) in [(6,0),(6,-1)] {
+            assert!(matches!(cold.request_end_chunk(cx,cz).unwrap(),EndChunkRequest::Ready));
+        }
+        assert_eq!(cold.end_block((100,48,-1)),Some(crate::worldgen::STONE));
+        assert_eq!(cold.end_block((100,48,0)),Some(obsidian));
+        drop(cold);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
     fn end_autosave_failure_retains_dirty_data_for_retry() {
         let root = test_dir("end_autosave_retry");
         let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
