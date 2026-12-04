@@ -2958,7 +2958,7 @@ async fn configuration_stage(
                     world.register_broadcast_listener(player_key);
                     queue_team_snapshot(world, player_key);
                     queue_scoreboard_snapshot(world, player_key);
-                    world.set_player_chunk_view(player_key, (0, 0));
+                    world.set_player_tracked_chunks(player_key, &std::collections::BTreeSet::new());
                     let vitals = *world.join_vitals(player_key);
                     let latency = world.player_latency_ms(player_key);
                     Ok((vitals, player_uuid, latency, player_entity_id))
@@ -3110,13 +3110,12 @@ async fn configuration_stage(
                     .await;
                 let dimension = state.player_session_dimension(lease).ok_or_else(||
                     std::io::Error::other("player session lost dimension ownership before initial chunks"))?;
-                send_chunk_batch(conn, &state, dimension).await?;
-                // P2 (E64): seed the tracked view with the two initial batches.
-                sent_chunks = crate::chunk_streaming::view_for(
-                    (0, 0),
-                    crate::chunk_streaming::VIEW_RADIUS,
-                );
-                view_center = Some((0, 0));
+                let initial_center = crate::chunk_streaming::chunk_center_of(spawn_pos);
+                send_chunk_batch(conn, &state, player_key, dimension, initial_center).await?;
+                // Publish only the successfully delivered view, at the actual restored/spawn position.
+                sent_chunks = crate::chunk_streaming::view_for(initial_center, crate::chunk_streaming::VIEW_RADIUS);
+                view_center = Some(initial_center);
+                state.world.lock().unwrap_or_else(|e| e.into_inner()).set_player_tracked_chunks(player_key, &sent_chunks);
                 // E66: create the player inventory. The content packet is sent
                 // lazily on the first change (see `sync_inventory`), so the
                 // join sequence stays byte-identical for the existing probes —
@@ -5562,93 +5561,70 @@ async fn sync_chunk_view(
     Ok(())
 }
 
-async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>,
-    dimension: crate::storage::DimensionKey) -> Result<(), std::io::Error> {
-    if dimension != crate::storage::DimensionKey::Overworld {
-        return Err(std::io::Error::other("dimension-specific initial player streaming is not ready"));
-    }
-    use crate::worldgen::{
-        ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START,
-        ID_LEVEL_CHUNK_WITH_LIGHT,
-    };
-    // R07.0: prepare *all* initial payloads before emitting the first
-    // CHUNK_BATCH_FINISHED. Clients/probes use that packet as the join-ready
-    // signal and immediately issue RCON commands; previously the 5x5 spawn
-    // region and biome payloads were still generated under `world.lock()`
-    // after that signal, blocking `respawn`/`gamerule` for 9-10 s. Packet
-    // order stays the same; CB 46 light now reflects the settled world state.
-    // S1 (E55): the chunk comes from the shared live world so dig/place edits
-    // made by later connections see the same blocks. Storage failures abort
-    // this join instead of treating a damaged region as a cold chunk.
-    let perf = crate::aquifer::perf_trace_enabled();
-    let initial_lock_wait_started = perf.then(std::time::Instant::now);
-    let mut initial_lock_wait_us = 0u128;
-    let mut initial_lock_hold_us = 0u128;
-    let mut spawn_region_ensure_us = 0u128;
-    let mut initial_light_settle_us = 0u128;
-    let mut initial_payload_build_us = 0u128;
-    let mut initial_biome_build_us = 0u128;
-    let (center_payload, region, biomes, chunk_count) = {
-        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-        initial_lock_wait_us = initial_lock_wait_started.map_or(0, |started| started.elapsed().as_micros());
-        let lock_hold_started = perf.then(std::time::Instant::now);
-        let ensure_started = perf.then(std::time::Instant::now);
-        let keys = world.try_ensure_region((0, 0), crate::mob_spawn::SPAWN_REGION_RADIUS)
-            .map_err(std::io::Error::other)?;
-        spawn_region_ensure_us = ensure_started.map_or(0, |started| started.elapsed().as_micros());
-        // Load the spawn neighborhood before solving; otherwise the center
-        // payload can freeze a single-chunk fallback before neighbors exist.
-        let light_started = perf.then(std::time::Instant::now);
-        world.settle_light_before_chunk_send();
-        initial_light_settle_us = light_started.map_or(0, |started| started.elapsed().as_micros());
-        let payload_started = perf.then(std::time::Instant::now);
-        let center = dimension_chunk_payload(&mut world, dimension, 0, 0).map_err(std::io::Error::other)?;
-        // S3 (E57): the surrounding spawn region, one batch.
-        let mut region = Vec::with_capacity(keys.len().saturating_sub(1));
-        for &(cx, cz) in keys.iter().filter(|key| **key != (0, 0)) {
-            region.push(dimension_chunk_payload(&mut world, dimension, cx, cz).map_err(std::io::Error::other)?);
+async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64,
+    dimension: crate::storage::DimensionKey, center: (i32,i32)) -> Result<(), std::io::Error> {
+    use crate::worldgen::{ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START, ID_LEVEL_CHUNK_WITH_LIGHT};
+    let perf=crate::aquifer::perf_trace_enabled();
+    let prepare_started=perf.then(std::time::Instant::now);
+    let keys: Vec<_> = crate::chunk_streaming::view_for(center, crate::chunk_streaming::VIEW_RADIUS).into_iter().collect();
+    // Load or request under the world lock, but never execute CPU generation while holding it.
+    let jobs = {
+        let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
+        if world.player_dimension(player_key) != dimension { return Err(std::io::Error::other("player runtime and session dimensions differ")); }
+        let mut jobs=Vec::new();
+        for &(cx,cz) in &keys {
+            if let Some(job)=world.request_dimension_chunk(dimension,cx,cz).map_err(std::io::Error::other)? { jobs.push(job); }
         }
-        initial_payload_build_us = payload_started.map_or(0, |started| started.elapsed().as_micros());
-        // E139: `ClientboundChunksBiomesPacket` for the same chunks (vanilla
-        // sends biome data alongside the initial chunk load).
-        let biome_started = perf.then(std::time::Instant::now);
-        let biomes = dimension_biomes_payload(&mut world, dimension, &keys).map_err(std::io::Error::other)?;
-        initial_biome_build_us = biome_started.map_or(0, |started| started.elapsed().as_micros());
-        initial_lock_hold_us = lock_hold_started.map_or(0, |started| started.elapsed().as_micros());
-        (center, region, biomes, keys.len())
+        jobs
     };
-    let payload_bytes = if perf { center_payload.len() + region.iter().map(Vec::len).sum::<usize>() + biomes.len() } else { 0 };
-    if perf {
-        crate::aquifer::perf_trace(
-            "initial_chunk_batch_prepare",
-            &format!("chunk_count={chunk_count} bytes={payload_bytes} mutex_wait_us={initial_lock_wait_us} mutex_hold_us={initial_lock_hold_us} spawn_region_ensure_us={spawn_region_ensure_us} light_settle_us={initial_light_settle_us} chunk_payload_us={initial_payload_build_us} biome_payload_us={initial_biome_build_us}"),
-        );
+    if !jobs.is_empty() {
+        let mut task=spawn_dimension_chunk_generation(dimension,jobs).map_err(std::io::Error::other)?;
+        if conn.is_shutdown() { return Err(GameConnection::shutdown_error()); }
+        let generated=if let Some(shutdown)=conn.shutdown_rx.as_mut() {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Err(GameConnection::shutdown_error()),
+                result = &mut task => result.map_err(std::io::Error::other)?,
+            }
+        } else { task.await.map_err(std::io::Error::other)? };
+        let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
+        if world.player_dimension(player_key) != dimension { return Err(std::io::Error::other("player dimension changed during initial generation")); }
+        for (cx,cz,chunk) in generated {
+            world.publish_dimension_chunk(dimension,cx,cz,chunk).map_err(std::io::Error::other)?;
+        }
     }
-
-    let initial_write_started = perf.then(std::time::Instant::now);
-    conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
-    conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, &center_payload).await?;
-    let mut finished = Vec::new();
-    p::write_varint(&mut finished, 1); // one chunk in this batch
-    conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
-
+    // Freeze all payloads before publishing the first completed batch.
+    let (center_payload,region,biomes) = {
+        let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
+        if world.player_dimension(player_key) != dimension { return Err(std::io::Error::other("player dimension changed before initial chunk encoding")); }
+        if dimension == crate::storage::DimensionKey::Overworld { world.settle_light_before_chunk_send(); }
+        let first=dimension_chunk_payload(&mut world,dimension,center.0,center.1).map_err(std::io::Error::other)?;
+        let mut region=Vec::with_capacity(keys.len().saturating_sub(1));
+        for &(cx,cz) in &keys { if (cx,cz)!=center {
+            region.push(dimension_chunk_payload(&mut world,dimension,cx,cz).map_err(std::io::Error::other)?);
+        } }
+        let biomes=dimension_biomes_payload(&mut world,dimension,&keys).map_err(std::io::Error::other)?;
+        (first,region,biomes)
+    };
+    let payload_bytes=if perf { center_payload.len()+region.iter().map(Vec::len).sum::<usize>()+biomes.len() } else { 0 };
+    if let Some(started)=prepare_started { crate::aquifer::perf_trace("initial_chunk_batch_prepare",
+        &format!("chunk_count={} bytes={payload_bytes} elapsed_us={}",keys.len(),started.elapsed().as_micros())); }
+    let write_started=perf.then(std::time::Instant::now);
+    if center != (0,0) {
+        conn.write_packet_plain(crate::chunk_streaming::ID_SET_CHUNK_CACHE_CENTER,
+            &crate::chunk_streaming::encode_set_chunk_cache_center(center)).await?;
+    }
+    conn.write_packet_plain(ID_CHUNK_BATCH_START,&[]).await?;
+    conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT,&center_payload).await?;
+    conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED,&crate::chunk_streaming::encode_chunk_batch_finished(1)).await?;
     if !region.is_empty() {
-        conn.write_packet_plain(ID_CHUNK_BATCH_START, &[]).await?;
-        for payload in &region {
-            conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT, payload).await?;
-        }
-        let mut finished = Vec::new();
-        p::write_varint(&mut finished, region.len() as u32);
-        conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED, &finished).await?;
+        conn.write_packet_plain(ID_CHUNK_BATCH_START,&[]).await?;
+        for payload in &region { conn.write_packet_plain(ID_LEVEL_CHUNK_WITH_LIGHT,payload).await?; }
+        conn.write_packet_plain(ID_CHUNK_BATCH_FINISHED,&crate::chunk_streaming::encode_chunk_batch_finished(region.len())).await?;
     }
-    conn.write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES, &biomes)
-        .await?;
-    if let Some(started) = initial_write_started {
-        crate::aquifer::perf_trace(
-            "initial_chunk_batch_write",
-            &format!("chunk_count={chunk_count} bytes={payload_bytes} elapsed_us={}", started.elapsed().as_micros()),
-        );
-    }
+    conn.write_packet_plain(crate::game_packets_data::CB_CHUNKS_BIOMES,&biomes).await?;
+    if let Some(started)=write_started { crate::aquifer::perf_trace("initial_chunk_batch_write",
+        &format!("chunk_count={} bytes={payload_bytes} elapsed_us={}",keys.len(),started.elapsed().as_micros())); }
     Ok(())
 }
 
@@ -14373,7 +14349,7 @@ mod r07_chunk_generation_tests {
             &mut sent,&mut center,&mut job).await;
         assert!(result.is_err());
         assert_eq!(sent,std::collections::BTreeSet::from([(0,0)])); assert_eq!(center,Some((0,0))); assert!(job.is_none());
-        assert!(send_chunk_batch(&mut conn,&state,crate::storage::DimensionKey::TheNether).await.is_err());
+        assert!(send_chunk_batch(&mut conn,&state,1,crate::storage::DimensionKey::TheNether,(0,0)).await.is_err());
         let mut byte=[0u8;1];
         assert_eq!(client.try_read(&mut byte).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
     }
@@ -14465,6 +14441,89 @@ mod r07_chunk_generation_tests {
             let temp=std::fs::canonicalize(std::env::temp_dir()).unwrap(); let path=std::fs::canonicalize(&root).unwrap();
             assert_ne!(path,temp); assert!(path.starts_with(temp)); std::fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn initial_chunk_generation_wait_is_cancelled_on_shutdown_without_world_lock() {
+        let (_client,mut conn)=socket_pair().await; let state=isolated_state();
+        let permit=VIEW_GENERATION_WORKERS.acquire_many(4).await.unwrap();
+        let (shutdown_tx,shutdown_rx)=tokio::sync::watch::channel(false); conn.shutdown_rx=Some(shutdown_rx);
+        let shared=state.clone();
+        let handle=tokio::spawn(async move {
+            send_chunk_batch(&mut conn,&shared,1,crate::storage::DimensionKey::Overworld,(0,0)).await
+        });
+        for _ in 0..20 { tokio::task::yield_now().await; }
+        assert!(!handle.is_finished(),"generation cannot run while all CPU permits are held");
+        assert!(state.world.try_lock().is_ok(),"waiting for a worker must not retain the world mutex");
+        shutdown_tx.send_replace(true);
+        let result=tokio::time::timeout(std::time::Duration::from_secs(2),handle).await.unwrap().unwrap();
+        assert_eq!(result.unwrap_err().kind(),std::io::ErrorKind::Interrupted);
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn initial_overworld_batch_uses_restored_player_chunk() {
+        let (client,mut conn)=socket_pair().await; let state=isolated_state();
+        let center=(-3,3);
+        {
+            let mut world=state.world.lock().unwrap();
+            let settings=crate::world_gen_saved_data::WorldGenSavedData::fresh_with_preset(42,
+                crate::world_gen_saved_data::WorldPreset::Flat).unwrap();
+            world.worldgen_plan=crate::worldgen_plan::WorldgenPlan::from_saved_data(&settings).unwrap();
+            world.players.insert(1,(-40.5,70.0,55.5));
+            world.set_player_tracked_chunks(1,&std::collections::BTreeSet::new());
+        }
+        let reader=tokio::spawn(async move {
+            let mut peer=GameConnection::new(client,0); let mut packets=Vec::new();
+            for _ in 0..31 { packets.push(peer.read_packet_plain().await.unwrap().unwrap()); } packets
+        });
+        send_chunk_batch(&mut conn,&state,1,crate::storage::DimensionKey::Overworld,center).await.unwrap();
+        let packets=tokio::time::timeout(std::time::Duration::from_secs(30),reader).await.unwrap().unwrap();
+        assert_eq!(packets[0],(crate::chunk_streaming::ID_SET_CHUNK_CACHE_CENTER,
+            crate::chunk_streaming::encode_set_chunk_cache_center(center)));
+        let chunks:Vec<_>=packets.iter().filter(|(id,_)| *id==crate::worldgen::ID_LEVEL_CHUNK_WITH_LIGHT).collect();
+        assert_eq!(chunks.len(),25);
+        assert_eq!((i32::from_be_bytes(chunks[0].1[0..4].try_into().unwrap()),
+            i32::from_be_bytes(chunks[0].1[4..8].try_into().unwrap())),center);
+        let world=state.world.lock().unwrap();
+        assert!(world.player_tracked_chunks[&1].is_empty(),"view publication follows successful sends");
+        assert!(!world.chunks.contains_key(&(0,0)),"unrelated origin chunks are not substituted");
+    }
+
+    #[tokio::test]
+    async fn initial_end_batch_uses_nonzero_player_center_and_dimension() {
+        use crate::storage::DimensionKey;
+        let (client,mut conn)=socket_pair().await; let state=isolated_state();
+        let root=std::env::temp_dir().join(format!("re_minecraft_initial_end_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=crate::block_interaction::BlockWorld::with_storage(42,&root);
+        let position=(-40.5,70.0,55.5); let center=crate::chunk_streaming::chunk_center_of(position);
+        assert_eq!(center,(-3,3));
+        world.players.insert(1,position); world.test_set_player_dimension(1,DimensionKey::TheEnd);
+        world.set_player_tracked_chunks(1,&std::collections::BTreeSet::new());
+        state.world.lock().unwrap().replace_legacy_overworld(world).unwrap();
+        let reader=tokio::spawn(async move {
+            let mut peer=GameConnection::new(client,0); let mut packets=Vec::new();
+            for _ in 0..31 { packets.push(peer.read_packet_plain().await.unwrap().unwrap()); } packets
+        });
+        send_chunk_batch(&mut conn,&state,1,DimensionKey::TheEnd,center).await.unwrap();
+        let packets=tokio::time::timeout(std::time::Duration::from_secs(30),reader).await.unwrap().unwrap();
+        assert_eq!(packets[0],(crate::chunk_streaming::ID_SET_CHUNK_CACHE_CENTER,
+            crate::chunk_streaming::encode_set_chunk_cache_center(center)));
+        assert_eq!(packets[1].0,crate::worldgen::ID_CHUNK_BATCH_START);
+        assert_eq!(packets[2].0,crate::worldgen::ID_LEVEL_CHUNK_WITH_LIGHT);
+        let first=&packets[2].1;
+        assert_eq!(i32::from_be_bytes(first[0..4].try_into().unwrap()),center.0);
+        assert_eq!(i32::from_be_bytes(first[4..8].try_into().unwrap()),center.1);
+        let positions:std::collections::BTreeSet<_>=packets.iter().filter(|(id,_)| *id==crate::worldgen::ID_LEVEL_CHUNK_WITH_LIGHT)
+            .map(|(_,body)|(i32::from_be_bytes(body[0..4].try_into().unwrap()),i32::from_be_bytes(body[4..8].try_into().unwrap()))).collect();
+        assert_eq!(positions,crate::chunk_streaming::view_for(center,crate::chunk_streaming::VIEW_RADIUS));
+        let world=state.world.lock().unwrap();
+        assert!(world.player_tracked_chunks[&1].is_empty(),"caller publishes tracking after successful batch");
+        assert!(world.chunks.is_empty(),"End initial view cannot write Overworld chunks");
+        drop(world); drop(conn); drop(state);
+        let temp=std::fs::canonicalize(std::env::temp_dir()).unwrap(); let path=std::fs::canonicalize(&root).unwrap();
+        assert_ne!(path,temp); assert!(path.starts_with(temp)); std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]
