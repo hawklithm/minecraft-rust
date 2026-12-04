@@ -6557,10 +6557,14 @@ impl BlockWorld {
     /// Returns true when a stack was actually
 /// decremented.
     pub fn consume_selected_item(&mut self, key: u64) -> bool {
+        self.consume_hand_item(key, 0)
+    }
+
+    fn consume_hand_item(&mut self, key: u64, hand: u32) -> bool {
         let Some(inv) = self.inventories.get_mut(&key) else {
             return false;
         };
-        let selected = inv.selected();
+        let selected = match hand { 0 => inv.selected(), 1 => crate::inventory::SLOT_OFFHAND, _ => return false };
         let mut stack = inv.slot(selected);
         if stack.count == 0 || stack.item.is_none() {
             return false;
@@ -6582,6 +6586,10 @@ impl BlockWorld {
     /// (`ItemStack.java:491-500`). Enchantment-based
 /// reductions (Unbreaking)
     pub fn hurt_held_tool(&mut self, key: u64, amount: u32) -> Option<u32> {
+        self.hurt_hand_tool(key, 0, amount)
+    }
+
+    fn hurt_hand_tool(&mut self, key: u64, hand: u32, amount: u32) -> Option<u32> {
         if amount == 0 {
             return None;
         }
@@ -6595,7 +6603,7 @@ impl BlockWorld {
         let Some(inv) = self.inventories.get_mut(&key) else {
             return None;
         };
-        let selected = inv.selected();
+        let selected = match hand { 0 => inv.selected(), 1 => crate::inventory::SLOT_OFFHAND, _ => return None };
         let stack = inv.slot(selected);
         let Some(item) = stack.item else {
             return None;
@@ -13371,6 +13379,7 @@ impl PlayerInteraction {
 /// PASS.
     pub fn handle_use_item_on(&mut self, world: &mut BlockWorld, hit: BlockHit) -> Vec<Effect> {
         self.ack(hit.sequence);
+        if hit.hand > 1 { return Vec::new(); }
         if !self.within_interaction_reach(world, hit.pos) {
             return Vec::new();
         }
@@ -13397,7 +13406,13 @@ impl PlayerInteraction {
 // stack (or an item that is
         // not a `BlockItem`) is a
 // PASS.
-        let Some(held) = self.held_item(world) else {
+        let held = if let Some(pinned) = self.held_override { Some(pinned) } else {
+            self.player_key.and_then(|key| world.inventories.get(&key)).and_then(|inv| {
+                let slot = if hit.hand == 0 { inv.selected() } else { crate::inventory::SLOT_OFFHAND };
+                inv.slot(slot).item.and_then(|item| crate::items::item_registry().name_of(item as usize))
+            })
+        };
+        let Some(held) = held else {
             return Vec::new();
         };
         // `FlintAndSteelItem#useOn` 放置 FIRE；`BaseFireBlock#onPlace` 随后
@@ -13406,7 +13421,7 @@ impl PlayerInteraction {
             .get(held)
             .map(|item| item.name.clone())
             .unwrap_or_default();
-        if hit.hand == 0 && matches!(held_item_name, "flint_and_steel" | "fire_charge")
+        if matches!(held_item_name, "flint_and_steel" | "fire_charge")
             && world.block(hit.pos).map(block_name_of) == Some("tnt") {
             if self.player_key.and_then(|key| world.player_vitals(key)).is_some_and(|v|
                 matches!(v.game_mode, crate::vitals::GameMode::Adventure | crate::vitals::GameMode::Spectator)) {
@@ -13416,25 +13431,34 @@ impl PlayerInteraction {
             if world.prime_tnt(hit.pos, owner, 80, true) {
                 if !self.creative {
                     if let Some(key) = self.player_key {
-                        if held_item_name == "flint_and_steel" { world.hurt_held_tool(key, 1); }
-                        else { world.consume_selected_item(key); }
+                        if held_item_name == "flint_and_steel" { world.hurt_hand_tool(key, hit.hand, 1); }
+                        else { world.consume_hand_item(key, hit.hand); }
                     }
                 }
                 return vec![Effect::BlockUpdate { pos: hit.pos, block_id: crate::worldgen::AIR }];
             }
+            return Vec::new();
         }
-        if held_item_name.ends_with("flint_and_steel") {
+        if matches!(held_item_name, "flint_and_steel" | "fire_charge") {
             // 原生 `FlintAndSteelItem#useOn`：目标恒为被点击面的邻格，
             // 而不是 BlockItem 的「可替换则点击格」规则。
             let target = add(hit.pos, dir_normal(hit.direction));
             let placed = world.try_light_portal(target);
             if !placed.is_empty() {
+                if !self.creative { if let Some(key) = self.player_key {
+                    if held_item_name == "flint_and_steel" { world.hurt_hand_tool(key, hit.hand, 1); }
+                    else { world.consume_hand_item(key, hit.hand); }
+                }}
                 return placed.into_iter()
                     .map(|pos| Effect::BlockUpdate { pos, block_id: world.block(pos).unwrap_or(0) })
                     .collect();
             }
             // 没有完整传送门框则放置火焰（BaseFireBlock#onPlace）。
             if world.place_fire(target) {
+                if !self.creative { if let Some(key) = self.player_key {
+                    if held_item_name == "flint_and_steel" { world.hurt_hand_tool(key, hit.hand, 1); }
+                    else { world.consume_hand_item(key, hit.hand); }
+                }}
                 let fire = crate::worldgen::block_id("fire").unwrap_or(0);
                 return vec![Effect::BlockUpdate { pos: target, block_id: fire }];
             }
@@ -13501,7 +13525,7 @@ impl PlayerInteraction {
 // sync (CB 19) carries the decremented hotbar slot.
         if !self.creative {
             if let Some(key) = self.player_key {
-                world.consume_selected_item(key);
+                world.consume_hand_item(key, hit.hand);
             }
         }
         if props.is_empty() {
@@ -15072,6 +15096,52 @@ mod tests {
         assert_ne!(canonical_dir, canonical_temp);
         assert!(canonical_dir.starts_with(canonical_temp));
         std::fs::remove_dir_all(canonical_dir).unwrap();
+    }
+
+    #[test]
+    fn offhand_block_placement_and_ignition_use_only_the_requested_stack() {
+        let mut world = BlockWorld::new(42);
+        let key = 78;
+        world.set_player_pos(key, (8.5, 100.0, 7.5));
+        world.join_vitals(key);
+        let main = crate::items::item_registry().id_of("dirt").unwrap() as u32;
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let flint = crate::items::item_registry().id_of("flint_and_steel").unwrap() as u32;
+        let charge = crate::items::item_registry().id_of("fire_charge").unwrap() as u32;
+        let off = crate::inventory::SLOT_OFFHAND;
+        let inv = world.join_inventory(key);
+        inv.set_slot(0, crate::inventory::Stack::of(main, 4));
+        inv.set_slot(off, crate::inventory::Stack::of(stone, 2));
+        let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(key);
+        let support = (8, 99, 8);
+        world.set_block(support, crate::worldgen::STONE);
+        let hit = BlockHit { hand: 1, pos: support, direction: DIR_UP, click: (0.5, 1.0, 0.5),
+            inside: false, world_border_hit: false, sequence: 1 };
+        assert!(!interaction.handle_use_item_on(&mut world, hit).is_empty());
+        assert_eq!(world.block((8, 100, 8)), Some(crate::worldgen::STONE));
+        assert_eq!(world.inventories[&key].held().count, 4);
+        assert_eq!(world.inventories[&key].slot(off).count, 1);
+
+        world.set_block((8, 100, 8), crate::worldgen::AIR);
+        world.inventories.get_mut(&key).unwrap().set_slot(off, crate::inventory::Stack::of(flint, 1));
+        assert!(!interaction.handle_use_item_on(&mut world, hit).is_empty());
+        assert_eq!(world.block((8, 100, 8)), crate::worldgen::block_id("fire"));
+        assert_eq!(world.inventories[&key].slot(off).damage(), 1);
+        assert_eq!(world.inventories[&key].held().count, 4);
+
+        let bomb = (9, 100, 8);
+        world.set_block(bomb, block_registry().id_of("tnt").unwrap() as u32);
+        world.inventories.get_mut(&key).unwrap().set_slot(off, crate::inventory::Stack::of(charge, 2));
+        let bomb_hit = BlockHit { pos: bomb, ..hit };
+        assert!(!interaction.handle_use_item_on(&mut world, bomb_hit).is_empty());
+        assert_eq!(world.primed_tnt.len(), 1);
+        assert_eq!(world.inventories[&key].slot(off).count, 1);
+        assert_eq!(world.inventories[&key].held().count, 4);
+        world.inventories.get_mut(&key).unwrap().set_slot(off, crate::inventory::Stack::EMPTY);
+        world.set_block((8, 100, 8), crate::worldgen::AIR);
+        assert!(interaction.handle_use_item_on(&mut world, hit).is_empty());
+        assert_eq!(world.inventories[&key].held().count, 4, "empty offhand cannot use the main hand stack");
+        assert!(interaction.handle_use_item_on(&mut world, BlockHit { hand: 2, ..hit }).is_empty());
     }
 
     #[test]

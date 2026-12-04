@@ -3652,7 +3652,7 @@ async fn configuration_stage(
                     // E67: a right-click on a chest/hopper opens its menu
                     // (`ChestBlock#useWithoutItem` → `ServerPlayer#openMenu`)
                     // instead of the placement path.
-                    let (opened, mode, clicked_before, target, target_before, selected_before) = {
+                    let (opened, mode, clicked_before, target, target_before, selected_before, hands_before) = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
                         interaction.creative = mode == crate::vitals::GameMode::Creative;
@@ -3678,6 +3678,8 @@ async fn configuration_stage(
                             let slot = inv.selected();
                             (slot, inv.slot(slot))
                         });
+                        let hands_before = world.inventories.get(&player_key).map(|inv| (
+                            inv.held(), inv.slot(crate::inventory::SLOT_OFFHAND)));
                         let kind = world
                             .block(hit.pos)
                             .map(|id| crate::worldgen::block_name(id))
@@ -3686,7 +3688,7 @@ async fn configuration_stage(
                                 crate::containers::MenuKind::of_block(&bare)
                             });
                         let opened = kind.map(|kind| (world.open_container(player_key, hit.pos, kind), kind));
-                        (opened, mode, clicked_before, target, target_before, selected_before)
+                        (opened, mode, clicked_before, target, target_before, selected_before, hands_before)
                     };
                     if let Some((container_id, kind)) = opened {
                         let payload = crate::containers::encode_open_screen(container_id, kind);
@@ -3747,6 +3749,11 @@ async fn configuration_stage(
                             } else {
                                 Vec::new()
                             };
+                            let hands_after = world.inventories.get(&player_key).map(|inv| (
+                                inv.held(), inv.slot(crate::inventory::SLOT_OFFHAND)));
+                            if hands_before != hands_after {
+                                queue_player_hands_equipment_update(&mut world, player_key);
+                            }
                             let target_after = world.block(target);
                             let selected_after = world.inventories.get(&player_key).map(|inv| {
                                 let slot = inv.selected();
@@ -3802,6 +3809,7 @@ async fn configuration_stage(
                             );
                         }
                         send_effects(conn, &state, player_key, &effects).await;
+                        sync_inventory(conn, &state, player_key).await;
                     }
                 }
             }
