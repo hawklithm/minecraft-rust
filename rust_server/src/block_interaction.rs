@@ -28500,7 +28500,11 @@ mod server_abilities_world_tests {
         assert!(world.request_player_flying(key, false), "spectator may temporarily disable flying via SB40");
         assert!(!world.player_abilities(key).unwrap().flying);
         world.set_player_game_mode(key, crate::vitals::GameMode::Spectator);
-        assert!(world.player_abilities(key).unwrap().flying, "a GameType update re-enables spectator flight");
+        assert!(!world.player_abilities(key).unwrap().flying,
+            "ServerPlayerGameMode.changeGameModeForPlayer returns early for the same mode");
+        world.set_player_game_mode(key, crate::vitals::GameMode::Survival);
+        world.set_player_game_mode(key, crate::vitals::GameMode::Spectator);
+        assert!(world.player_abilities(key).unwrap().flying, "a mode change re-applies spectator abilities");
 
         {
             let abilities = &mut world.vitals.get_mut(&key).unwrap().abilities;
