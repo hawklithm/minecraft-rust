@@ -1,16 +1,16 @@
 //! Client-side inventory + container window state (E68).
 //!
 //! Consumes the packets the server has been sending since E66/E67:
-//!  - CB 19 `container_set_content` → the whole menu (container 0 = player
+//!  - CB 19 `container_set_content` 閳?the whole menu (container 0 = player
 //!    inventory in `InventoryMenu` order, or an open chest window);
-//!  - CB 21 `container_set_slot`   → one slot;
-//!  - CB 96 `set_held_slot`        → the selected hotbar slot;
-//!  - CB 56 `open_screen` / CB 18 `container_close` → window lifecycle.
+//!  - CB 21 `container_set_slot`   閳?one slot;
+//!  - CB 96 `set_held_slot`        閳?the selected hotbar slot;
+//!  - CB 56 `open_screen` / CB 18 `container_close` 閳?window lifecycle.
 //!
 //! Wire formats are the ones verified in ledger E66/E67 (`ItemStack
 //! OPTIONAL_STREAM_CODEC` = `[count]` or `[count][raw item id][added count][removed count]`).
 //!
-//! Scope (ledger E68): the client keeps the raw numeric item id — it has no
+//! Scope (ledger E68): the client keeps the raw numeric item id 閳?it has no
 //! item registry, so the HUD paints a colour derived from the id instead of an
 //! item icon (documented boundary). Slot *clicking* is supported for the chest
 //! window only (left/right/shift/number keys), which is what a mouse can do
@@ -27,6 +27,8 @@ pub const LOCAL_PLAYER_MENU_TYPE: u32 = u32::MAX;
 /// Native 26.3 `MenuType` registry ids for AbstractFurnaceMenu implementations.
 pub const FURNACE_MENU_TYPES: [u32; 3] = [10, 14, 22]; // blast furnace, furnace, smoker
 pub const BREWING_MENU_TYPE: u32 = 11;
+/// `MenuType.ENCHANTMENT` registry id (14th registration).
+pub const ENCHANTMENT_MENU_TYPE: u32 = 13;
 /// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
 pub const SLOT_OUTSIDE: i16 = -999;
 /// `ContainerInput` ids.
@@ -206,7 +208,7 @@ pub struct Window {
     pub container_id: u32,
     pub menu_type: u32,
     pub title: String,
-    /// Menu slots in wire order (`container…` then the 36 player slots).
+    /// Menu slots in wire order (`container閳ヮ泦 then the 36 player slots).
     pub slots: Vec<Option<Stack>>,
     /// `AbstractContainerMenu.getCarried()` (the stack on the cursor).
     pub carried: Option<Stack>,
@@ -218,6 +220,9 @@ pub struct Window {
     /// progress, and total cooking time. Updates arrive independently.
     pub furnace_data: [Option<i16>; 4],
     pub brewing_data: [Option<i16>; 4],
+    /// EnchantmentMenu.AddDataSlot order: costs 0..2, enchantment seed,
+    /// enchant clues 0..2, level clues 0..2.
+    pub enchanting_data: [Option<i16>; 10],
 }
 
 impl Window {
@@ -232,6 +237,7 @@ impl Window {
             12 => 10, // Crafting: result + 3x3 grid
             10 | 14 | 22 => 3, // Blast furnace / furnace / smoker
             BREWING_MENU_TYPE => 5,
+            ENCHANTMENT_MENU_TYPE => 2, // Enchantment: item + lapis
             16 => 5,
             19 => 3,  // Merchant: two inputs + result
             24 => 2,  // Stonecutter: input + selected result
@@ -440,6 +446,12 @@ impl InventoryState {
             }
             if window.menu_type == 24 && property == 0 {
                 window.selected_recipe = Some(value);
+            } else if window.menu_type == ENCHANTMENT_MENU_TYPE {
+                if let Ok(index) = usize::try_from(property) {
+                    if let Some(slot) = window.enchanting_data.get_mut(index) {
+                        *slot = Some(value);
+                    }
+                }
             } else if window.is_furnace_menu() {
                 if let Ok(index) = usize::try_from(property) {
                     if let Some(slot) = window.furnace_data.get_mut(index) {
@@ -470,6 +482,7 @@ impl InventoryState {
             10 | 14 | 19 | 22 => 3 + 36,
             BREWING_MENU_TYPE | 16 => 5 + 36,
             24 => 2 + 36,
+            ENCHANTMENT_MENU_TYPE => 2 + 36,
             _ => 36,
         };
         self.window = Some(Window {
@@ -482,6 +495,7 @@ impl InventoryState {
             selected_recipe: None,
             furnace_data: [None; 4],
             brewing_data: [None; 4],
+            enchanting_data: [None; 10],
         });
     }
 
@@ -503,6 +517,7 @@ impl InventoryState {
             selected_recipe: None,
             furnace_data: [None; 4],
             brewing_data: [None; 4],
+            enchanting_data: [None; 10],
         });
     }
 
@@ -513,7 +528,7 @@ impl InventoryState {
     }
 }
 
-/// `InventoryMenu` slot → menu slot inside an open window.
+/// `InventoryMenu` slot 閳?menu slot inside an open window.
 ///
 /// `InventoryMenu` orders the player half as `9..=35` (main inventory) then
 /// `36..=44` (hotbar); a container window orders it as `container + 0..=26`
@@ -551,7 +566,7 @@ fn opt(stack: Stack) -> Option<Stack> {
     }
 }
 
-/// CB 19 body → (container_id, state_id, slots, carried).
+/// CB 19 body 閳?(container_id, state_id, slots, carried).
 pub fn decode_set_content(payload: &[u8]) -> Option<(u32, i32, Vec<Option<Stack>>, Option<Stack>)> {
     decode_set_content_checked(payload).ok()
 }
@@ -605,7 +620,7 @@ pub fn decode_set_player_inventory_checked(payload: &[u8]) -> Result<(usize, Opt
     Ok((slot, stack))
 }
 
-/// CB 20 body → (container_id, property, value).
+/// CB 20 body 閳?(container_id, property, value).
 pub fn decode_set_data(payload: &[u8]) -> Option<(u32, i16, i16)> {
     let mut cursor = component_core::Cursor::new(payload, 0);
     let container_id = cursor.varint().ok()?;
@@ -617,14 +632,14 @@ pub fn decode_set_data(payload: &[u8]) -> Option<(u32, i16, i16)> {
     Some((container_id, property, value))
 }
 
-/// CB 96 body → slot.
+/// CB 96 body 閳?slot.
 pub fn decode_held_slot(payload: &[u8]) -> Option<usize> {
     let mut off = 0usize;
     let slot = p::read_varint(payload, &mut off) as usize;
     if slot < 9 { Some(slot) } else { None }
 }
 
-/// CB 56 body → (container_id, menu_type, title).
+/// CB 56 body 閳?(container_id, menu_type, title).
 pub fn decode_open_screen(payload: &[u8]) -> Option<(u32, u32, String)> {
     let mut off = 0usize;
     let container_id = p::read_varint(payload, &mut off);
@@ -713,7 +728,7 @@ fn component_plain_text(tag: &component_core::Tag, depth: usize) -> Option<Strin
     }
 }
 
-/// CB 18 body → container id.
+/// CB 18 body 閳?container id.
 pub fn decode_close(payload: &[u8]) -> Option<u32> {
     if payload.is_empty() {
         return Some(0);
@@ -744,7 +759,7 @@ fn write_hashed_stack(out: &mut Vec<u8>, stack: Option<Stack>) {
 }
 
 /// SB 18 `container_click`. `changed` stays empty: the server re-syncs with
-/// CB 19 after every click (ledger E67 boundary — HashedStack is not
+/// CB 19 after every click (ledger E67 boundary 閳?HashedStack is not
 /// validated server-side either).
 pub fn encode_click(
     container_id: u32,
@@ -815,6 +830,8 @@ pub struct WindowLayout {
     pub title: Rect,
     /// Stonecutter's two non-slot recipe-selection buttons (previous, next).
     pub recipe_buttons: Option<(Rect, Rect)>,
+    /// EnchantmentMenu's three offer buttons (`clickMenuButton` ids 0..2).
+    pub enchant_buttons: Option<[Rect; 3]>,
 }
 
 /// Convert a click on the stonecutter's non-slot recipe buttons into the
@@ -837,6 +854,21 @@ pub fn stonecutter_recipe_button_target(
     } else {
         None
     }
+}
+
+/// Convert a click on one of the `EnchantmentScreen` offer rows into the
+/// zero-based `clickMenuButton` id sent by `ServerboundContainerButtonClickPacket`.
+pub fn enchantment_button_target(
+    window: &Window,
+    layout: &WindowLayout,
+    x: f32,
+    y: f32,
+) -> Option<u32> {
+    if window.menu_type != ENCHANTMENT_MENU_TYPE {
+        return None;
+    }
+    let buttons = layout.enchant_buttons?;
+    buttons.iter().position(|rect| rect.contains(x, y)).map(|index| index as u32)
 }
 
 /// Slot pitch used by the window (the HUD uses 40 px; the panel uses the same
@@ -869,7 +901,7 @@ impl WindowLayout {
         let player_top = match menu_type {
             16 => 51.0, // HopperMenu.addStandardInventorySlots
             0..=5 => 18.0 + (container / 9) as f32 * 18.0 + 13.0,
-            _ => 84.0, // CraftingMenu / AbstractFurnaceMenu
+            _ => 84.0, // CraftingMenu / AbstractFurnaceMenu / EnchantmentMenu
         };
 
         match menu_type {
@@ -907,6 +939,10 @@ impl WindowLayout {
                 add(0, 104.0, 35.0); // ingredient
                 add(1, 148.0, 35.0); // selected recipe result
             }
+            13 => {
+                add(0, 15.0, 47.0); // item to enchant
+                add(1, 35.0, 47.0); // lapis lazuli
+            }
             _ => {
                 for slot in 0..container {
                     let row = slot / 9;
@@ -942,6 +978,18 @@ impl WindowLayout {
                 h: 18.0 * scale,
             };
             layout.recipe_buttons = Some((button(12.0), button(35.0)));
+        } else if menu_type == ENCHANTMENT_MENU_TYPE {
+            // `EnchantmentScreen`: three offer rows at x=60..108, y=14..55.
+            let scale = WINDOW_SLOT_PX / 18.0;
+            let origin_x = layout.panel.x + 10.0 - 8.0 * scale;
+            let origin_y = layout.panel.y + 10.0 + 20.0 - 18.0 * scale;
+            let button = |y: f32| Rect {
+                x: origin_x + 60.0 * scale,
+                y: origin_y + y * scale,
+                w: 108.0 * scale,
+                h: 19.0 * scale,
+            };
+            layout.enchant_buttons = Some([button(14.0), button(33.0), button(52.0)]);
         }
         layout
     }
@@ -991,6 +1039,7 @@ impl WindowLayout {
             slots,
             title: Rect { x: panel.x + pad, y: panel.y + pad, w: content_w, h: title_h },
             recipe_buttons: None,
+            enchant_buttons: None,
         }
     }
 
@@ -1043,6 +1092,7 @@ impl WindowLayout {
                 h: 10.0 * s,
             },
             recipe_buttons: None,
+            enchant_buttons: None,
         }
     }
 
@@ -1096,6 +1146,7 @@ impl WindowLayout {
                 h: 10.0 * s,
             },
             recipe_buttons: None,
+            enchant_buttons: None,
         }
     }
 
@@ -1314,7 +1365,7 @@ mod tests {
 
     #[test]
     fn an_unknown_component_is_rejected_not_guessed() {
-        // `[count][holder][added=1][type=99 …]` — the payload length is unknown,
+        // `[count][holder][added=1][type=99 閳ヮ泝` 閳?the payload length is unknown,
         // so decoding must fail instead of silently mis-parsing the rest.
         let mut bytes = Vec::new();
         p::write_varint(&mut bytes, 1);
@@ -1426,6 +1477,42 @@ mod tests {
         assert_eq!(stonecutter_recipe_button_target(window, &layout, center(previous).0, center(previous).1), Some(2));
         assert_eq!(stonecutter_recipe_button_target(window, &layout, center(next).0, center(next).1), Some(4));
         assert_eq!(stonecutter_recipe_button_target(window, &layout, 1.0, 1.0), None);
+    }
+
+    #[test]
+    fn enchanting_menu_data_slots_and_offer_buttons_reach_the_client() {
+        let mut inv = InventoryState::default();
+        inv.open_window(310, ENCHANTMENT_MENU_TYPE, "Enchant".into());
+        let window = inv.window.as_ref().unwrap();
+        assert_eq!(window.container_slots(), 2, "item + lapis");
+        assert_eq!(window.slots.len(), 38);
+        assert_eq!(window.enchanting_data, [None; 10]);
+
+        // `EnchantmentMenu` data slot order: costs 0..2, seed, clues, levels.
+        for (property, value) in [(0i16, 7i16), (1, 15), (2, 30), (3, 1234),
+                                  (4, 0), (5, 13), (6, -1), (7, 2), (8, 3), (9, -1)] {
+            inv.apply_data(310, property, value);
+        }
+        let window = inv.window.as_ref().unwrap();
+        assert_eq!(window.enchanting_data[0], Some(7));
+        assert_eq!(window.enchanting_data[2], Some(30));
+        assert_eq!(window.enchanting_data[3], Some(1234));
+        assert_eq!(window.enchanting_data[9], Some(-1));
+
+        let layout = WindowLayout::new(window, (1280, 720));
+        let buttons = layout.enchant_buttons.expect("three offer rows");
+        let center = |rect: Rect| (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        for (index, rect) in buttons.iter().enumerate() {
+            let (x, y) = center(*rect);
+            assert_eq!(enchantment_button_target(window, &layout, x, y), Some(index as u32));
+        }
+        assert_eq!(enchantment_button_target(window, &layout, 1.0, 1.0), None);
+
+        // A stonecutter window never reports enchantment buttons.
+        inv.open_window(311, 24, "Stonecutter".into());
+        let window = inv.window.as_ref().unwrap();
+        let layout = WindowLayout::new(window, (1280, 720));
+        assert_eq!(enchantment_button_target(window, &layout, 400.0, 300.0), None);
     }
 
     #[test]

@@ -180,6 +180,13 @@ impl PlayerStats {
         self.increment("minecraft:custom", "minecraft:drop", 1);
     }
 
+    /// One `minecraft:custom` statistic (for example `enchant_item`).
+    pub fn increment_custom(&mut self, value: &str) {
+        let value = component_core::identifier::canonical(value)
+            .expect("built-in custom statistics use valid identifiers");
+        self.increment("minecraft:custom", &value, 1);
+    }
+
     fn increment(&mut self, stat_type: &str, value: &str, delta: i32) {
         let current = self
             .values

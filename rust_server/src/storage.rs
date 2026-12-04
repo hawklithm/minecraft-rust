@@ -748,6 +748,10 @@ pub struct StoredPlayer {
     /// `ServerPlayer#addAdditionalSaveData` 的 `respawn` 键（26.3
     /// `RespawnConfig`）：{dimension, pos:[I;3], angle, forced}。床重生点。
     pub respawn: Option<(i32, i32, i32, f32, f32, bool)>,
+    /// `Player.addAdditionalSaveData` `XpSeed` (`enchantmentSeed`). Zero means
+    /// the player never opened an enchanting table; the runtime then draws one
+    /// on load exactly like `Player.readAdditionalSaveData`.
+    pub enchantment_seed: i32,
 }
 
 /// `Player#addAdditionalSaveData` (`Player.java:641-642`) writes
@@ -825,7 +829,7 @@ pub fn player_data_to_nbt_with_context(player:&StoredPlayer,context:&impl compon
     root.put_float("XpP", vitals.xp_progress);
     root.put_int("XpLevel", vitals.xp_level);
     root.put_int("XpTotal", vitals.xp_total);
-    root.put_int("XpSeed", 0);
+    root.put_int("XpSeed", player.enchantment_seed);
     root.put_int("Score", 0);
     root.put_short("HurtTime", vitals.hurt_time as i16);
     root.put_int("playerGameType", vitals.game_mode.id() as i32);
@@ -1171,6 +1175,7 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         last_death,
         last_death_dimension,
         respawn,
+        enchantment_seed: int_or(root, "XpSeed", 0),
     })
 }
 

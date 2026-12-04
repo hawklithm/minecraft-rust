@@ -953,6 +953,22 @@ pub(crate) struct PreparedPlayerState {
     recipe_unlock_advancement_progress: std::collections::BTreeMap<String, i64>,
 }
 
+/// One `EnchantmentMenu` row: the cost it displays and the enchantment clue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EnchantingOffer {
+    pub cost: i32,
+    /// Enchantment registry id shown as the clue; -1 while unknown.
+    pub clue: i32,
+    pub level: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EnchantingOffers {
+    pub rows: [EnchantingOffer; 3],
+    /// `Player.enchantmentSeed` the offers were rolled with.
+    pub seed: i32,
+}
+
 pub(crate) struct PlayerSessionCleanup {
     pub removed_entity: Option<u32>,
     pub save_error: Option<String>,
@@ -1350,6 +1366,12 @@ pub struct BlockWorld {
     pub stonecutters: std::collections::BTreeMap<u64, crate::crafting::StonecutterRuntime>,
     /// R04.3a2: per-player `AnvilMenu` input slots (no block entity).
     pub anvil_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
+    /// `EnchantmentMenu.enchantSlots`: item + lapis, private to this player.
+    pub enchanting_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
+    /// Last offers computed for this player's open enchantment menu.
+    pub enchanting_offers: std::collections::BTreeMap<u64, EnchantingOffers>,
+    /// `Player.enchantmentSeed` (`XpSeed`), retained while no menu is open.
+    pub enchantment_seeds: std::collections::BTreeMap<u64, i32>,
     /// `AnvilMenu.itemName`, reset whenever a new menu is created.
     anvil_item_names: std::collections::BTreeMap<u64, Option<crate::inventory::ItemName>>,
     /// R04.2c: furnace / blast furnace / smoker block entities, keyed by
@@ -1751,6 +1773,9 @@ impl BlockWorld {
             pending_uuid_player_saves: std::collections::BTreeMap::new(),
             next_player_save_generation: 0,
             selected_trades: std::collections::BTreeMap::new(),
+            enchanting_sessions: std::collections::BTreeMap::new(),
+            enchanting_offers: std::collections::BTreeMap::new(),
+            enchantment_seeds: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
             merchants: std::collections::BTreeMap::new(),
             merchant_slots: std::collections::BTreeMap::new(),
@@ -2055,6 +2080,7 @@ impl BlockWorld {
             last_death,
             last_death_dimension: self.last_death_dimension.get(&key).cloned(),
             respawn,
+            enchantment_seed: self.enchantment_seeds.get(&key).copied().unwrap_or(0),
             recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
             recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
@@ -2166,6 +2192,7 @@ impl BlockWorld {
             last_death,
             last_death_dimension,
             respawn,
+            enchantment_seed,
         } = prepared.stored;
         self.player_session_tokens.insert(key, token);
         self.player_names.insert(key, name.to_owned());
@@ -2196,6 +2223,17 @@ impl BlockWorld {
         if let Some((x, y, z, yaw, pitch, _forced)) = respawn {
             self.bed_respawn.insert(key, ((x, y, z), yaw, pitch));
         }
+        // `Player.readAdditionalSaveData`: a zero/missing XpSeed draws a fresh
+        // value from the player's own random stream.
+        let seed = if enchantment_seed == 0 {
+            self.item_rng = self.item_rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.item_rng >> 33) as u32) as i32
+        } else {
+            enchantment_seed
+        };
+        self.enchantment_seeds.insert(key, seed);
         Ok(())
     }
 
@@ -2260,6 +2298,9 @@ impl BlockWorld {
         self.stonecutters.remove(&key);
         self.anvil_sessions.remove(&key);
         self.anvil_item_names.remove(&key);
+        self.enchanting_sessions.remove(&key);
+        self.enchanting_offers.remove(&key);
+        self.enchantment_seeds.remove(&key);
         self.selected_trades.remove(&key);
         self.trading_with.remove(&key);
         self.pending_damage.retain(|damage| damage.victim != key);
@@ -4361,6 +4402,214 @@ impl BlockWorld {
             return None;
         }
         Some((rt.result.clone(), rt.input.clone()))
+    }
+
+    /// Apply one click to the open `EnchantmentMenu`. The item/lapis slots are
+    /// a per-player container; the three offers are re-rolled only when the
+    /// item slot changes, matching `EnchantmentMenu.slotsChanged`.
+    pub fn click_enchanting(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let (container_id, state_id) = {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::Enchanting { return None; }
+            (menu.container_id, menu.state_id)
+        };
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::ENCHANTING_SLOTS as i16 + 36,
+            kind: Some(crate::containers::MenuKind::Enchanting),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let item_before = self.enchanting_sessions.get(&key)
+            .map(|slots| slots[0].clone())
+            .unwrap_or(crate::inventory::Stack::EMPTY);
+        let (updates, carried, dropped, applied) = {
+            let menu = self.menus.get_mut(&key)?;
+            let inv = self.inventories.entry(key).or_default();
+            let slots = self.enchanting_sessions.entry(key)
+                .or_insert([crate::inventory::Stack::EMPTY; 2]);
+            let mut drag = std::mem::take(&mut menu.quick_craft);
+            let effect = {
+                let mut view = EnchantingMenuView { slots, inv };
+                crate::containers::apply_click_with_drag(&mut view, &mut menu.carried, &mut drag, click)
+            };
+            menu.quick_craft = drag;
+            let slots = self.enchanting_sessions.get(&key)
+                .cloned()
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            let inv = self.inventories.get(&key).expect("inventory entry");
+            let updates: Vec<(i16, crate::inventory::Stack)> = effect.changed.iter()
+                .map(|&slot| (slot, crate::containers::read_menu_slot(
+                    crate::containers::MenuKind::Enchanting,
+                    &slots[..2],
+                    inv,
+                    slot,
+                )))
+                .collect();
+            let applied = !effect.changed.is_empty() || !effect.dropped.is_empty();
+            if applied {
+                if let Some(inv) = self.inventories.get_mut(&key) { inv.dirty = true; }
+            }
+            (updates, menu.carried.clone(), effect.dropped, applied)
+        };
+        self.spawn_menu_drops(key, &dropped);
+        let item_after = self.enchanting_sessions.get(&key)
+            .map(|slots| slots[0].clone())
+            .unwrap_or(crate::inventory::Stack::EMPTY);
+        if item_before != item_after {
+            self.refresh_enchanting_offers(key);
+        }
+        let state = if applied {
+            match self.menus.get_mut(&key) {
+                Some(menu) => { menu.state_id = (menu.state_id + 1) & 0x7fff; menu.state_id }
+                None => state_id,
+            }
+        } else { state_id };
+        let prediction_ok = crate::containers::prediction_matches_with_context(
+            &click.changed_hashed,
+            &click.carried_hashed,
+            &updates,
+            &carried,
+            self.component_context.as_ref(),
+        );
+        Some(PlayerMenuOutcome {
+            state_id: state,
+            updates,
+            carried,
+            dropped,
+            awarded_recipes: Vec::new(),
+            applied,
+            prediction_ok,
+            stale_state,
+        })
+    }
+
+    /// `EnchantmentMenu.clickMenuButton`: charge lapis + levels and apply the
+    /// rolled enchantments to the item in slot 0.
+    pub fn click_enchantment_button(
+        &mut self,
+        key: u64,
+        button: i32,
+    ) -> Option<(i32, Vec<(i16, crate::inventory::Stack)>)> {
+        {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::Enchanting { return None; }
+        }
+        if !(0..3).contains(&button) { return None; }
+        let offers = self.enchanting_offers.get(&key).copied().unwrap_or_default();
+        let cost = offers.rows[button as usize].cost;
+        if cost <= 0 { return None; }
+        let slots = self.enchanting_sessions.get(&key)
+            .cloned()
+            .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+        let item = slots[0].clone();
+        if item.is_empty() { return None; }
+        let enchantment_cost = button + 1;
+        let creative = self.player_has_infinite_materials(key);
+        let lapis = slots[1].clone();
+        if !creative && (lapis.is_empty() || lapis.count < enchantment_cost as u32) { return None; }
+        let level = self.vitals.get(&key).map(|vitals| vitals.xp_level).unwrap_or(0);
+        if !creative && (level < enchantment_cost || level < cost) { return None; }
+        let seed = self.ensure_enchantment_seed(key);
+        let mut random = crate::core::LegacyRandom::new(seed as i64 + button as i64);
+        let registry = |name: &str| self.enchantment_id(name);
+        let source = crate::enchantments::NON_TREASURE_TAG;
+        let mut chosen = crate::enchantments::select_enchantments(
+            &mut random, &item, cost, source, &registry,
+        );
+        if chosen.is_empty() { return None; }
+        let is_book = crate::items::item_registry()
+            .name_of(item.item.unwrap_or(0) as usize) == Some("book");
+        if is_book && chosen.len() > 1 {
+            let index = random.next_int_bounded_vanilla(chosen.len() as i32) as usize;
+            chosen.remove(index);
+        }
+        let mut produced = if is_book {
+            let id = crate::items::item_registry().id_of("enchanted_book")? as u32;
+            crate::inventory::Stack::of(id, 1)
+        } else {
+            item.clone()
+        };
+        let component = if is_book {
+            component_core::component_ids::STORED_ENCHANTMENTS
+        } else {
+            component_core::component_ids::ENCHANTMENTS
+        };
+        let mut levels = match produced.effective_value(component) {
+            Some(component_core::Value::Enchantments(levels)) => levels.clone(),
+            None => Default::default(),
+            _ => return None,
+        };
+        for enchantment in &chosen {
+            levels.insert(enchantment.registry_id, enchantment.level);
+        }
+        let mut patch = crate::inventory::component_patch(&produced);
+        patch.set(component, component_core::Value::Enchantments(levels));
+        produced = crate::inventory::Stack::with_patch(
+            produced.item?, produced.count, patch,
+        );
+
+        // `Player.onEnchantmentPerformed`: subtract levels, then clamp an
+        // overdraft to zero (progress and total reset only when it goes below).
+        if !creative {
+            if let Some(vitals) = self.vitals.get_mut(&key) {
+                vitals.xp_level -= enchantment_cost;
+                if vitals.xp_level < 0 {
+                    vitals.xp_level = 0;
+                    vitals.xp_progress = 0.0;
+                    vitals.xp_total = 0;
+                }
+            }
+        }
+        let mut slots = self.enchanting_sessions.get(&key).cloned()
+            .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+        slots[0] = produced.clone();
+        if !creative {
+            slots[1].count = slots[1].count.saturating_sub(enchantment_cost as u32);
+            if slots[1].count == 0 { slots[1] = crate::inventory::Stack::EMPTY; }
+        }
+        self.enchanting_sessions.insert(key, slots);
+
+        // `player.random.nextInt()` reseeds the table after every use.
+        self.item_rng = self.item_rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.enchantment_seeds.insert(key, ((self.item_rng >> 33) as u32) as i32);
+        self.refresh_enchanting_offers(key);
+        if let Some(stats) = self.player_stats.get_mut(&key) {
+            stats.increment_custom("minecraft:enchant_item");
+            self.player_stats_persistence_dirty.insert(key);
+        }
+        if let Some(sound) = crate::sound_particle::sound_holder_wire_id("block.enchantment_table.use") {
+            let seed = self.sound_seed_generator.next_long();
+            let menu_pos = self.menus.get(&key).map(|menu| menu.pos).unwrap_or((0, 0, 0));
+            let at = (
+                f64::from(menu_pos.0) + 0.5,
+                f64::from(menu_pos.1) + 0.5,
+                f64::from(menu_pos.2) + 0.5,
+            );
+            let payload = crate::game_packets_extra::encode_sound(sound, 4, at, 1.0, 1.0, seed);
+            self.broadcast_entity(crate::game_packets_data::CB_SOUND, payload, at, 16.0);
+        }
+        let state = match self.menus.get_mut(&key) {
+            Some(menu) => { menu.state_id = (menu.state_id + 1) & 0x7fff; menu.state_id }
+            None => return None,
+        };
+        let lapis_after = self.enchanting_sessions.get(&key)
+            .map(|slots| slots[1].clone())
+            .unwrap_or(crate::inventory::Stack::EMPTY);
+        let updates = vec![
+            (crate::containers::ENCHANTING_ITEM_SLOT, produced),
+            (crate::containers::ENCHANTING_LAPIS_SLOT, lapis_after),
+        ];
+        Some((state, updates))
     }
 
     /// R04.2: apply one click to the open `FurnaceMenu`.
@@ -6589,6 +6838,7 @@ impl BlockWorld {
             last_death,
             last_death_dimension: self.last_death_dimension.get(&key).cloned(),
             respawn,
+            enchantment_seed: self.enchantment_seeds.get(&key).copied().unwrap_or(0),
             recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
             recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
@@ -7381,6 +7631,70 @@ impl BlockWorld {
         Some((menu.container_id, state_id, result, cost))
     }
 
+    /// `EnchantingTableBlock.isValidBookShelf` over the pinned provider and
+    /// transmitter tags: only `bookshelf` provides power and only
+    /// `#minecraft:replaceable` transmits it, so a shelf directly beside the
+    /// table never counts.
+    fn enchanting_bookshelves(&self, pos: Pos) -> i32 {
+        let mut count = 0;
+        for (dx, dy, dz) in crate::enchantments::BOOKSHELF_OFFSETS {
+            let shelf = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+            if self.block(shelf).map(block_name_of) != Some("bookshelf") { continue; }
+            let between = (pos.0 + dx / 2, pos.1 + dy, pos.2 + dz / 2);
+            let between_name = self.block(between).map(block_name_of).unwrap_or("air");
+            if crate::enchantments::POWER_TRANSMITTERS.contains(&between_name) { count += 1; }
+        }
+        count
+    }
+
+    /// `EnchantmentMenu.slotsChanged`: recompute the three offers. An empty or
+    /// non-enchantable item clears them; otherwise they are rolled from the
+    /// player's `enchantmentSeed` and the current bookshelf count.
+    pub(crate) fn refresh_enchanting_offers(&mut self, key: u64) -> bool {
+        let Some(menu) = self.menus.get(&key) else { return false };
+        if menu.kind != crate::containers::MenuKind::Enchanting { return false; }
+        let pos = menu.pos;
+        let slots = self.enchanting_sessions.get(&key).cloned()
+            .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+        let previous = self.enchanting_offers.get(&key).copied().unwrap_or_default();
+        let seed = self.ensure_enchantment_seed(key);
+        let item = slots[0].clone();
+        if !crate::enchantments::is_enchantable(&item) {
+            let offers = EnchantingOffers { rows: [EnchantingOffer::default(); 3], seed };
+            let unchanged = offers == previous;
+            self.enchanting_offers.insert(key, offers);
+            return !unchanged;
+        }
+        let bookshelves = self.enchanting_bookshelves(pos);
+        let enchantability = crate::enchantments::enchantability(&item).unwrap_or(0);
+        let mut random = crate::core::LegacyRandom::new(seed as i64);
+        let mut offers = EnchantingOffers {
+            rows: [EnchantingOffer { cost: 0, clue: -1, level: -1 }; 3], seed,
+        };
+        for row in 0..3 {
+            let cost = crate::enchantments::enchanting_offer_cost(
+                &mut random, row, bookshelves, enchantability,
+            ).unwrap_or(0);
+            offers.rows[row].cost = if cost < row as i32 + 1 { 0 } else { cost };
+        }
+        let registry = |name: &str| self.enchantment_id(name);
+        let source = crate::enchantments::NON_TREASURE_TAG;
+        for row in 0..3 {
+            if offers.rows[row].cost <= 0 { continue; }
+            let mut row_random = crate::core::LegacyRandom::new(seed as i64 + row as i64);
+            let list = crate::enchantments::select_enchantments(
+                &mut row_random, &item, offers.rows[row].cost, source, &registry,
+            );
+            if list.is_empty() { continue; }
+            let picked = list[row_random.next_int_bounded_vanilla(list.len() as i32) as usize];
+            offers.rows[row].clue = picked.registry_id as i32;
+            offers.rows[row].level = picked.level as i32;
+        }
+        let unchanged = offers == previous;
+        self.enchanting_offers.insert(key, offers);
+        !unchanged
+    }
+
     /// Anvil `DataSlot` 0 (`cost`) for the currently open player's menu.
     pub fn anvil_cost(&self, key: u64) -> Option<u16> {
         let menu = self.menus.get(&key)?;
@@ -7411,6 +7725,11 @@ impl BlockWorld {
                 [crate::inventory::Stack::EMPTY; 2],
             );
             self.anvil_item_names.insert(key, None);
+        } else if kind == crate::containers::MenuKind::Enchanting {
+            // `EnchantmentMenu` owns a fresh two-slot container; offers start
+            // empty (cost 0, clue/level -1) until the item slot changes.
+            self.enchanting_sessions.insert(key, [crate::inventory::Stack::EMPTY; 2]);
+            self.enchanting_offers.insert(key, EnchantingOffers::default());
         } else if kind.is_furnace() {
             // R04.2c: the BE belongs to the (dimension, BlockPos), and its
             // stove kind comes from the block at that position. Opening a
@@ -7567,6 +7886,12 @@ impl BlockWorld {
                 slots[1 + i] = stack.clone();
             }
             slots
+        } else if kind == crate::containers::MenuKind::Enchanting {
+            self.enchanting_sessions
+                .get(&key)
+                .cloned()
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2])
+                .to_vec()
         } else {
             self.block_entities.slots_of(pos).unwrap_or_default()
         };
@@ -7612,6 +7937,7 @@ impl BlockWorld {
         if kind == crate::containers::MenuKind::Crafting
             || kind == crate::containers::MenuKind::Stonecutter
             || kind == crate::containers::MenuKind::Anvil
+            || kind == crate::containers::MenuKind::Enchanting
         {
             // The grid, stonecutter ingredient, and anvil inputs belong to this player only;
             // so no other connection can change them behind this one's back.
@@ -8127,6 +8453,12 @@ impl BlockWorld {
             self.anvil_item_names.remove(&key);
             let inputs=self.anvil_sessions.remove(&key).unwrap_or([crate::inventory::Stack::EMPTY;2]);
             for stack in inputs{self.return_menu_stack(key,&stack,at);}
+        }
+        if menu.kind == crate::containers::MenuKind::Enchanting {
+            self.enchanting_offers.remove(&key);
+            let slots = self.enchanting_sessions.remove(&key)
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            for stack in slots { self.return_menu_stack(key, &stack, at); }
         }
         if menu.kind == crate::containers::MenuKind::Merchant {
             if let Some(slots)=self.merchant_slots.remove(&key){
@@ -9702,6 +10034,7 @@ impl BlockWorld {
                         last_death,
                         last_death_dimension: self.last_death_dimension.get(&key).cloned(),
                         respawn,
+                        enchantment_seed: self.enchantment_seeds.get(&key).copied().unwrap_or(0),
                         recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
                         recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
                         recipe_book_settings: self.recipe_book_settings.get(&key).copied().unwrap_or_default(),
@@ -10019,6 +10352,35 @@ impl BlockWorld {
     /// Legacy in-memory fixtures without a prepared session are Overworld.
     pub(crate) fn player_dimension(&self, key: u64) -> crate::storage::DimensionKey {
         self.player_dimensions.get(&key).copied().unwrap_or_default()
+    }
+
+    /// `Player.enchantmentSeed` (`XpSeed`).
+    pub fn enchantment_seed(&self, key: u64) -> i32 {
+        self.enchantment_seeds.get(&key).copied().unwrap_or(0)
+    }
+
+    /// Resolve an enchantment path to this world's `minecraft:enchantment`
+    /// registry id. Worlds opened without a registry snapshot keep the static
+    /// data-registry order used by the rest of the in-memory fixture surface.
+    fn enchantment_id(&self, name: &str) -> Option<u32> {
+        if self.component_context.entries("minecraft:enchantment").is_some() {
+            return self.component_context.id_by_registry(
+                "minecraft:enchantment", &format!("minecraft:{name}"),
+            );
+        }
+        crate::enchantments::ENCHANTMENTS.id_of(name).map(|id| id as u32)
+    }
+
+    /// Draw a seed for a player that never opened an enchanting table, matching
+    /// `Player.readAdditionalSaveData`'s zero-XpSeed fallback.
+    fn ensure_enchantment_seed(&mut self, key: u64) -> i32 {
+        if let Some(seed) = self.enchantment_seeds.get(&key).copied() { return seed; }
+        self.item_rng = self.item_rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let seed = ((self.item_rng >> 33) as u32) as i32;
+        self.enchantment_seeds.insert(key, seed);
+        seed
     }
 
     pub(crate) fn tracked_chunk_dimension(&self, key: u64) -> Option<crate::storage::DimensionKey> {
@@ -27697,6 +28059,172 @@ impl crate::containers::SlotAccess for FurnaceMenuView<'_> {
 mod player_shift_input_tests {
     use super::*;
 
+    fn ect_item(name: &str) -> u32 {
+        crate::items::item_registry().id_of(name).expect(name) as u32
+    }
+
+    fn ect_click(world: &BlockWorld, key: u64, slot: i16, input: u32) -> crate::containers::Click {
+        let menu = world.open_menu(key).expect("enchanting menu");
+        crate::containers::Click {
+            container_id: menu.container_id,
+            state_id: menu.state_id as u32,
+            slot,
+            button: 0,
+            input,
+            changed_slots: Vec::new(),
+            carried: crate::inventory::Stack::EMPTY,
+            changed_hashed: Vec::new(),
+            carried_hashed: crate::containers::HashedStack::EMPTY,
+        }
+    }
+
+    /// Place all 16 `EnchantingTableBlock.BOOKSHELF_OFFSETS` shelves, clearing
+    /// the transmitter cell because generated terrain is solid.
+    fn place_bookshelves(world: &mut BlockWorld, base: Pos) {
+        let shelf = crate::worldgen::block_id("bookshelf").unwrap();
+        for (dx, dy, dz) in crate::enchantments::BOOKSHELF_OFFSETS {
+            assert!(world.set_block(
+                (base.0 + dx / 2, base.1 + dy, base.2 + dz / 2), crate::worldgen::AIR));
+            assert!(world.set_block((base.0 + dx, base.1 + dy, base.2 + dz), shelf));
+        }
+    }
+
+    #[test]
+    fn enchanting_offers_follow_the_bookshelf_count_and_item_enchantability() {
+        let mut world = BlockWorld::new(5150);
+        for chunk in [(0, 0), (-1, -1), (0, -1), (-1, 0)] { world.get_or_generate(chunk.0, chunk.1); }
+        let key = 511;
+        let table = crate::worldgen::block_id("enchanting_table").unwrap();
+        let pos = (0, 64, 0);
+        world.set_block(pos, table);
+        let sword = ect_item("diamond_sword");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(sword, 1));
+        world.join_vitals(key).xp_level = 30;
+        assert!(world.open_container(key, pos, crate::containers::MenuKind::Enchanting) > 0);
+        assert_eq!(world.enchanting_offers[&key].rows[0].cost, 0,
+            "an empty item slot has no offers");
+
+        // Hotbar 0 -> cursor -> item slot; `slotsChanged` recomputes all rows.
+        let pick = ect_click(&world, key, 29, crate::containers::INPUT_PICKUP);
+        assert!(world.click_enchanting(key, &pick).expect("pick hotbar").applied);
+        let click = ect_click(&world, key, crate::containers::ENCHANTING_ITEM_SLOT, crate::containers::INPUT_PICKUP);
+        assert!(world.click_enchanting(key, &click).expect("item click").applied);
+        assert_eq!(world.enchanting_sessions[&key][0], crate::inventory::Stack::of(sword, 1));
+        let offers = world.enchanting_offers[&key];
+        assert!(offers.rows[0].cost >= 1, "row 1 always offers at least one level");
+        assert!(offers.rows[0].cost <= offers.rows[1].cost);
+        assert!(offers.rows[1].cost <= offers.rows[2].cost, "native rows grow: {offers:?}");
+
+        place_bookshelves(&mut world, pos);
+        world.enchanting_sessions.get_mut(&key).unwrap()[0] = crate::inventory::Stack::EMPTY;
+        world.refresh_enchanting_offers(key);
+        assert_eq!(world.enchanting_offers[&key].rows[0].cost, 0, "cleared item drops offers");
+        world.enchanting_sessions.get_mut(&key).unwrap()[0] = crate::inventory::Stack::of(sword, 1);
+        world.refresh_enchanting_offers(key);
+        assert!(world.enchanting_offers[&key].rows[2].cost >= 15, "15 bookshelves reach the top row");
+
+        // Dirt has no ENCHANTABLE component, so it can never be enchanted.
+        world.enchanting_sessions.get_mut(&key).unwrap()[0] =
+            crate::inventory::Stack::of(crate::worldgen::block_id("dirt").unwrap(), 1);
+        world.refresh_enchanting_offers(key);
+        assert!(world.enchanting_offers[&key].rows.iter().all(|row| row.cost == 0));
+    }
+
+    #[test]
+    fn enchanting_button_charges_lapis_and_levels_and_writes_enchantments() {
+        let mut world = BlockWorld::new(5151);
+        for chunk in [(0, 0), (1, 1), (2, 2), (1, 0), (0, 1), (2, 1), (1, 2)] {
+            world.get_or_generate(chunk.0, chunk.1);
+        }
+        let key = 512;
+        let table = crate::worldgen::block_id("enchanting_table").unwrap();
+        let pos = (16, 64, 16);
+        world.set_block(pos, table);
+        place_bookshelves(&mut world, pos);
+        let sword = ect_item("diamond_sword");
+        let lapis = ect_item("lapis_lazuli");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(sword, 1));
+        world.join_inventory(key).set_slot(1, crate::inventory::Stack::of(lapis, 3));
+        world.join_vitals(key).xp_level = 30;
+        world.open_container(key, pos, crate::containers::MenuKind::Enchanting);
+        for (slot, input) in [(29, 0), (0, 0), (30, 0), (1, 0)] {
+            let click = ect_click(&world, key, slot, crate::containers::INPUT_PICKUP + input);
+            world.click_enchanting(key, &click).expect("menu click");
+        }
+        assert_eq!(world.enchanting_sessions[&key][1], crate::inventory::Stack::of(lapis, 3));
+        assert!(world.enchanting_offers[&key].rows[0].cost >= 1);
+        let before_seed = world.enchantment_seed(key);
+        let (state_id, updates) = world.click_enchantment_button(key, 0).expect("button accepted");
+        assert!(state_id > 0);
+        assert!(updates.iter().any(|(slot, _)| *slot == crate::containers::ENCHANTING_ITEM_SLOT));
+        assert_eq!(world.enchanting_sessions[&key][1].count, 2, "one lapis consumed");
+        assert_eq!(world.vitals[&key].xp_level, 29, "row 1 charges one level");
+        assert_ne!(world.enchantment_seed(key), before_seed, "onEnchantmentPerformed reseeds");
+        let levels = match world.enchanting_sessions[&key][0]
+            .effective_value(component_core::component_ids::ENCHANTMENTS) {
+            Some(component_core::Value::Enchantments(levels)) => levels.clone(),
+            other => panic!("enchanted sword has ENCHANTMENTS, got {other:?}"),
+        };
+        assert!(!levels.is_empty(), "the table must apply at least one enchantment");
+
+        // Insufficient lapis is rejected without spending anything.
+        let levels_before = world.vitals[&key].xp_level;
+        world.enchanting_sessions.get_mut(&key).unwrap()[1] = crate::inventory::Stack::EMPTY;
+        assert!(world.click_enchantment_button(key, 0).is_none());
+        assert_eq!(world.vitals[&key].xp_level, levels_before);
+    }
+
+    #[test]
+    fn enchanted_book_conversion_and_seed_survive_a_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_enchanting_seed_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        // Persisting an enchanted stack needs the pinned enchantment registry.
+        let context = std::sync::Arc::new(crate::inventory::native_component_context());
+        let mut world = BlockWorld::with_storage_context(5152, &dir, context.clone());
+        world.get_or_generate(0, 0);
+        let key = 513;
+        let uuid = [0x51; 16];
+        let prepared = world.prepare_player_session_state(uuid, "Enchanter").unwrap();
+        world.commit_player_session_state(key, 0x51, "Enchanter", uuid, prepared).unwrap();
+        world.enchantment_seeds.insert(key, 0x1234_5678);
+        let table = crate::worldgen::block_id("enchanting_table").unwrap();
+        let pos = (8, 70, 8);
+        world.set_block(pos, table);
+        place_bookshelves(&mut world, pos);
+        let book = ect_item("book");
+        let lapis = ect_item("lapis_lazuli");
+        world.inventories.get_mut(&key).unwrap().set_slot(0, crate::inventory::Stack::of(book, 1));
+        world.inventories.get_mut(&key).unwrap().set_slot(1, crate::inventory::Stack::of(lapis, 3));
+        world.vitals.get_mut(&key).unwrap().xp_level = 60;
+        world.open_container(key, pos, crate::containers::MenuKind::Enchanting);
+        for slot in [29, 0, 30, 1] {
+            let click = ect_click(&world, key, slot, crate::containers::INPUT_PICKUP);
+            world.click_enchanting(key, &click).expect("menu click");
+        }
+        world.click_enchantment_button(key, 2).expect("top row accepted");
+        let produced = world.enchanting_sessions[&key][0].clone();
+        assert_eq!(crate::items::item_registry().name_of(produced.item.unwrap() as usize),
+            Some("enchanted_book"), "a book becomes an enchanted book");
+        assert!(matches!(
+            produced.effective_value(component_core::component_ids::STORED_ENCHANTMENTS),
+            Some(component_core::Value::Enchantments(levels)) if !levels.is_empty()
+        ));
+        let seed = world.enchantment_seed(key);
+        world.close_container(key);
+        world.leave_player_session(key, 0x51, true).expect("session cleanup");
+        world.save_world().expect("save player data");
+        drop(world);
+
+        let mut reopened = BlockWorld::with_storage_context(5152, &dir, context);
+        let prepared = reopened.prepare_player_session_state(uuid, "Enchanter").unwrap();
+        assert_eq!(prepared.stored.enchantment_seed, seed, "XpSeed round-trips through playerdata");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn shift_input_is_session_runtime_state_and_clears_on_respawn_and_disconnect() {
         let mut world = BlockWorld::new(42);
@@ -28628,6 +29156,87 @@ mod creative_mode_authority_tests {
 struct StonecutterMenuView<'a> {
     rt: &'a mut crate::crafting::StonecutterRuntime,
     inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+/// `EnchantmentMenu`: ITEM(0), LAPIS(1), then the standard 36 player slots.
+struct EnchantingMenuView<'a> {
+    slots: &'a mut [crate::inventory::Stack; 2],
+    inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+impl EnchantingMenuView<'_> {
+    /// menu slot 2..=28 -> inventory 9..=35; 29..=37 -> hotbar 0..=8.
+    fn inventory_slot(menu_slot: i16) -> Option<usize> {
+        match menu_slot {
+            2..=28 => Some((menu_slot + 7) as usize),
+            29..=37 => Some((menu_slot - 29) as usize),
+            _ => None,
+        }
+    }
+
+    fn menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+        match inv_slot {
+            9..=35 => Some(inv_slot as i16 - 7),
+            0..=8 => Some(inv_slot as i16 + 29),
+            _ => None,
+        }
+    }
+}
+
+impl crate::containers::SlotAccess for EnchantingMenuView<'_> {
+    fn slot_count(&self) -> i16 { crate::containers::ENCHANTING_SLOTS as i16 + 36 }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        match menu_slot {
+            crate::containers::ENCHANTING_ITEM_SLOT => self.slots[0].clone(),
+            crate::containers::ENCHANTING_LAPIS_SLOT => self.slots[1].clone(),
+            _ => Self::inventory_slot(menu_slot)
+                .map(|i| self.inv.slot(i))
+                .unwrap_or(crate::inventory::Stack::EMPTY),
+        }
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        match menu_slot {
+            crate::containers::ENCHANTING_ITEM_SLOT | crate::containers::ENCHANTING_LAPIS_SLOT => {
+                self.slots[menu_slot as usize] = stack;
+            }
+            _ => {
+                if let Some(i) = Self::inventory_slot(menu_slot) {
+                    self.inv.set_slot(i, stack);
+                }
+            }
+        }
+    }
+
+    fn max_stack_size(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> u32 {
+        // Slot 0 is `getMaxStackSize() = 1`; lapis follows its own limit.
+        if menu_slot == crate::containers::ENCHANTING_ITEM_SLOT { 1 } else { stack.max_stack_size() }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() { return false; }
+        match menu_slot {
+            crate::containers::ENCHANTING_LAPIS_SLOT => crate::items::item_registry()
+                .name_of(stack.item.unwrap_or(0) as usize) == Some("lapis_lazuli"),
+            _ => true,
+        }
+    }
+
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let player = 2..self.slot_count();
+        match from {
+            crate::containers::ENCHANTING_ITEM_SLOT | crate::containers::ENCHANTING_LAPIS_SLOT => player.collect(),
+            2..=37 => vec![crate::containers::ENCHANTING_ITEM_SLOT, crate::containers::ENCHANTING_LAPIS_SLOT],
+            _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> { Self::menu_slot_of_inventory(inv_slot) }
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack { self.inv.slot(inv_slot) }
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
+    }
 }
 
 impl StonecutterMenuView<'_> {

@@ -636,6 +636,24 @@ static LOOT_ENCHANTMENTS: std::sync::LazyLock<LootEnchantmentData> = std::sync::
         .expect("valid pinned enchantment loot data")
 });
 
+/// Pinned per-enchantment definitions shared by the loot evaluator and the
+/// enchanting table (primary items and native exclusive sets).
+pub struct EnchantmentDefinition {
+    pub max_level: u8,
+    pub primary_items: Vec<String>,
+    pub exclusive: Vec<String>,
+}
+
+pub fn enchantment_definition(name: &str) -> Option<EnchantmentDefinition> {
+    let entry = LOOT_ENCHANTMENTS.enchantments.get(name)?;
+    Some(EnchantmentDefinition {
+        max_level: entry.max_level,
+        primary_items: entry.primary_items.clone(),
+        exclusive: entry.exclusive.clone(),
+    })
+}
+
+
 impl Function {
     fn apply_all(functions: &[Function], items: &mut [RawItem], ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) {
         for function in functions {

@@ -4280,10 +4280,12 @@ impl PlayApp {
             };
             let Some(w) = inv.window.as_ref() else { return };
             let layout = crate::inventory::WindowLayout::new(w, (extent_w, extent_h));
-            let recipe_button = if button == winit::event::MouseButton::Left && w.menu_type == 24 {
+            let recipe_button = if button == winit::event::MouseButton::Left {
                 crate::inventory::stonecutter_recipe_button_target(
                     w, &layout, self.cursor.0, self.cursor.1,
-                )
+                ).or_else(|| crate::inventory::enchantment_button_target(
+                    w, &layout, self.cursor.0, self.cursor.1,
+                ))
             } else {
                 None
             };

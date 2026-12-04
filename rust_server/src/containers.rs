@@ -76,6 +76,12 @@ pub const MENU_STONECUTTER: u32 = 24;
 pub const STONECUTTER_SLOTS: usize = 2;
 pub const STONECUTTER_INPUT_SLOT: i16 = 0;
 pub const STONECUTTER_RESULT_SLOT: i16 = 1;
+/// `MenuType.ENCHANTMENT` registry id (14th registration; `crafting` = 12).
+pub const MENU_ENCHANTMENT: u32 = 13;
+/// `EnchantmentMenu`: ITEM(0) + LAPIS(1).
+pub const ENCHANTING_SLOTS: usize = 2;
+pub const ENCHANTING_ITEM_SLOT: i16 = 0;
+pub const ENCHANTING_LAPIS_SLOT: i16 = 1;
 /// `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
 pub const FURNACE_SLOTS: usize = 3;
 /// `AbstractFurnaceMenu` data slots (`ContainerData` indices).
@@ -129,6 +135,8 @@ pub enum MenuKind {
     Anvil,
     /// R04.3a: `StonecutterMenu` — 1 ingredient + result, no block entity.
     Stonecutter,
+    /// `EnchantmentMenu`: item + lapis, with three derived offers.
+    Enchanting,
 }
 
 impl MenuKind {
@@ -146,6 +154,7 @@ impl MenuKind {
             MenuKind::Anvil => ANVIL_SLOTS,
             // `StonecutterMenu`: INPUT(0) + RESULT(1).
             MenuKind::Stonecutter => STONECUTTER_SLOTS,
+            MenuKind::Enchanting => ENCHANTING_SLOTS,
         }
     }
 
@@ -162,6 +171,7 @@ impl MenuKind {
             MenuKind::BrewingStand => MENU_BREWING_STAND,
             MenuKind::Anvil => MENU_ANVIL,
             MenuKind::Stonecutter => MENU_STONECUTTER,
+            MenuKind::Enchanting => MENU_ENCHANTMENT,
         }
     }
 
@@ -178,6 +188,7 @@ impl MenuKind {
             MenuKind::BrewingStand => "Brewing Stand",
             MenuKind::Anvil => "Repair & Name",
             MenuKind::Stonecutter => "Stonecutter",
+            MenuKind::Enchanting => "Enchant",
         }
     }
 
@@ -199,6 +210,7 @@ impl MenuKind {
             // `AnvilMenu` inputs/results belong to a player menu session, not a
             // persistent block entity. `open_container` handles it specially.
             MenuKind::Anvil => ContainerKind::Chest,
+            MenuKind::Enchanting => ContainerKind::Chest,
         }
     }
 
@@ -214,6 +226,7 @@ impl MenuKind {
             "brewing_stand" => Some(MenuKind::BrewingStand),
             "anvil" | "chipped_anvil" | "damaged_anvil" => Some(MenuKind::Anvil),
             "stonecutter" => Some(MenuKind::Stonecutter),
+            "enchanting_table" => Some(MenuKind::Enchanting),
             _ => None,
         }
     }

@@ -3721,6 +3721,9 @@ async fn configuration_stage(
                         if kind == crate::containers::MenuKind::Anvil {
                             sync_anvil_data(conn, &state, player_key).await;
                         }
+                        if kind == crate::containers::MenuKind::Enchanting {
+                            sync_enchanting_data(conn, &state, player_key).await;
+                        }
                     } else {
                         // 原生空手右击床：`AbstractBedBlock#useWithoutItem` 进入
                         // 睡眠（`ServerPlayer#startSleepInBed`）而非放置。床状态
@@ -4720,6 +4723,28 @@ async fn configuration_stage(
                     let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     world.open_menu(player_key).map(|menu| (menu.container_id, menu.kind))
                 };
+                if let Some((cid, crate::containers::MenuKind::Enchanting)) = open {
+                    if cid != button.container_id { continue; }
+                    let outcome = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.click_enchantment_button(
+                            player_key, button.button_id,
+                        )
+                    };
+                    let Some((state_id, updates)) = outcome else {
+                        continue;
+                    };
+                    for (slot, stack) in &updates {
+                        let payload = crate::inventory::encode_set_slot(
+                            cid, state_id, *slot as i32, stack,
+                        );
+                        let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                    }
+                    sync_menu(conn, &state, player_key).await;
+                    sync_inventory(conn, &state, player_key).await;
+                    sync_enchanting_data(conn, &state, player_key).await;
+                    continue;
+                }
                 match open {
                     Some((cid, crate::containers::MenuKind::Stonecutter))
                         if cid == button.container_id => {}
@@ -4984,6 +5009,48 @@ async fn configuration_stage(
                             sync_inventory(conn, &state, player_key).await;
                         }
                         sync_stonecutter_data(conn, &state, player_key).await;
+                        continue;
+                    }
+
+                    // `EnchantmentMenu`: item/lapis slots plus the three
+                    // derived offers (`enchantment` MenuType 13).
+                    let enchanting_menu = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.open_menu(player_key)
+                            .filter(|m| m.kind == crate::containers::MenuKind::Enchanting)
+                            .map(|m| m.container_id)
+                    };
+                    if let Some(container_id) = enchanting_menu {
+                        let outcome = {
+                            let mut world =
+                                state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.click_enchanting(player_key, &click)
+                        };
+                        let Some(outcome) = outcome else {
+                            continue;
+                        };
+                        for (slot, stack) in &outcome.updates {
+                            let payload = crate::inventory::encode_set_slot(
+                                container_id,
+                                outcome.state_id,
+                                *slot as i32,
+                                stack,
+                            );
+                            let _ =
+                                conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                        }
+                        if outcome.applied || outcome.needs_full_resync() {
+                            {
+                                let mut world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(inv) = world.inventories.get_mut(&player_key) {
+                                    inv.dirty = true;
+                                }
+                            }
+                            sync_menu(conn, &state, player_key).await;
+                            sync_inventory(conn, &state, player_key).await;
+                        }
+                        sync_enchanting_data(conn, &state, player_key).await;
                         continue;
                     }
 
@@ -8406,6 +8473,34 @@ async fn sync_stonecutter_data(conn: &mut GameConnection, state: &Arc<ServerStat
         crate::furnace::encode_container_set_data(menu.container_id, 0, selected)
     };
     let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
+}
+
+/// `EnchantmentMenu` data slots: `costs[0..3]` (0..2), then
+/// `enchantmentSeed` (3), `enchantClue[0..3]` (4..6) and `levelClue[0..3]`
+/// (7..9), exactly the `addDataSlot` order in the native menu.
+async fn sync_enchanting_data(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
+    let payloads = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(menu) = world.open_menu(player_key) else {
+            return;
+        };
+        if menu.kind != crate::containers::MenuKind::Enchanting {
+            return;
+        }
+        let offers = world.enchanting_offers.get(&player_key).copied().unwrap_or_default();
+        let mut values: Vec<u16> = offers.rows.iter().map(|row| row.cost.max(0) as u16).collect();
+        values.push(offers.seed as u16);
+        values.extend(offers.rows.iter().map(|row| row.clue as u16));
+        values.extend(offers.rows.iter().map(|row| row.level as u16));
+        values.into_iter().enumerate()
+            .map(|(index, value)| {
+                crate::furnace::encode_container_set_data(menu.container_id, index as u16, value)
+            })
+            .collect::<Vec<_>>()
+    };
+    for payload in payloads {
+        let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
+    }
 }
 
 /// R04.4: broadcast the player's four armor slots as CB 104 `set_equipment`

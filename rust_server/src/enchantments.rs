@@ -59,6 +59,174 @@ pub struct Enchantment {
     pub cursed: bool,
 }
 
+/// Pinned `minecraft:enchantment/in_enchanting_table` = `#minecraft:non_treasure`
+/// (server-26.3 `data/minecraft/tags/enchantment/in_enchanting_table.json`).
+/// Treasure-only enchantments are therefore never offered by the table.
+pub const NON_TREASURE_TAG: &[&str] = &[
+    "protection", "fire_protection", "feather_falling", "blast_protection",
+    "projectile_protection", "respiration", "aqua_affinity", "thorns",
+    "depth_strider", "sharpness", "smite", "bane_of_arthropods", "knockback",
+    "fire_aspect", "looting", "sweeping_edge", "efficiency", "silk_touch",
+    "unbreaking", "fortune", "power", "punch", "flame", "infinity",
+    "luck_of_the_sea", "lure", "loyalty", "impaling", "riptide", "channeling",
+    "multishot", "quick_charge", "piercing", "density", "breach", "lunge",
+];
+
+/// `EnchantingTableBlock.isValidBookShelf`: the offset must be a
+/// `#minecraft:enchantment_power_provider` block with a
+/// `#minecraft:enchantment_power_transmitter` block between it and the table.
+/// In pinned 26.3 the provider tag is only `minecraft:bookshelf` and the
+/// transmitter tag is `#minecraft:replaceable`.
+pub const BOOKSHELF_OFFSETS: [(i32, i32, i32); 16] = [
+    (-2, 0, -2), (-2, 0, -1), (-2, 0, 0), (-2, 0, 1), (-2, 0, 2),
+    (2, 0, -2), (2, 0, -1), (2, 0, 0), (2, 0, 1), (2, 0, 2),
+    (-1, 0, -2), (0, 0, -2), (1, 0, -2),
+    (-1, 0, 2), (0, 0, 2), (1, 0, 2),
+];
+pub const POWER_TRANSMITTERS: &[&str] = &[
+    "air", "water", "lava", "short_grass", "fern", "dead_bush", "bush",
+    "red_shrub", "short_dry_grass", "tall_dry_grass", "seagrass", "tall_seagrass",
+    "fire", "soul_fire", "snow", "vine", "glow_lichen", "resin_clump", "light",
+    "tall_grass", "large_fern", "structure_void", "void_air", "cave_air",
+    "bubble_column", "warped_roots", "nether_sprouts", "crimson_roots",
+    "leaf_litter", "hanging_roots",
+];
+
+/// `EnchantmentHelper.getEnchantmentCost`: `Enchantable`-driven offer cost for
+/// one of the three rows. `None` means "no enchantable component".
+pub fn enchanting_offer_cost(
+    random: &mut crate::core::LegacyRandom,
+    slot: usize,
+    mut bookshelves: i32,
+    enchantability: i32,
+) -> Option<i32> {
+    if enchantability <= 0 { return None; }
+    bookshelves = bookshelves.clamp(0, 15);
+    let selected = random.next_int_bounded_vanilla(8) + 1 + (bookshelves >> 1)
+        + random.next_int_bounded_vanilla(bookshelves + 1);
+    Some(match slot {
+        0 => (selected / 3).max(1),
+        1 => (selected * 2) / 3 + 1,
+        _ => selected.max(bookshelves * 2),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedEnchantment {
+    /// `minecraft:enchantment` registry id on the active connection registry.
+    pub registry_id: u32,
+    /// Static data-registry path (`Enchantment.path`).
+    pub path: &'static str,
+    pub level: u32,
+    pub weight: i32,
+}
+
+/// `ItemStack#isEnchantable`: an `ENCHANTABLE` component plus an empty
+/// `ENCHANTMENTS` component. A stack with no explicit component still has the
+/// native default empty map.
+pub fn is_enchantable(stack: &crate::inventory::Stack) -> bool {
+    if stack.is_empty() || enchantability(stack).is_none() { return false; }
+    !matches!(
+        stack.effective_value(component_core::component_ids::ENCHANTMENTS),
+        Some(component_core::Value::Enchantments(levels)) if !levels.is_empty()
+    )
+}
+
+/// `Enchantable.value()`, the item's enchantability.
+pub fn enchantability(stack: &crate::inventory::Stack) -> Option<i32> {
+    match stack.effective_value(component_core::component_ids::ENCHANTABLE) {
+        Some(component_core::Value::Int(value)) if *value > 0 => Some(*value),
+        _ => None,
+    }
+}
+
+/// `EnchantmentHelper.selectEnchantment`: the list of enchantments applied for a
+/// given cost on the menu's own random stream.
+///
+/// `source` must be in registry iteration order because the weighted pick walks
+/// the candidate list in that order; it resolves each path to the connection's
+/// `minecraft:enchantment` registry id.
+pub fn select_enchantments(
+    random: &mut crate::core::LegacyRandom,
+    stack: &crate::inventory::Stack,
+    cost: i32,
+    source: &[&'static str],
+    registry_id: &dyn Fn(&str) -> Option<u32>,
+) -> Vec<SelectedEnchantment> {
+    let Some(enchantability) = enchantability(stack) else { return Vec::new() };
+    let bound = enchantability / 4 + 1;
+    let cost2 = cost
+        .saturating_add(1)
+        .saturating_add(random.next_int_bounded_vanilla(bound))
+        .saturating_add(random.next_int_bounded_vanilla(bound));
+    let span = (random.next_float() + random.next_float() - 1.0) * 0.15;
+    let mut power = ((cost2 as f32 + cost2 as f32 * span).round() as i32).max(1);
+
+    let is_book = crate::items::item_registry().name_of(stack.item.unwrap_or(0) as usize) == Some("book");
+    let item_name = crate::items::item_registry()
+        .name_of(stack.item.unwrap_or(0) as usize)
+        .unwrap_or("");
+    let mut candidates: Vec<SelectedEnchantment> = Vec::new();
+    for &name in source {
+        let Some(definition) = crate::loot_tables::enchantment_definition(name) else { continue };
+        if !is_book && !definition.primary_items.iter().any(|item| item == item_name) { continue; }
+        let Some(enchantment) = ENCHANTMENTS.id_of(name)
+            .and_then(|id| ENCHANTMENTS.by_id(id)) else { continue };
+        let Some(id) = registry_id(name) else { continue };
+        // `getAvailableEnchantmentResults` takes the first (highest) level in range.
+        if let Some(level) = (1..=enchantment.max_level).rev().find(|&level|
+            power >= enchantment.min_cost.value_at_level(level) as i32
+                && power <= enchantment.max_cost.value_at_level(level) as i32)
+        {
+            candidates.push(SelectedEnchantment {
+                registry_id: id,
+                path: enchantment.path,
+                level: level as u32,
+                weight: enchantment.weight as i32,
+            });
+        }
+    }
+
+    let mut results = Vec::new();
+    if candidates.is_empty() { return results; }
+    let Some(pick) = weighted_pick(random, &candidates) else { return results };
+    results.push(pick);
+    while random.next_int_bounded_vanilla(50) <= power {
+        let last = *results.last().expect("first pick is present");
+        candidates.retain(|candidate| compatible(last.path, candidate.path));
+        if candidates.is_empty() { break; }
+        let Some(next) = weighted_pick(random, &candidates) else { break };
+        results.push(next);
+        power /= 2;
+    }
+    results
+}
+
+fn weighted_pick(
+    random: &mut crate::core::LegacyRandom,
+    candidates: &[SelectedEnchantment],
+) -> Option<SelectedEnchantment> {
+    let total: i32 = candidates.iter().map(|candidate| candidate.weight).sum();
+    if total <= 0 { return None; }
+    let mut index = random.next_int_bounded_vanilla(total);
+    for candidate in candidates {
+        index -= candidate.weight;
+        if index < 0 { return Some(*candidate); }
+    }
+    None
+}
+
+/// `Enchantment.areCompatible`: the same enchantment or a mutual exclusive-set
+/// membership is incompatible; everything else may stack.
+fn compatible(left: &str, right: &str) -> bool {
+    if left == right { return false; }
+    let exclusive = |a: &str, b: &str| {
+        crate::loot_tables::enchantment_definition(a)
+            .is_some_and(|definition| definition.exclusive.iter().any(|name| name == b))
+    };
+    !exclusive(left, right) && !exclusive(right, left)
+}
+
 #[derive(Debug, Clone)]
 pub struct EnchantmentRegistry {
     registry: Registry<Enchantment>,

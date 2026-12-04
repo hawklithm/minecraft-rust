@@ -585,6 +585,8 @@ pub struct WindowPanel {
     /// Native furnace properties: lit time/duration, cooking progress/total.
     pub furnace_data: [Option<i16>; 4],
     pub brewing_data: [Option<i16>; 4],
+    /// `EnchantmentMenu` data slots (costs, seed and the six clues).
+    pub enchanting_data: [Option<i16>; 10],
 }
 
 /// UI-only state for the vanilla creative inventory. Catalog picks remain a
@@ -808,6 +810,7 @@ impl HudState {
             carried: window.carried.clone(), selected_recipe: window.selected_recipe,
             furnace_data: window.furnace_data,
             brewing_data: window.brewing_data,
+            enchanting_data: window.enchanting_data,
         });
         (hotbar, inv.selected, panel, inv.registry_context.clone())
     }
@@ -1840,6 +1843,30 @@ fn draw_window(
             };
             push_text(out, previous.x, previous.y + previous.h + 4.0, &selected, 1.25,
                       [0.92, 0.92, 0.95, 0.96], w, h);
+        }
+    }
+    if panel.menu_type == crate::inventory::ENCHANTMENT_MENU_TYPE {
+        if let Some(buttons) = layout.enchant_buttons {
+            let lapis = panel.slots.get(1).and_then(Option::as_ref).map(|stack| stack.count).unwrap_or(0);
+            for (index, rect) in buttons.iter().enumerate() {
+                let cost = panel.enchanting_data[index].unwrap_or(0).max(0);
+                let hovered = rect.contains(cursor.0, cursor.1);
+                let enabled = cost > 0 && lapis >= index as u32 + 1;
+                let shade = match (enabled, hovered) {
+                    (true, true) => [0.34, 0.30, 0.52, 0.98],
+                    (true, false) => [0.24, 0.21, 0.40, 0.98],
+                    (false, _) => [0.18, 0.18, 0.19, 0.98],
+                };
+                push_quad(out, rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, shade, w, h);
+                let label = if cost > 0 {
+                    format!("{}  [{}]", index + 1, cost)
+                } else {
+                    format!("{}  --", index + 1)
+                };
+                push_text(out, rect.x + rect.w - text_width(&label, 1.25) - 4.0,
+                          rect.y + rect.h * 0.36, &label, 1.25,
+                          [1.0, 1.0, 1.0, if cost > 0 { 0.98 } else { 0.45 }], w, h);
+            }
         }
     }
     let hover = layout.slot_at(cursor.0, cursor.1);
