@@ -88,6 +88,31 @@ pub const SILK_TOUCH_ID: usize = 21;
 /// `Enchantments.FORTUNE` id in the data-registry order.
 pub const FORTUNE_ID: usize = 23;
 
+/// Resolve runtime component IDs through the active world registry. A world without
+/// a registry snapshot retains the legacy in-memory ordering used by test worlds.
+pub fn level_with_context(stack: &crate::inventory::Stack, path: &str,
+    context: &component_core::registry_context::RegistryContext) -> u32 {
+    let id = match context.entries("minecraft:enchantment") {
+        Some(_) => context.id_by_registry("minecraft:enchantment", &format!("minecraft:{path}")),
+        None => ENCHANTMENTS.id_of(path).map(|id| id as u32),
+    };
+    match (id, stack.effective_value(component_core::component_ids::ENCHANTMENTS)) {
+        (Some(id), Some(component_core::Value::Enchantments(levels))) => levels.get(&id).copied().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+pub fn damage_levels_with_context(stack: &crate::inventory::Stack,
+    context: &component_core::registry_context::RegistryContext) -> (u32,u32,u32) {
+    (level_with_context(stack,"sharpness",context), level_with_context(stack,"smite",context),
+        level_with_context(stack,"bane_of_arthropods",context))
+}
+pub fn protection_levels_with_context(stack: &crate::inventory::Stack,
+    context: &component_core::registry_context::RegistryContext) -> (u32,u32,u32,u32) {
+    (level_with_context(stack,"protection",context), level_with_context(stack,"fire_protection",context),
+        level_with_context(stack,"blast_protection",context), level_with_context(stack,"projectile_protection",context))
+}
+
 /// `EnchantmentHelper#getDamageBonus` for the three `minecraft:damage` enchantments.
 ///
 /// Each effect is `minecraft:add` with a `linear` value:
@@ -659,6 +684,24 @@ mod tests {
 
     fn reg() -> EnchantmentRegistry {
         EnchantmentRegistry::builtin()
+    }
+
+    #[test]
+    fn native_registry_ids_drive_combat_and_protection_without_static_aliases() {
+        let context = crate::inventory::native_component_context();
+        let sharp = context.id_by_registry("minecraft:enchantment", "minecraft:sharpness").unwrap();
+        let protection = context.id_by_registry("minecraft:enchantment", "minecraft:protection").unwrap();
+        assert_ne!(sharp, SHARPNESS_ID as u32);
+        let mut patch = component_core::Patch::default();
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(sharp, 3);
+        levels.insert(protection, 2);
+        patch.set(component_core::component_ids::ENCHANTMENTS, component_core::Value::Enchantments(levels));
+        let item = crate::items::item_registry().id_of("diamond_sword").unwrap() as u32;
+        let stack = crate::inventory::Stack::with_patch(item, 1, patch);
+        assert_eq!(damage_levels_with_context(&stack, &context), (3, 0, 0));
+        assert_eq!(protection_levels_with_context(&stack, &context), (2, 0, 0, 0));
+        assert_eq!(level_with_context(&stack, "unbreaking", &context), 0);
     }
 
     #[test]

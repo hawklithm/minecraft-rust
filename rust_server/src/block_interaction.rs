@@ -3120,7 +3120,7 @@ impl BlockWorld {
                 let inv = self.inventories.get(&key);
                 (36..=39)
                     .map(|i| inv.map(|v| v.slot(i)).unwrap_or(crate::inventory::Stack::EMPTY))
-                    .map(|s| crate::enchantments::protection_levels(&s))
+                    .map(|s| crate::enchantments::protection_levels_with_context(&s, &self.component_context))
                     .collect()
             };
             crate::enchantments::damage_protection(
@@ -6641,7 +6641,7 @@ impl BlockWorld {
         // `remove_binomial` reduction from `unbreaking.json` before adding damage.
         // Armour and everything else use different chance curves, so pick by the item's
         // equipment slot.  The roll is the world's item RNG, advanced per durability point.
-        let level = crate::enchantments::unbreaking_level(&stack);
+        let level = crate::enchantments::level_with_context(&stack, "unbreaking", &self.component_context);
         let amount = if level > 0 {
             let armour = crate::armor_data::armor_slot(item as u32)
                 .map(|slot| slot != crate::inventory::SLOT_OFFHAND)
@@ -13531,10 +13531,10 @@ impl PlayerInteraction {
             return;
         }
         let stack = self.held_stack(world);
-        let level = stack.as_ref().map(|s| crate::enchantments::efficiency_level(s)).unwrap_or(0);
+        let level = stack.as_ref().map(|s| crate::enchantments::level_with_context(s, "efficiency", &world.component_context)).unwrap_or(0);
         self.mining_efficiency = crate::enchantments::mining_efficiency(level);
-        self.silk_touch = stack.as_ref().map(|s| crate::enchantments::has_silk_touch(s)).unwrap_or(false);
-        self.fortune = stack.as_ref().map(|s| crate::enchantments::fortune_level(s)).unwrap_or(0);
+        self.silk_touch = stack.as_ref().map(|s| crate::enchantments::level_with_context(s, "silk_touch", &world.component_context) > 0).unwrap_or(false);
+        self.fortune = stack.as_ref().map(|s| crate::enchantments::level_with_context(s, "fortune", &world.component_context)).unwrap_or(0);
     }
 
     /// `Player#hasCorrectToolForDrops` (E70 replaced the hard-coded
@@ -22421,6 +22421,34 @@ mod tests {
         let lost = world.hurt_player(key, 8.0, &mob).map(|o| o.health_lost).unwrap_or(0.0);
         assert!(lost < 8.0, "mob hit is reduced by the helmet's armour value");
         assert_eq!(world.inventories[&key].slot(39).damage(), 2, "normal hurt_armor still damages it");
+    }
+
+    #[test]
+    fn generated_silk_touch_uses_world_registry_through_real_mining() {
+        let registry = std::sync::Arc::new(crate::inventory::native_component_context());
+        let context = crate::loot_tables::LootContext { registry_context: Some(registry.clone()), ..Default::default() };
+        let table = r#"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond_pickaxe","modifier":{"type":"minecraft:enchant_randomly","options":"minecraft:silk_touch"}}]}]}"#;
+        let mut rng = crate::loot_tables::SeededChestRandom(crate::core::LegacyRandom::new(42));
+        let result = crate::loot_tables::evaluate_chest_with_random_status(table, &context, &mut rng);
+        assert!(result.complete);
+        let pick = pm_item("diamond_pickaxe");
+        let stack = crate::inventory::Stack::with_patch(pick, 1, result.component_patches[0].clone());
+        let native_id = registry.id_by_registry("minecraft:enchantment", "minecraft:silk_touch").unwrap();
+        assert_ne!(native_id, crate::enchantments::SILK_TOUCH_ID as u32);
+        let mut world = BlockWorld::new(9804);
+        world.component_context = registry;
+        let key = 163u64;
+        world.join_inventory(key).set_slot(0, stack);
+        world.join_vitals(key);
+        let pos = (20, 70, 20);
+        world.set_block(pos, crate::worldgen::STONE);
+        let mut interaction = PlayerInteraction::new();
+        interaction.player_key = Some(key);
+        interaction.refresh_held_enchantments(&world);
+        assert!(interaction.silk_touch);
+        interaction.destroy_block(&mut world, pos);
+        let item_id = world.dropped_items.values().next().unwrap().stack.item.unwrap();
+        assert_eq!(crate::items::item_registry().name_of(item_id as usize), Some("stone"));
     }
 
     /// E337: a real Silk Touch pickaxe must make stone drop itself, not cobblestone,

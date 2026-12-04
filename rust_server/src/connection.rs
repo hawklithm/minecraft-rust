@@ -225,7 +225,7 @@ fn attack_other_player(
     }
     let base = world.player_attack_damage(attacker);
     let (sharp, smite, bane) = world.inventories.get(&attacker)
-        .map(|inv| crate::enchantments::damage_enchantment_levels(&inv.held()))
+        .map(|inv| crate::enchantments::damage_levels_with_context(&inv.held(), &world.component_context))
         .unwrap_or((0, 0, 0));
     let bonus = crate::enchantments::damage_bonus(sharp, smite, bane, false, false);
     let strength = world.attack_strength_scale(attacker);
@@ -368,14 +368,10 @@ fn perform_sword_sweep(world: &mut crate::block_interaction::BlockWorld, attacke
     let mobs: Vec<_> = world.mobs.values().filter(|mob| mob.id != primary_id && in_range(mob.pos())
         && area.intersects(&crate::block_interaction::mob_aabb(mob.pos(), mob.entity_type)))
         .map(|mob| (mob.id, mob.entity_type)).collect();
-    let level = match stack.effective_value(component_core::component_ids::ENCHANTMENTS) {
-        Some(component_core::Value::Enchantments(levels)) => crate::enchantments::ENCHANTMENTS.id_of("sweeping_edge")
-            .and_then(|id| levels.get(&(id as u32)).copied()).unwrap_or(0),
-        _ => 0,
-    };
+    let level = crate::enchantments::level_with_context(&stack, "sweeping_edge", &world.component_context);
     let ratio = if level == 0 { 0.0 } else { level as f32 / (level as f32 + 1.0) };
     let sweep_damage = 1.0 + ratio * base * (0.2 + strength * strength * 0.8);
-    let (sharp, smite, bane) = crate::enchantments::damage_enchantment_levels(&stack);
+    let (sharp, smite, bane) = crate::enchantments::damage_levels_with_context(&stack, &world.component_context);
     let source = crate::damage::DamageSource { position: Some(position), cause_entity: Some(attacker_id as i32),
         direct_entity: Some(attacker_id as i32), cause_kind: crate::damage::DamageEntityKind::Player,
         ..crate::damage::DamageSource::of_type("player_attack") };
@@ -488,7 +484,7 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
         // Native reports a hit when knockback is requested even if damage is rejected.
         hit_something |= weapon.deals_knockback;
         let (sharp, smite, bane) = world.inventories.get(&attacker)
-            .map(|inventory| crate::enchantments::damage_enchantment_levels(&inventory.held())).unwrap_or((0, 0, 0));
+            .map(|inventory| crate::enchantments::damage_levels_with_context(&inventory.held(), &world.component_context)).unwrap_or((0, 0, 0));
         let target_path = match target {
             crate::piercing::Target::Mob(id) => world.mobs.get(&id)
                 .and_then(|mob| crate::entity_types::ENTITY_TYPES.by_id(mob.entity_type as usize))
@@ -3947,7 +3943,7 @@ async fn configuration_stage(
                             .get(&player_key)
                             .map(|inv| {
                                 let slot = inv.selected();
-                                crate::enchantments::damage_enchantment_levels(&inv.slot(slot))
+                                crate::enchantments::damage_levels_with_context(&inv.slot(slot), &w.component_context)
                             })
                             .unwrap_or((0, 0, 0));
                         let bonus = crate::enchantments::damage_bonus(
@@ -15724,6 +15720,31 @@ mod shutdown_socket_tests {
         drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(storage_root);
+    }
+
+    #[test]
+    fn native_registry_sharpness_increases_real_player_melee_damage() {
+        let hit = |enchanted: bool| {
+            let mut world = crate::block_interaction::BlockWorld::new(12);
+            world.component_context = std::sync::Arc::new(crate::inventory::native_component_context());
+            for (key, x) in [(21, 8.0), (22, 9.0)] {
+                world.set_player_pos(key, (x, 65.0, 8.0));
+                world.join_vitals(key); world.join_inventory(key); world.join_player_entity(key);
+            }
+            let sword = crate::items::item_registry().id_of("iron_sword").unwrap() as u32;
+            let mut patch = component_core::Patch::default();
+            if enchanted {
+                let id = world.component_context.id_by_registry("minecraft:enchantment", "minecraft:sharpness").unwrap();
+                assert_ne!(id, crate::enchantments::SHARPNESS_ID as u32);
+                patch.set(component_core::component_ids::ENCHANTMENTS,
+                    component_core::Value::Enchantments(std::collections::BTreeMap::from([(id, 3)])));
+            }
+            world.inventories.get_mut(&21).unwrap().set_slot(0, crate::inventory::Stack::with_patch(sword, 1, patch));
+            let attacker = world.player_entity_ids[&21];
+            let victim = world.player_entity_ids[&22];
+            super::attack_other_player(&mut world, 21, 22, attacker, victim, true).unwrap().health_lost
+        };
+        assert!((hit(true) - hit(false) - 2.0).abs() < 1e-5);
     }
 
     #[test]
