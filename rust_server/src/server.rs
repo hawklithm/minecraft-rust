@@ -311,6 +311,25 @@ impl ServerState {
         Ok(())
     }
 
+    /// Prepare an End chunk outside the shared world lock when generation is required.
+    pub fn prepare_end_chunk(&self, chunk_x: i32, chunk_z: i32) -> Result<(), String> {
+        let request = self.world.lock().unwrap_or_else(|error| error.into_inner())
+            .request_end_chunk(chunk_x, chunk_z)?;
+        if let crate::world_set::EndChunkRequest::Generate(job) = request {
+            let generated = job.generate();
+            self.world.lock().unwrap_or_else(|error| error.into_inner())
+                .publish_end_chunk_if_missing(generated)?;
+        }
+        Ok(())
+    }
+
+    pub fn end_block(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        self.world.lock().unwrap_or_else(|error| error.into_inner()).end_block(pos)
+    }
+    pub fn set_end_block(&self, pos: crate::block_interaction::Pos, block: u32) -> Result<bool, String> {
+        self.world.lock().unwrap_or_else(|error| error.into_inner()).set_end_block(pos, block)
+    }
+
     pub fn set_nether_block(
         &self,
         pos: crate::block_interaction::Pos,
@@ -1451,6 +1470,25 @@ mod tests {
         let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         assert!(resolved.starts_with(&temp));
         assert!(resolved.file_name().and_then(|s| s.to_str()).unwrap().starts_with("re_minecraft_server_nether_cold_"));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn server_state_prepares_edits_and_reopens_end_chunk() {
+        let root = worldset_test_dir("end_runtime");
+        let state = persisted_test_state(&root);
+        state.prepare_end_chunk(0,0).unwrap();
+        let pos = (2,200,3);
+        assert!(state.set_end_block(pos, crate::worldgen::STONE).unwrap());
+        state.save_worlds().unwrap();
+        drop(state);
+        let cold = persisted_test_state(&root);
+        cold.prepare_end_chunk(0,0).unwrap();
+        assert_eq!(cold.end_block(pos), Some(crate::worldgen::STONE));
+        drop(cold);
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert_ne!(resolved,temp); assert!(resolved.starts_with(&temp));
         std::fs::remove_dir_all(resolved).unwrap();
     }
 

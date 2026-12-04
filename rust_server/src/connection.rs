@@ -617,6 +617,8 @@ mod player_dimension_configuration_preflight_tests {
         assert!(player_dimension_configuration_preflight(crate::storage::DimensionKey::Overworld).is_ok());
         let error = player_dimension_configuration_preflight(crate::storage::DimensionKey::TheNether).unwrap_err();
         assert!(error.contains("minecraft:the_nether"));
+        let end_error = player_dimension_configuration_preflight(crate::storage::DimensionKey::TheEnd).unwrap_err();
+        assert!(end_error.contains("minecraft:the_end"));
     }
 
     #[test]

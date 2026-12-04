@@ -237,6 +237,7 @@ fn select_overworld_region_root(root: &Path) -> Result<PathBuf, String> {
 pub enum DimensionKey {
     Overworld,
     TheNether,
+    TheEnd,
 }
 
 impl Default for DimensionKey {
@@ -248,6 +249,7 @@ impl DimensionKey {
         match value {
             "minecraft:overworld" => Ok(Self::Overworld),
             "minecraft:the_nether" => Ok(Self::TheNether),
+            "minecraft:the_end" => Ok(Self::TheEnd),
             _ => Err(format!("unsupported dimension key {value}")),
         }
     }
@@ -256,6 +258,7 @@ impl DimensionKey {
         match self {
             Self::Overworld => "minecraft:overworld",
             Self::TheNether => "minecraft:the_nether",
+            Self::TheEnd => "minecraft:the_end",
         }
     }
 
@@ -263,6 +266,7 @@ impl DimensionKey {
         match self {
             Self::Overworld => crate::terrain::DimensionProfile::OVERWORLD,
             Self::TheNether => crate::terrain::DimensionProfile::THE_NETHER,
+            Self::TheEnd => crate::terrain::DimensionProfile::THE_END,
         }
     }
 
@@ -270,6 +274,7 @@ impl DimensionKey {
         match self {
             Self::Overworld => world_root.join("dimensions/minecraft/overworld/region"),
             Self::TheNether => world_root.join("dimensions/minecraft/the_nether/region"),
+            Self::TheEnd => world_root.join("dimensions/minecraft/the_end/region"),
         }
     }
 }
@@ -2788,7 +2793,7 @@ mod tests {
     fn assert_dimension_markers(root: &Path) {
         assert_eq!(DimensionKey::from_resource_location("minecraft:overworld"), Ok(DimensionKey::Overworld));
         assert_eq!(DimensionKey::from_resource_location("minecraft:the_nether"), Ok(DimensionKey::TheNether));
-        assert!(DimensionKey::from_resource_location("minecraft:the_end").is_err());
+        assert_eq!(DimensionKey::from_resource_location("minecraft:the_end"), Ok(DimensionKey::TheEnd));
 
         let mut overworld = NativeDimensionRegionStorage::new(root, DimensionKey::Overworld, 42);
         let mut nether = NativeDimensionRegionStorage::new(root, DimensionKey::TheNether, 42);
@@ -5636,7 +5641,7 @@ mod tests {
         let context = component_core::registry_context::RegistryContext::default();
         let mut root = Compound::new();
         root.put_string("Dimension", "minecraft:the_end");
-        assert!(player_data_from_nbt_with_context(&root, &context).is_err());
+        assert_eq!(player_data_from_nbt_with_context(&root, &context).unwrap().dimension, DimensionKey::TheEnd);
         root.put_string("Dimension", "example:moon");
         assert!(player_data_from_nbt_with_context(&root, &context).is_err());
         root.put_int("Dimension", 0);
@@ -5709,7 +5714,7 @@ mod tests {
         let old_backup = std::fs::read(&backup).unwrap();
 
         let mut invalid = Compound::new();
-        invalid.put_string("Dimension", "minecraft:the_end");
+        invalid.put_string("Dimension", "example:unsupported_dimension");
         let nbt = crate::nbt::to_bytes_checked(&invalid, "").unwrap();
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, &nbt).unwrap();

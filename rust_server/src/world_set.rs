@@ -36,6 +36,9 @@ fn validate_chunk_block_ids(chunk: &WorldChunk) -> Result<(), String> {
 pub struct WorldSet {
     legacy_overworld: BlockWorld,
     nether_runtime: Option<NetherRuntime>,
+    end_runtime: Option<EndRuntime>,
+    end_last_save: Option<std::time::Instant>,
+    end_last_autosave_attempt: Option<std::time::Instant>,
     nether_last_save: Option<std::time::Instant>,
     nether_last_autosave_attempt: Option<std::time::Instant>,
 }
@@ -67,6 +70,91 @@ impl NetherChunkGenerationJob {
                 crate::worldgen::generate_nether_chunk(self.chunk_x, self.chunk_z, self.seed)
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndChunkRequest { Ready, Generate(EndChunkGenerationJob) }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndChunkGenerationJob { pub chunk_x: i32, pub chunk_z: i32, pub seed: u64 }
+impl EndChunkGenerationJob {
+    pub fn generate(self) -> WorldChunk { crate::worldgen::generate_end_chunk(self.chunk_x, self.chunk_z, self.seed) }
+}
+
+struct EndRuntime {
+    storage: NativeDimensionRegionStorage,
+    seed: u64,
+    chunks: BTreeMap<(i32, i32), WorldChunk>,
+    external: BTreeSet<(i32, i32)>,
+    dirty: BTreeSet<(i32, i32)>,
+}
+impl EndRuntime {
+    fn new(root: &Path, seed: u64) -> Self {
+        Self { storage: NativeDimensionRegionStorage::new(root, DimensionKey::TheEnd, seed), seed,
+            chunks: BTreeMap::new(), external: BTreeSet::new(), dirty: BTreeSet::new() }
+    }
+    fn is_dirty(&self) -> bool { !self.dirty.is_empty() || self.storage.is_dirty() }
+    fn load(&mut self, x: i32, z: i32) -> Result<Option<(WorldChunk, bool)>, String> {
+        if let Some(chunk) = self.chunks.get(&(x,z)) { return Ok(Some((chunk.clone(), self.external.contains(&(x,z))))); }
+        let Some((chunk, external)) = self.storage.load_chunk_checked_with_source(x,z)? else { return Ok(None) };
+        if (chunk.x,chunk.z,chunk.seed) != (x,z,self.seed) { return Err("End chunk identity mismatch".into()); }
+        self.chunks.insert((x,z), chunk.clone());
+        if external { self.external.insert((x,z)); }
+        Ok(Some((chunk, external)))
+    }
+    fn publish(&mut self, chunk: WorldChunk) -> Result<bool, String> {
+        if chunk.seed != self.seed { return Err("End chunk seed mismatch".into()); }
+        validate_chunk_block_ids(&chunk)?;
+        WorldChunk::from_full_chunk_nbt_native_with_profile(&chunk.try_to_full_chunk_nbt()?, chunk.seed,
+            crate::terrain::DimensionProfile::THE_END)?;
+        let key = (chunk.x,chunk.z);
+        if self.chunks.contains_key(&key) || self.storage.load_chunk_checked(chunk.x,chunk.z)?.is_some() { return Ok(false); }
+        self.chunks.insert(key,chunk); self.dirty.insert(key); Ok(true)
+    }
+    fn store(&mut self, mut chunk: WorldChunk) -> Result<(), String> {
+        if chunk.seed != self.seed { return Err("End chunk seed mismatch".into()); }
+        validate_chunk_block_ids(&chunk)?;
+        let key = (chunk.x, chunk.z);
+        let old = self.load(chunk.x, chunk.z)?.map(|(chunk,_)| chunk);
+        match old.as_ref() {
+            Some(previous) if same_light_inputs(previous, &chunk) => chunk.native_light_on &= previous.native_light_on,
+            _ => chunk.native_light_on = false,
+        }
+        WorldChunk::from_full_chunk_nbt_native_with_profile(&chunk.try_to_full_chunk_nbt()?, chunk.seed,
+            crate::terrain::DimensionProfile::THE_END)?;
+        self.chunks.insert(key, chunk);
+        self.dirty.insert(key);
+        Ok(())
+    }
+    fn block(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        if !(0..256).contains(&pos.1) { return None; }
+        let chunk = self.chunks.get(&(pos.0 >> 4, pos.2 >> 4))?;
+        Some(chunk.block_at((pos.0 & 15) as usize, pos.1, (pos.2 & 15) as usize))
+    }
+    fn set_block(&mut self, pos: crate::block_interaction::Pos, block: u32) -> Result<bool, String> {
+        if block as usize >= registered_block_count() { return Err(format!("End block ID {block} is not registered")); }
+        if !(0..256).contains(&pos.1) { return Err("End block y is out of bounds".into()); }
+        let key = (pos.0 >> 4, pos.2 >> 4);
+        let chunk = self.chunks.get_mut(&key).ok_or("End chunk is not loaded")?;
+        if chunk.block_entities.iter().any(|be| (be.x,be.y,be.z) == pos) {
+            return Err("End block entity lifecycle is unsupported; refusing replacement".into());
+        }
+        let section = &mut chunk.sections[(pos.1 / 16) as usize];
+        let (x,y,z) = ((pos.0 & 15) as usize, (pos.1 & 15) as usize, (pos.2 & 15) as usize);
+        if section.get(x,y,z) == block { return Ok(false); }
+        section.set(x,y,z,block);
+        chunk.native_light_on = false;
+        chunk.heightmaps = crate::worldgen::compute_heightmaps_for_min_y(&chunk.sections, 0, &std::collections::HashMap::new());
+        self.dirty.insert(key);
+        Ok(true)
+    }
+    fn save(&mut self) -> Result<(), String> {
+        for key in &self.dirty {
+            self.storage.save_chunk(self.chunks.get(key).ok_or("dirty End chunk missing")?)?;
+        }
+        self.storage.flush()?;
+        self.dirty.clear(); Ok(())
     }
 }
 
@@ -277,9 +365,13 @@ impl WorldSet {
                 legacy_overworld.seed,
             ), legacy_overworld.seed)
         });
+        let end_runtime = legacy_overworld.storage.as_ref().map(|storage| EndRuntime::new(storage.root(), legacy_overworld.seed));
         Self {
             legacy_overworld,
             nether_runtime,
+            end_runtime,
+            end_last_save: None,
+            end_last_autosave_attempt: None,
             nether_last_save: None,
             nether_last_autosave_attempt: None,
         }
@@ -297,6 +389,9 @@ impl WorldSet {
     /// against the replacement's root and seed; no data is migrated.
     #[cfg(test)]
     pub fn replace_legacy_overworld(&mut self, legacy_overworld: BlockWorld) -> Result<(), String> {
+        if self.end_runtime.as_ref().is_some_and(EndRuntime::is_dirty) {
+            return Err("cannot replace Overworld while End region changes are pending".into());
+        }
         if self.nether_runtime.as_ref().is_some_and(NetherRuntime::is_dirty) {
             return Err("cannot replace legacy Overworld while Native Nether region changes are pending".into());
         }
@@ -307,6 +402,9 @@ impl WorldSet {
                 legacy_overworld.seed,
             ), legacy_overworld.seed)
         });
+        self.end_runtime = legacy_overworld.storage.as_ref().map(|storage| EndRuntime::new(storage.root(), legacy_overworld.seed));
+        self.end_last_save = None;
+        self.end_last_autosave_attempt = None;
         self.legacy_overworld = legacy_overworld;
         self.nether_last_save = None;
         self.nether_last_autosave_attempt = None;
@@ -315,6 +413,8 @@ impl WorldSet {
 
     pub fn native_region_root(&self, dimension: DimensionKey) -> Result<&Path, String> {
         match dimension {
+            DimensionKey::TheEnd => self.end_runtime.as_ref().map(|runtime| runtime.storage.region_root())
+                .ok_or_else(|| "End storage is unavailable for an in-memory world".into()),
             DimensionKey::TheNether => self.nether_runtime.as_ref()
                 .map(|runtime| runtime.storage.region_root())
                 .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".into()),
@@ -331,6 +431,7 @@ impl WorldSet {
         chunk_z: i32,
     ) -> Result<Option<(WorldChunk, bool)>, String> {
         match dimension {
+            DimensionKey::TheEnd => self.end_runtime.as_mut().ok_or("End storage unavailable")?.load(chunk_x, chunk_z),
             DimensionKey::TheNether => self.nether_runtime.as_mut()
                 .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
                 .load_chunk(chunk_x, chunk_z),
@@ -352,6 +453,7 @@ impl WorldSet {
 
     pub fn save_chunk(&mut self, dimension: DimensionKey, chunk: &WorldChunk) -> Result<(), String> {
         match dimension {
+            DimensionKey::TheEnd => self.end_runtime.as_mut().ok_or("End storage unavailable")?.store(chunk.clone()),
             DimensionKey::TheNether => self.nether_runtime.as_mut()
                 .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
                 .store_chunk(chunk.clone()),
@@ -359,6 +461,23 @@ impl WorldSet {
                 "Native Overworld chunk writes are unavailable: refusing fallback to legacy root region/".into(),
             ),
         }
+    }
+
+    pub fn request_end_chunk(&mut self, x: i32, z: i32) -> Result<EndChunkRequest, String> {
+        x.checked_mul(16).and_then(|_| z.checked_mul(16)).ok_or("End chunk coordinates overflow")?;
+        let runtime = self.end_runtime.as_mut().ok_or("End storage unavailable")?;
+        if runtime.load(x,z)?.is_some() { Ok(EndChunkRequest::Ready) }
+        else { Ok(EndChunkRequest::Generate(EndChunkGenerationJob { chunk_x:x, chunk_z:z, seed:runtime.seed })) }
+    }
+    pub fn publish_end_chunk_if_missing(&mut self, chunk: WorldChunk) -> Result<bool, String> {
+        self.end_runtime.as_mut().ok_or("End storage unavailable")?.publish(chunk)
+    }
+
+    pub fn end_block(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        self.end_runtime.as_ref()?.block(pos)
+    }
+    pub fn set_end_block(&mut self, pos: crate::block_interaction::Pos, block: u32) -> Result<bool, String> {
+        self.end_runtime.as_mut().ok_or("End storage unavailable")?.set_block(pos, block)
     }
 
     /// Read or request a Nether chunk. Generation is always returned as a job
@@ -464,10 +583,13 @@ impl WorldSet {
     pub fn save_world(&mut self) -> Result<(), String> {
         let overworld = self.legacy_overworld.save_world();
         let nether = self.nether_runtime.as_mut().map_or(Ok(()), NetherRuntime::save);
+        let end = self.end_runtime.as_mut().map_or(Ok(()), EndRuntime::save);
+        if end.is_ok() { self.end_last_save = Some(std::time::Instant::now()); self.end_last_autosave_attempt = None; }
         if nether.is_ok() {
             self.nether_last_save = Some(std::time::Instant::now());
             self.nether_last_autosave_attempt = None;
         }
+        if let Err(error) = end { return Err(format!("End region save failed: {error}; Overworld={overworld:?}; Nether={nether:?}")); }
         match (overworld, nether) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) => Err(format!("legacy Overworld save failed: {error}")),
@@ -481,6 +603,18 @@ impl WorldSet {
     /// Autosave both backends. Native Nether regions use the same five minute
     /// interval and retry delay as the legacy BlockWorld path.
     pub fn maybe_autosave(&mut self, now: std::time::Instant) -> Result<bool, String> {
+        let end = match self.end_runtime.as_mut() {
+            None => Ok(false),
+            Some(runtime) if !runtime.is_dirty() => { self.end_last_save = None; self.end_last_autosave_attempt = None; Ok(false) },
+            Some(runtime) => match self.end_last_save {
+                None => { self.end_last_save = Some(now); Ok(false) },
+                Some(last) if now.duration_since(last).as_secs() < 300 || self.end_last_autosave_attempt.is_some_and(|at| now.duration_since(at).as_secs() < 300) => Ok(false),
+                Some(_) => { self.end_last_autosave_attempt = Some(now); match runtime.save() {
+                    Ok(()) => { self.end_last_save = Some(now); self.end_last_autosave_attempt = None; Ok(true) },
+                    Err(error) => Err(format!("End autosave failed: {error}")),
+                } },
+            },
+        };
         let overworld = self.legacy_overworld.maybe_autosave(now);
         let nether = match self.nether_runtime.as_mut() {
             None => Ok(false),
@@ -494,9 +628,11 @@ impl WorldSet {
                     Some(last) => now.duration_since(last).as_secs() >= 300,
                     None => {
                         self.nether_last_save = Some(now);
-                        return match overworld {
-                            Ok(saved) => Ok(saved),
-                            Err(error) => Err(format!("legacy Overworld autosave failed: {error}")),
+                        return match (overworld, end) {
+                            (Ok(saved), Ok(end_saved)) => Ok(saved || end_saved),
+                            (Err(error), Ok(_)) => Err(format!("legacy Overworld autosave failed: {error}")),
+                            (Ok(_), Err(error)) => Err(error),
+                            (Err(error), Err(end_error)) => Err(format!("legacy Overworld autosave failed: {error}; {end_error}")),
                         };
                     }
                 };
@@ -517,8 +653,10 @@ impl WorldSet {
                 }
             }
         };
+        if let Err(error) = end { return Err(format!("{error}; Overworld={overworld:?}; Nether={nether:?}")); }
+        let end_saved = end.unwrap();
         match (overworld, nether) {
-            (Ok(overworld), Ok(nether)) => Ok(overworld || nether),
+            (Ok(overworld), Ok(nether)) => Ok(overworld || nether || end_saved),
             (Err(error), Ok(_)) => Err(format!("legacy Overworld autosave failed: {error}")),
             (Ok(_), Err(error)) => Err(error),
             (Err(overworld), Err(nether)) => Err(format!(
@@ -739,6 +877,70 @@ mod tests {
         assert!(matches!(cold.request_nether_chunk(cx, cz).unwrap(), NetherChunkRequest::Ready));
         assert_eq!(cold.nether_block(position), Some(debris));
         drop(cold);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn end_noise_chunk_is_generated_saved_and_cold_reopened_in_its_own_dimension() {
+        let root = test_dir("end_cold");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh End chunk"); };
+        let chunk = job.generate();
+        let stone = crate::worldgen::block_id("end_stone").unwrap();
+        assert_eq!(chunk.sections.len(), 16);
+        assert!(chunk.sections.iter().flat_map(|section| &section.blocks).any(|block| *block == stone));
+        assert!(chunk.sections[8..].iter().flat_map(|section| &section.blocks).all(|block| *block == crate::worldgen::AIR));
+        assert!(chunk.sections.iter().flat_map(|section| &section.biomes).all(|biome| *biome == crate::biome_registry::id("the_end")));
+        assert!(worlds.publish_end_chunk_if_missing(chunk).unwrap());
+        assert!(matches!(worlds.request_end_chunk(0,0).unwrap(), EndChunkRequest::Ready));
+        let edited = (1, 200, 2);
+        assert!(worlds.set_end_block(edited, crate::worldgen::STONE).unwrap());
+        assert_eq!(worlds.end_block(edited), Some(crate::worldgen::STONE));
+        let expected = worlds.load_chunk_checked(DimensionKey::TheEnd,0,0).unwrap().unwrap()
+            .level_chunk_payload_with_profile(crate::terrain::DimensionProfile::THE_END);
+        worlds.save_world().unwrap();
+        assert!(root.join("dimensions/minecraft/the_end/region/r.0.0.mca").is_file());
+        assert!(!root.join("dimensions/minecraft/the_nether/region/r.0.0.mca").exists());
+        drop(worlds);
+        let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(matches!(cold.request_end_chunk(0,0).unwrap(), EndChunkRequest::Ready));
+        let chunk = cold.load_chunk_checked(DimensionKey::TheEnd,0,0).unwrap().unwrap();
+        assert_eq!(cold.end_block((1,200,2)), Some(crate::worldgen::STONE));
+        assert_eq!(chunk.level_chunk_payload_with_profile(crate::terrain::DimensionProfile::THE_END), expected);
+        drop(cold);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn end_autosave_failure_retains_dirty_data_for_retry() {
+        let root = test_dir("end_autosave_retry");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh End chunk"); };
+        worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let now = std::time::Instant::now();
+        worlds.maybe_autosave(now).unwrap();
+        let region = root.join("dimensions/minecraft/the_end/region/r.0.0.mca");
+        std::fs::create_dir_all(&region).unwrap();
+        assert!(worlds.maybe_autosave(now + std::time::Duration::from_secs(301)).is_err());
+        assert!(worlds.end_runtime.as_ref().unwrap().is_dirty());
+        std::fs::remove_dir(&region).unwrap();
+        assert!(worlds.maybe_autosave(now + std::time::Duration::from_secs(602)).unwrap());
+        assert!(region.is_file());
+        assert!(!worlds.end_runtime.as_ref().unwrap().is_dirty());
+        drop(worlds);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn corrupt_end_region_is_never_replaced_by_generation() {
+        let root = test_dir("end_corrupt");
+        let path = root.join("dimensions/minecraft/the_end/region/r.0.0.mca");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path,b"damaged End region").unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(worlds.request_end_chunk(0,0).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"damaged End region");
+        drop(worlds);
         remove_test_dir_safely(&root);
     }
 

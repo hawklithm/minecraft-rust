@@ -56,6 +56,8 @@ use std::collections::{HashMap, HashSet};
 pub const PACK_JSON: &str = include_str!("../data/density_pack.json");
 /// Pinned Native 26.3 Nether noise settings (byte-for-byte JAR entry).
 pub const NETHER_SETTINGS_JSON: &str = include_str!("../data/nether_noise_settings_26_3.json");
+/// Pinned 26.3 End noise settings.
+pub const END_SETTINGS_JSON: &str = include_str!("../data/end_noise_settings_26_3.json");
 
 pub const INPUT_FACTOR: f64 = 1.0181268882175227;
 pub const PERLIN_STANDARD_DEVIATION: f64 = 0.2702247831245211;
@@ -813,6 +815,12 @@ impl DagWorld {
     pub fn new_nether(seed: i64) -> Result<Self, String> {
         let pack: Value = serde_json::from_str(PACK_JSON).map_err(|e| e.to_string())?;
         let settings: Value = serde_json::from_str(NETHER_SETTINGS_JSON).map_err(|e| e.to_string())?;
+        Self::compile(seed, &pack, &settings, true)
+    }
+
+    pub fn new_end(seed: i64) -> Result<Self, String> {
+        let pack: Value = serde_json::from_str(PACK_JSON).map_err(|e| e.to_string())?;
+        let settings: Value = serde_json::from_str(END_SETTINGS_JSON).map_err(|e| e.to_string())?;
         Self::compile(seed, &pack, &settings, true)
     }
 

@@ -844,6 +844,42 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
     }
 }
 
+/// Generate the End's 0..128 noise fill within its 0..256 dimension.
+/// End spikes, platform, outer-island features and lighting are separate stages.
+pub fn generate_end_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
+    use crate::density_dag::{DagWorld, DensityVolume};
+    let profile = DimensionProfile::THE_END;
+    let sampler = DagWorld::new_end(seed as i64).expect("End density settings must compile");
+    let min_x = chunk_x.checked_mul(16).expect("End chunk x overflow");
+    let min_z = chunk_z.checked_mul(16).expect("End chunk z overflow");
+    let volume = DensityVolume::blocks(16, sampler.height, 16, min_x, sampler.min_y, min_z)
+        .expect("valid End noise volume");
+    let density = sampler.sample_volume_router("final_density", &volume)
+        .expect("End density volume must evaluate");
+    let end_stone = block_id("end_stone").expect("end stone must be registered");
+    let mut sections: Vec<_> = (0..profile.sections()).map(|y| WorldSection::empty(y as i8)).collect();
+    let distance = i64::from(chunk_x) * i64::from(chunk_x) + i64::from(chunk_z) * i64::from(chunk_z);
+    let biome = if distance <= 4096 { "the_end" } else {
+        let erosion = sampler.sample_router("erosion", min_x + 8, 0, min_z + 8)
+            .expect("End biome erosion must evaluate");
+        if erosion > 0.25 { "end_highlands" }
+        else if erosion >= -0.0625 { "end_midlands" }
+        else if erosion < -0.21875 { "small_end_islands" }
+        else { "end_barrens" }
+    };
+    for section in &mut sections { section.biomes.fill(crate::biome_registry::id(biome)); }
+    for z in 0..16 { for x in 0..16 { for y in 0..sampler.height {
+        if crate::terrain::is_solid_density(density[volume.index_unchecked(x, y, z)]) {
+            sections[((y - profile.min_y) / 16) as usize].set(x as usize, (y & 15) as usize, z as usize, end_stone);
+        }
+    } } }
+    let heightmaps = compute_heightmaps_for_min_y(&sections, profile.min_y, &std::collections::HashMap::new());
+    WorldChunk { x: chunk_x, z: chunk_z, seed, sections, heightmaps,
+        block_entities: Vec::new(), generated_fluid_postprocess: Vec::new(), native_last_update: 0,
+        native_inhabited_time: 0, native_light_on: false, native_block_ticks: Some(Vec::new()),
+        native_fluid_ticks: Some(Vec::new()), native_structures: None }
+}
+
 pub fn generate_flat_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
     let mut sections: Vec<WorldSection> = (0..SECTION_COUNT)
         .map(|i| WorldSection::empty((i as i32 + MIN_Y / 16) as i8))
