@@ -8795,8 +8795,10 @@ impl BlockWorld {
 
     fn register_loaded_redstone_devices(&mut self, cx: i32, cz: i32) {
         let (Some(base_x), Some(base_z)) = (cx.checked_mul(16), cz.checked_mul(16)) else { return };
-        let ids: Vec<u32> = ["redstone_wire", "redstone_block", "lever", "redstone_lamp"].into_iter()
-            .filter_map(crate::worldgen::block_id).collect();
+        let ids: std::collections::HashSet<u32> = block_registry().iter()
+            .filter(|(_, _, block)| matches!(block.name, "redstone_wire" | "redstone_block" | "lever" | "redstone_lamp")
+                || block.name.ends_with("_button"))
+            .map(|(id, _, _)| id as u32).collect();
         let mut positions = Vec::new();
         if let Some(chunk) = self.chunks.get(&(cx, cz)) {
             for section in &chunk.sections {
@@ -8819,11 +8821,14 @@ impl BlockWorld {
         match block_name_of(id) {
             "redstone_wire" => {
                 if !self.redstone.devices.get(&pos).is_some_and(|device| device.kind == DeviceKind::Wire) {
+                    let power = crate::state_props::state_value(self.state_at(pos), "power")
+                        .and_then(|value| value.parse::<i32>().ok()).unwrap_or(0).clamp(0, 15);
                     self.redstone.place_wire(pos);
+                    if let Some(device) = self.redstone.devices.get_mut(&pos) { device.power = power; }
                 }
             }
             "redstone_block" => self.redstone.set_static_source(pos, 15),
-            "lever" => {
+            name if name == "lever" || name.ends_with("_button") => {
                 let power = if crate::state_props::state_value(self.state_at(pos), "powered") == Some("true") { 15 } else { 0 };
                 self.redstone.set_static_source(pos, power);
             }
@@ -8837,6 +8842,23 @@ impl BlockWorld {
                     self.redstone.cancel_scheduled(pos);
                 }
             }
+        }
+    }
+
+    fn play_button_sound(&mut self, pos: Pos, name: &str, powered: bool) {
+        let family = match name {
+            "stone_button" | "polished_blackstone_button" => "stone_button",
+            "bamboo_button" => "bamboo_wood_button",
+            "cherry_button" => "cherry_wood_button",
+            "crimson_button" | "warped_button" => "nether_wood_button",
+            _ => "wooden_button",
+        };
+        let sound_name = format!("block.{family}.click_{}", if powered { "on" } else { "off" });
+        if let Some(sound) = crate::sound_particle::sound_holder_wire_id(&sound_name) {
+            let seed = self.sound_seed_generator.next_long();
+            let at = (pos.0 as f64 + 0.5, pos.1 as f64 + 0.5, pos.2 as f64 + 0.5);
+            let payload = crate::game_packets_extra::encode_sound(sound, 4, at, 0.3, 1.0, seed);
+            self.broadcast_entity(crate::game_packets_data::CB_SOUND, payload, at, 16.0);
         }
     }
 
@@ -10450,6 +10472,18 @@ impl BlockWorld {
                 continue;
             }
             if self.can_survive(id, pos) {
+                if block_name_of(id).ends_with("_button")
+                    && crate::state_props::state_value(self.state_at(pos), "powered") == Some("true") {
+                    if let Some((_, mut properties)) = crate::state_props::state_values(self.state_at(pos)) {
+                        if let Some((_, powered)) = properties.iter_mut().find(|(name, _)| *name == "powered") {
+                            *powered = "false";
+                            if self.set_block_with_props(pos, id, &properties) {
+                                self.play_button_sound(pos, block_name_of(id), false);
+                                removed.push((pos, id));
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             // vanish with
@@ -13460,6 +13494,22 @@ impl PlayerInteraction {
         if hit.hand > 1 { return Vec::new(); }
         if !self.within_interaction_reach(world, hit.pos) {
             return Vec::new();
+        }
+        if hit.hand == 0 && world.block(hit.pos).is_some_and(|id| block_name_of(id).ends_with("_button")) {
+            if self.player_key.and_then(|key| world.player_vitals(key))
+                .is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return Vec::new(); }
+            let Some(id) = world.block(hit.pos) else { return Vec::new() };
+            let Some((_, mut properties)) = crate::state_props::state_values(world.state_at(hit.pos)) else { return Vec::new() };
+            let Some((_, powered)) = properties.iter_mut().find(|(name, _)| *name == "powered") else { return Vec::new() };
+            if *powered == "true" { return Vec::new(); }
+            *powered = "true";
+            if !world.set_block_with_props(hit.pos, id, &properties) { return Vec::new(); }
+            let name = block_name_of(id);
+            let delay = if matches!(name, "stone_button" | "polished_blackstone_button") { 20 } else { 30 };
+            world.block_ticks.reschedule_block_at(id, hit.pos, world.block_ticks.ticks.saturating_add(delay),
+                crate::block_ticks::TickPriority::Normal);
+            world.play_button_sound(hit.pos, name, true);
+            return vec![Effect::BlockUpdate { pos: hit.pos, block_id: id }];
         }
         if hit.hand == 0 && world.block(hit.pos).map(block_name_of) == Some("lever") {
             if self.player_key.and_then(|key| world.player_vitals(key))
@@ -25134,6 +25184,58 @@ mod e71_tests {
         let path = std::fs::canonicalize(&dir).unwrap();
         assert!(path.starts_with(&temp) && path != temp);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn redstone_button_world_pulse_survives_restart_and_powers_lamp() {
+        for (name, duration) in [("stone_button", 20u64), ("oak_button", 30u64)] {
+            let dir = std::env::temp_dir().join(format!("re_minecraft_button_{}_{}_{}", name, std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            let button = block_registry().id_of(name).unwrap() as u32;
+            let wire = block_registry().id_of("redstone_wire").unwrap() as u32;
+            let lamp = block_registry().id_of("redstone_lamp").unwrap() as u32;
+            let (pos, wire_pos, lamp_pos, key) = ((5, 100, 5), (6, 100, 5), (7, 100, 5), 1);
+            {
+                let mut world = BlockWorld::with_storage(42, &dir);
+                world.set_player_pos(key, (5.5, 100.0, 4.5));
+                world.join_vitals(key);
+                world.set_block((5, 99, 5), crate::worldgen::STONE);
+                world.set_block((6, 99, 5), crate::worldgen::STONE);
+                world.set_block((7, 99, 5), crate::worldgen::STONE);
+                world.set_block(pos, button);
+                world.set_block(wire_pos, wire);
+                world.set_block(lamp_pos, lamp);
+                let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(key);
+                let hit = BlockHit { hand: 0, pos, direction: DIR_UP, click: (0.5, 0.5, 0.5),
+                    inside: false, world_border_hit: false, sequence: 1 };
+                assert!(!interaction.handle_use_item_on(&mut world, hit).is_empty());
+                interaction.handle_use_item_on(&mut world, hit);
+                world.tick_redstone();
+                assert_eq!(crate::state_props::state_value(world.state_at(wire_pos), "power"), Some("15"));
+                assert_eq!(crate::state_props::state_value(world.state_at(lamp_pos), "lit"), Some("true"));
+                for _ in 0..5 { world.tick_block_ticks(); }
+                interaction.handle_use_item_on(&mut world, hit);
+                // The production simulation advances the shared clock with its block queue.
+                world.clock.game_time = world.block_ticks.ticks as i64;
+                world.save_world().unwrap();
+            }
+            {
+                let mut world = BlockWorld::with_storage(42, &dir);
+                world.get_or_generate(0, 0);
+                assert_eq!(crate::state_props::state_value(world.state_at(pos), "powered"), Some("true"));
+                for _ in 5..duration-1 { world.tick_block_ticks(); }
+                assert_eq!(crate::state_props::state_value(world.state_at(pos), "powered"), Some("true"));
+                world.tick_block_ticks();
+                assert_eq!(crate::state_props::state_value(world.state_at(pos), "powered"), Some("false"));
+                assert_eq!(world.redstone.devices.get(&pos).map(|device| device.power), Some(0));
+                world.tick_redstone();
+                assert_eq!(crate::state_props::state_value(world.state_at(wire_pos), "power"), Some("0"));
+            }
+            let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let path = std::fs::canonicalize(&dir).unwrap();
+            assert!(path.starts_with(&temp) && path != temp);
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]

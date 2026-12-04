@@ -752,6 +752,15 @@ mod tests {
 
     #[test]
     fn local_redstone_lamp_circuit_sends_lit_state_and_light() {
+        local_redstone_lamp_circuit(false);
+    }
+
+    #[test]
+    fn local_button_press_powers_redstone_lamp() {
+        local_redstone_lamp_circuit(true);
+    }
+
+    fn local_redstone_lamp_circuit(use_button: bool) {
         let world = TestWorld::new();
         let mut settings = config(&world);
         settings.world_preset = rust_server::WorldPreset::Flat;
@@ -775,7 +784,7 @@ mod tests {
             let lit_state = crate::native_block_states::default_state_for_block("redstone_lamp").unwrap() - 1;
             let (mut saw_lit, mut saw_light) = (false, false);
             for (x, block) in [(lamp.0, "redstone_lamp"), (lamp.0 + 1, "redstone_wire"),
-                (lamp.0 + 2, "redstone_block")] {
+                (lamp.0 + 2, if use_button { "stone_button" } else { "redstone_block" })] {
                 let command = format!("/setblock {x} {} {} {block}", lamp.1, lamp.2);
                 let (id, payload) = crate::chat::encode_submission(&command, 0, 0).unwrap();
                 live.send_game_packet(id, &payload).await.unwrap();
@@ -792,6 +801,16 @@ mod tests {
                         }
                     }}
                 }).await.expect("setblock response");
+            }
+            if use_button {
+                live.send_game_packet(crate::packet_ids::SB_PLAYER_LOADED, &[]).await.unwrap();
+                let pos = (lamp.0 + 2, lamp.1, lamp.2);
+                let packed = ((pos.0 as i64 as u64 & 0x3ff_ffff) << 38)
+                    | ((pos.2 as i64 as u64 & 0x3ff_ffff) << 12) | (pos.1 as i64 as u64 & 0xfff);
+                let mut hit = vec![0]; hit.extend_from_slice(&packed.to_be_bytes()); hit.push(1);
+                for value in [0.5f32, 1.0, 0.5] { hit.extend_from_slice(&value.to_be_bytes()); }
+                hit.extend_from_slice(&[0, 0, 1]);
+                live.send_game_packet(crate::packet_ids::SB_USE_ITEM_ON, &hit).await.unwrap();
             }
             tokio::time::timeout(Duration::from_secs(30), async {
                 while !(saw_lit && saw_light) {
