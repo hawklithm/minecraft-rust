@@ -6021,6 +6021,50 @@ async fn perform_dimension_travel(
     let to = request.to;
     let entity = (
         request.entity.0 as f64, request.entity.1 as f64, request.entity.2 as f64);
+    // `EndPortalBlock.getPortalDestination` does not search for an exit: it
+    // builds the 5x5 End platform and lands on its centre, or returns to the
+    // shared respawn point. Only the Nether path runs `PortalForcer`.
+    if request.kind == travel::PortalKind::End {
+        let (position, yaw) = if to == crate::storage::DimensionKey::TheEnd {
+            let spawn = travel::END_SPAWN_POINT;
+            // `spawnPos` is the platform centre; `createEndPlatform` fills the
+            // obsidian floor one block below it and air above.
+            let (position, _) = ((
+                f64::from(spawn.0) + 0.5,
+                f64::from(spawn.1),
+                f64::from(spawn.2) + 0.5,
+            ), 0.0f32);
+            // A `ServerPlayer` is lowered one block so it stands on the floor.
+            let position = (position.0, position.1 - 1.0, position.2);
+            let yaw = -90.0; // Direction.WEST.toYRot()
+            {
+                let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(obsidian) = crate::worldgen::block_id("obsidian") {
+                    let air = crate::worldgen::AIR;
+                    for (x, y, z, is_obsidian) in travel::end_platform(
+                        (spawn.0, spawn.1 - 1, spawn.2))
+                    {
+                        let _ = worlds.set_end_block(
+                            (x, y, z), if is_obsidian { obsidian } else { air });
+                    }
+                }
+            }
+            (position, yaw)
+        } else {
+            let spawn = state.world.lock().unwrap_or_else(|e| e.into_inner()).shared_spawn();
+            (
+                (f64::from(spawn.x) + 0.5, f64::from(spawn.y), f64::from(spawn.z) + 0.5),
+                spawn.yaw,
+            )
+        };
+        {
+            let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            worlds.legacy_overworld_mut().commit_dimension_travel(player_key, to, position, yaw);
+        }
+        return finish_dimension_transfer(
+            conn, state, lease, player_key, to, (position, yaw),
+            sent_chunks, view_center, chunk_generation, movement_session, sim_player).await;
+    }
     let approximate = travel::approximate_exit(request.from, to, entity);
     let (position, yaw) = {
         let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -6112,6 +6156,30 @@ async fn perform_dimension_travel(
         resolved
     };
     state.set_player_session_dimension(lease, to).map_err(std::io::Error::other)?;
+    finish_dimension_transfer(
+        conn, state, lease, player_key, to, (position, yaw),
+        sent_chunks, view_center, chunk_generation, movement_session, sim_player).await
+}
+
+/// The packet half of a dimension change: `respawn`, the shared spawn point,
+/// the teleport and the chunk-view reset, in native order.
+#[allow(clippy::too_many_arguments)]
+async fn finish_dimension_transfer(
+    conn: &mut GameConnection,
+    state: &Arc<ServerState>,
+    lease: &crate::session::PlayerSessionLease,
+    player_key: u64,
+    to: crate::storage::DimensionKey,
+    resolved: ((f64, f64, f64), f32),
+    sent_chunks: &mut std::collections::BTreeSet<(i32, i32)>,
+    view_center: &mut Option<(i32, i32)>,
+    chunk_generation: &mut Option<ChunkGenerationTask>,
+    movement_session: &mut crate::session::MovementSessionState,
+    sim_player: &mut Option<crate::simulation::SimPlayer>,
+) -> Result<(), std::io::Error> {
+    let (position, yaw) = resolved;
+    let _ = lease;
+    state.set_player_session_dimension(lease, to).map_err(std::io::Error::other)?;
     let payload = {
         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
         let seed = world.seed as i64;
@@ -6143,6 +6211,7 @@ async fn perform_dimension_travel(
 }
 
 /// Drain successful world intents under the mutex, then send after releasing
+/// it. Each ordered intent gets its own id; the final id owns acknowledgement.
 async fn flush_player_teleport_intents(
     conn: &mut GameConnection,
     state: &Arc<ServerState>,

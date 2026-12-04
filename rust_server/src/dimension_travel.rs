@@ -45,6 +45,30 @@ pub fn nether_portal_target(from: DimensionKey) -> DimensionKey {
     if from == DimensionKey::TheNether { DimensionKey::Overworld } else { DimensionKey::TheNether }
 }
 
+/// `ServerLevel.END_SPAWN_POINT`.
+pub const END_SPAWN_POINT: (i32, i32, i32) = (100, 50, 0);
+
+/// `EndPortalBlock.getPortalDestination`: the End from anywhere else, and the
+/// shared respawn dimension when leaving the End.
+pub fn end_portal_target(from: DimensionKey, respawn_dimension: DimensionKey) -> DimensionKey {
+    if from == DimensionKey::TheEnd { respawn_dimension } else { DimensionKey::TheEnd }
+}
+
+/// `EndPlatformFeature.createEndPlatform`: a 5×5 obsidian floor at `origin`
+/// with a 5×5×3 air pocket above it. Returns `(offset_x, offset_y, offset_z,
+/// is_obsidian)` relative to `origin`.
+pub fn end_platform(origin: (i32, i32, i32)) -> Vec<(i32, i32, i32, bool)> {
+    let mut out = Vec::with_capacity(5 * 5 * 4);
+    for dz in -2..=2 {
+        for dx in -2..=2 {
+            for dy in -1..3 {
+                out.push((origin.0 + dx, origin.1 + dy, origin.2 + dz, dy == -1));
+            }
+        }
+    }
+    out
+}
+
 /// `GameRules.PLAYERS_NETHER_PORTAL_DEFAULT_DELAY` / `_CREATIVE_DELAY`.
 pub const PLAYERS_NETHER_PORTAL_DEFAULT_DELAY: i32 = 80;
 pub const PLAYERS_NETHER_PORTAL_CREATIVE_DELAY: i32 = 0;
@@ -198,6 +222,18 @@ pub struct PendingTravel {
     /// The entity position at the moment the timer completed, used for the
     /// approximate exit coordinate.
     pub entity: (i64, i64, i64),
+    /// Which portal block triggered the transfer.
+    pub kind: PortalKind,
+}
+
+/// The two `Portal` implementations this server models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalKind {
+    /// `NetherPortalBlock`: the exit is searched for or built.
+    Nether,
+    /// `EndPortalBlock`: the exit is the End spawn platform or the respawn
+    /// dimension's spawn point.
+    End,
 }
 
 /// The approximate exit block before a portal is searched for:
@@ -343,6 +379,28 @@ mod tests {
 
     #[test]
     fn fallback_site_and_frame_geometry_match_the_forcer() {
+        // `EndPortalBlock.getPortalDestination`: into the End from anywhere
+        // else, back to the shared respawn dimension from the End.
+        assert_eq!(end_portal_target(DimensionKey::Overworld, DimensionKey::Overworld),
+            DimensionKey::TheEnd);
+        assert_eq!(end_portal_target(DimensionKey::TheNether, DimensionKey::Overworld),
+            DimensionKey::TheEnd);
+        assert_eq!(end_portal_target(DimensionKey::TheEnd, DimensionKey::Overworld),
+            DimensionKey::Overworld);
+        assert_eq!(end_portal_target(DimensionKey::TheEnd, DimensionKey::TheNether),
+            DimensionKey::TheNether);
+        assert_eq!(END_SPAWN_POINT, (100, 50, 0));
+        // `createEndPlatform`: 5x5 obsidian at dy = -1, air for dy = 0..2.
+        let platform = end_platform((100, 49, 0));
+        assert_eq!(platform.len(), 5 * 5 * 4);
+        assert_eq!(platform.iter().filter(|entry| entry.3).count(), 25);
+        assert!(platform.iter().filter(|entry| entry.3).all(|entry| entry.1 == 48),
+            "the obsidian floor is one block below the origin");
+        assert!(platform.iter().all(|entry| {
+            (entry.0 - 100).abs() <= 2 && (entry.2 - 0).abs() <= 2
+                && (-1..3).contains(&(entry.1 - 49))
+        }));
+
         assert_eq!(fallback_y(64, -64, 320), Some(70), "clamped up to the 70 floor");
         assert_eq!(fallback_y(100, -64, 320), Some(100));
         assert_eq!(fallback_y(400, -64, 320), Some(311), "clamped to maxPlaceableY - 9");
