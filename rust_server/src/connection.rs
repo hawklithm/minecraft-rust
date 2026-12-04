@@ -9055,6 +9055,11 @@ fn dispatch_command(
             .session_counters.chat_commands_executed += 1;
     }
 
+    if command.split_whitespace().next() == Some("gamemode") {
+        let parts = command.split_whitespace().skip(1).collect::<Vec<_>>();
+        return Some(gamemode_command(state, player.map(|(uuid, _)| uuid), &parts));
+    }
+
     match player {
         None => Some(run_command_unchecked(state, command)),
         Some((_uuid, name)) if command.split_whitespace().next() == Some("trigger") => {
@@ -9078,6 +9083,48 @@ fn dispatch_command(
         }
         Some(_) => Some(run_command_unchecked(state, command)),
     }
+}
+
+fn gamemode_command(state: &Arc<ServerState>, source: Option<[u8; 16]>, parts: &[&str]) -> String {
+    use crate::vitals::GameMode;
+    let mode = match parts.first().copied() {
+        Some("survival") => GameMode::Survival,
+        Some("creative") => GameMode::Creative,
+        Some("adventure") => GameMode::Adventure,
+        Some("spectator") => GameMode::Spectator,
+        _ => return "Usage: gamemode <survival|creative|adventure|spectator> [player|@s|@a|@p]".into(),
+    };
+    if parts.len() > 2 { return "Too many arguments".into(); }
+    let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
+    let source_key = source.and_then(|uuid| world.player_uuids.iter()
+        .find_map(|(&key, &candidate)| (candidate == uuid).then_some(key)));
+    let target = parts.get(1).copied().unwrap_or("@s");
+    let online = world.player_names.iter()
+        .filter(|(key, _)| world.inventories.contains_key(key))
+        .map(|(&key, name)| (key, name.clone())).collect::<Vec<_>>();
+    let targets = match target {
+        "@s" => source_key.into_iter().collect::<Vec<_>>(),
+        "@a" => online.iter().map(|(key, _)| *key).collect(),
+        "@p" => source_key.and_then(|key| world.players.get(&key).copied()).and_then(|origin| {
+            online.iter().filter_map(|(key, _)| world.players.get(key).map(|pos| {
+                let d = (pos.0 - origin.0).powi(2) + (pos.1 - origin.1).powi(2) + (pos.2 - origin.2).powi(2);
+                (*key, d)
+            })).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(key, _)| key)
+        }).into_iter().collect(),
+        name if !name.starts_with('@') => online.iter().filter_map(|(key, player)|
+            player.eq_ignore_ascii_case(name).then_some(*key)).collect(),
+        _ => return "Unsupported player selector".into(),
+    };
+    if targets.is_empty() { return "No matching player".into(); }
+    let mut changed = 0;
+    for key in targets {
+        if world.player_vitals(key).is_some_and(|vitals| vitals.game_mode != mode) {
+            world.set_player_game_mode(key, mode);
+            changed += 1;
+        }
+    }
+    if changed == 0 { "No players changed game mode".into() }
+    else { format!("Set game mode to {} for {changed} player(s)", mode.name()) }
 }
 
 fn is_stop_command(command: &str) -> bool {
@@ -9105,6 +9152,40 @@ mod dispatch_player_command_tests {
                 .as_deref(), Some("You do not have permission to use this command"));
         }
         assert!(run_command(&state, "getstate").starts_with("Usage:"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gamemode_targets_sender_or_selected_players_and_emits_mode_packets() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            for (key, name, uuid, x) in [(1, "Gamemaster", [0x11; 16], 0.0), (2, "Alice", [0x22; 16], 3.0)] {
+                world.register_player_name(key, name);
+                world.player_uuids.insert(key, uuid);
+                world.set_player_pos(key, (x, 64.0, 0.0));
+                world.join_inventory(key);
+                world.join_vitals(key);
+                world.register_broadcast_listener(key);
+            }
+        }
+        let source = CommandSource::Player { uuid: [0x11; 16], name: "Gamemaster" };
+        assert!(dispatch_command(&state, source, "gamemode creative").unwrap().contains("1 player"));
+        {
+            let mut world = state.world.lock().unwrap();
+            assert_eq!(world.player_vitals(1).unwrap().game_mode, crate::vitals::GameMode::Creative);
+            assert_eq!(world.player_vitals(2).unwrap().game_mode, crate::vitals::GameMode::Survival);
+            let own = world.take_broadcast(1);
+            assert!(own.iter().any(|(id, payload)| *id == CB_GAME_EVENT && payload == &crate::worldclock::encode_game_event(3, 1.0)));
+            assert!(own.iter().any(|(id, _)| *id == crate::game_packets_data::CB_PLAYER_ABILITIES));
+            assert!(world.take_broadcast(2).iter().any(|(id, payload)|
+                *id == crate::game_packets_data::CB_PLAYER_INFO_UPDATE && payload.first() == Some(&4)));
+        }
+        assert!(dispatch_command(&state, source, "gamemode spectator Alice").unwrap().contains("1 player"));
+        assert_eq!(state.world.lock().unwrap().player_vitals(2).unwrap().game_mode, crate::vitals::GameMode::Spectator);
+        assert_eq!(run_command(&state, "gamemode survival"), "No matching player");
+        assert!(run_command(&state, "gamemode survival @a").contains("2 player"));
+        assert!(dispatch_command(&state, CommandSource::Player { uuid: [0x22; 16], name: "Alice" }, "gamemode creative").unwrap().contains("permission"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -10277,7 +10358,7 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 Err(error) => error,
             }
         }
-        "hurt" | "hurtat" | "heal" | "xp" | "gamemode" | "defaultgamemode" | "vitals" | "respawn" | "kill"
+        "hurt" | "hurtat" | "heal" | "xp" | "defaultgamemode" | "vitals" | "respawn" | "kill"
         | "mobs" | "mobhurt" | "spawnmob" | "ignite" | "mobpos" | "feed"
         | "shoot" | "arrows"
         | "debug"
@@ -11315,19 +11396,6 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                         let ok = w.respawn_player(*k);
                         let v = w.player_vitals(*k).unwrap_or_default();
                         lines.push(format!("respawn {ok} -> health {:.1}", v.health));
-                    }
-                }
-                "gamemode" => {
-                    // `GameModeCommand`: accepts a numeric id or a name.
-                    let Some(mode) = parts
-                        .get(1)
-                        .and_then(|s| crate::vitals::GameMode::from_property(s))
-                    else {
-                        return "Usage: gamemode <survival|creative|adventure|spectator>".into();
-                    };
-                    for k in &keys {
-                        w.set_player_game_mode(*k, mode);
-                        lines.push(format!("gamemode {}", mode.name()));
                     }
                 }
                 "defaultgamemode" => {
@@ -13485,21 +13553,25 @@ mod r07_chunk_generation_tests {
         );
     }
 
-    /// R03.1: `/gamemode` accepts a name (vanilla `GameType.byName`) as well as an id,
-    /// and refuses junk.
+    /// The command grammar uses named modes and an explicit target for console.
     #[test]
     fn e291_gamemode_accepts_names_and_rejects_junk() {
         let state = isolated_state();
         let key = 1u64;
-        state.world.lock().unwrap().join_inventory(key);
+        {
+            let mut world = state.world.lock().unwrap();
+            world.join_inventory(key);
+            world.join_vitals(key);
+            world.register_player_name(key, "Target");
+        }
 
         for (arg, expected) in [
             ("creative", crate::vitals::GameMode::Creative),
             ("adventure", crate::vitals::GameMode::Adventure),
-            ("3", crate::vitals::GameMode::Spectator),
+            ("spectator", crate::vitals::GameMode::Spectator),
             ("survival", crate::vitals::GameMode::Survival),
         ] {
-            let reply = run_command(&state, &format!("gamemode {arg}"));
+            let reply = run_command(&state, &format!("gamemode {arg} Target"));
             assert!(
                 reply.contains(expected.name()),
                 "gamemode {arg}: reply was {reply:?}"

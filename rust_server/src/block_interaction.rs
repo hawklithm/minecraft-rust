@@ -6371,10 +6371,23 @@ impl BlockWorld {
         self.join_vitals(key).give_experience_points(points);
     }
 
-    /// so
-/// far (no respawn/teleport side effects; those belong to M1-2).
+    /// Update the authoritative mode and publish the corresponding client state.
     pub fn set_player_game_mode(&mut self, key: u64, mode: crate::vitals::GameMode) {
+        if self.player_vitals(key).is_some_and(|v| v.game_mode == mode) { return; }
         self.join_vitals(key).set_game_mode(mode);
+        self.send_to(key, crate::game_packets_data::CB_GAME_EVENT,
+            crate::worldclock::encode_game_event(3, mode.id() as f32));
+        if let Some(vitals) = self.player_vitals(key) {
+            self.send_to(key, crate::game_packets_data::CB_PLAYER_ABILITIES,
+                crate::vitals::encode_player_abilities(&vitals));
+        }
+        if let Some(uuid) = self.player_uuids.get(&key).copied() {
+            let mut update = vec![1 << 2]; // UPDATE_GAME_MODE
+            crate::protocol::write_varint(&mut update, 1);
+            update.extend_from_slice(&uuid);
+            crate::protocol::write_varint(&mut update, mode.id() as u32);
+            self.broadcast(crate::game_packets_data::CB_PLAYER_INFO_UPDATE, update);
+        }
     }
 
     pub fn save_player_state(&mut self, key: u64) -> Result<(), String> {

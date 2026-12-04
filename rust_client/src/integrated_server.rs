@@ -447,6 +447,48 @@ mod tests {
     }
 
     #[test]
+    fn local_gamemode_command_updates_client_and_survives_cold_reopen() {
+        let world = TestWorld::new();
+        let mut settings = config(&world);
+        settings.world_preset = rust_server::WorldPreset::Flat;
+        settings.allow_commands = true;
+        let mut server = IntegratedServerController::start(settings.clone()).unwrap();
+        wait_ready(&mut server);
+        let stream = server.take_host_stream().expect("host socket");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (initial, live) = crate::client::LiveClient::connect_local(stream, "ModeOwner").await;
+            assert_eq!(initial.game_mode, Some(crate::client::GameMode::Survival));
+            let mut live = live.expect("host joined");
+            let (id, payload) = crate::chat::encode_submission("/gamemode creative", 0, 0).unwrap();
+            live.send_game_packet(id, &payload).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let (mut mode, mut abilities) = (false, false);
+                while !(mode && abilities) {
+                    for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        match event {
+                            crate::client::GameEvent::GameModeChanged(crate::client::GameMode::Creative) => mode = true,
+                            crate::client::GameEvent::PlayerAbilities(value) if value.instant_build() && value.may_fly() => abilities = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }).await.expect("mode and abilities updates");
+        });
+        wait_stopped(&mut server).expect("save mode");
+
+        let mut reopened = IntegratedServerController::start(settings).unwrap();
+        wait_ready(&mut reopened);
+        let stream = reopened.take_host_stream().expect("reopened host socket");
+        runtime.block_on(async {
+            let (result, live) = crate::client::LiveClient::connect_local(stream, "ModeOwner").await;
+            assert_eq!(result.game_mode, Some(crate::client::GameMode::Creative));
+            drop(live.expect("reopened host joined"));
+        });
+        wait_stopped(&mut reopened).expect("save reopened world");
+    }
+
+    #[test]
     fn normal_live_client_admission_saves_uuid_player_and_reopens_world() {
         use md5::Digest;
 
