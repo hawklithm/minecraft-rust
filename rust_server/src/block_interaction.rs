@@ -1376,6 +1376,10 @@ pub struct BlockWorld {
     pub loom_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 3]>,
     /// `LoomMenu.selectablePatterns` and `selectedBannerPatternIndex`.
     pub loom_patterns: std::collections::BTreeMap<u64, (Vec<String>, i32)>,
+    /// `BeaconMenu` payment slot (a single item).
+    pub beacon_sessions: std::collections::BTreeMap<u64, crate::inventory::Stack>,
+    /// `BeaconBlockEntity` `primary_effect`/`secondary_effect` per beacon block.
+    pub beacon_effects: std::collections::BTreeMap<Pos, (Option<String>, Option<String>)>,
     /// Last offers computed for this player's open enchantment menu.
     pub enchanting_offers: std::collections::BTreeMap<u64, EnchantingOffers>,
     /// `Player.enchantmentSeed` (`XpSeed`), retained while no menu is open.
@@ -1786,6 +1790,8 @@ impl BlockWorld {
             smithing_sessions: std::collections::BTreeMap::new(),
             loom_sessions: std::collections::BTreeMap::new(),
             loom_patterns: std::collections::BTreeMap::new(),
+            beacon_sessions: std::collections::BTreeMap::new(),
+            beacon_effects: std::collections::BTreeMap::new(),
             enchanting_offers: std::collections::BTreeMap::new(),
             enchantment_seeds: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
@@ -2317,6 +2323,7 @@ impl BlockWorld {
         self.smithing_sessions.remove(&key);
         self.loom_sessions.remove(&key);
         self.loom_patterns.remove(&key);
+        self.beacon_sessions.remove(&key);
         self.selected_trades.remove(&key);
         self.trading_with.remove(&key);
         self.pending_damage.retain(|damage| damage.victim != key);
@@ -3689,6 +3696,10 @@ impl BlockWorld {
     }
 
     fn tick_all_active_effects(&mut self) {
+        // `BeaconBlockEntity.tick` re-applies its effects every 20 ticks; the
+        // beacon runs before the per-entity effect timers so a refreshed
+        // duration is not immediately decremented in the same step.
+        if self.clock.game_time % 20 == 0 { self.tick_beacon_effects(); }
         let player_keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
         let mut effect_ticks = Vec::new();
         for key in player_keys {
@@ -5027,6 +5038,164 @@ impl BlockWorld {
             prediction_ok,
             stale_state,
         })
+    }
+
+    /// `BeaconBlockEntity.updateBase` at a beacon position, using the loaded
+    /// world blocks (an unloaded position cannot certify a base layer).
+    pub fn beacon_levels_at(&self, pos: Pos) -> i32 {
+        let min_y = self.min_y();
+        crate::beacon::beacon_levels(pos, min_y, |query| {
+            self.block(query).map(block_name_of)
+        })
+    }
+
+    /// Apply one click to the open `BeaconMenu` (single payment slot).
+    pub fn click_beacon(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let (container_id, state_id) = {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::Beacon { return None; }
+            (menu.container_id, menu.state_id)
+        };
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::BEACON_SLOTS as i16 + 36,
+            kind: Some(crate::containers::MenuKind::Beacon),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let (updates, carried, dropped, applied) = {
+            let menu = self.menus.get_mut(&key)?;
+            let inv = self.inventories.entry(key).or_default();
+            let payment = self.beacon_sessions.entry(key)
+                .or_insert(crate::inventory::Stack::EMPTY);
+            let mut drag = std::mem::take(&mut menu.quick_craft);
+            let mut view = BeaconMenuView { payment, inv };
+            let effect = crate::containers::apply_click_with_drag(
+                &mut view, &mut menu.carried, &mut drag, click);
+            menu.quick_craft = drag;
+            let changed = effect.changed;
+            let inv = self.inventories.get(&key).expect("inventory entry");
+            let payment = self.beacon_sessions.get(&key).cloned()
+                .unwrap_or(crate::inventory::Stack::EMPTY);
+            let updates: Vec<(i16, crate::inventory::Stack)> = changed.iter()
+                .map(|&slot| (slot, crate::containers::read_menu_slot(
+                    crate::containers::MenuKind::Beacon,
+                    std::slice::from_ref(&payment),
+                    inv,
+                    slot,
+                )))
+                .collect();
+            let applied = !changed.is_empty() || !effect.dropped.is_empty();
+            if applied {
+                if let Some(inv) = self.inventories.get_mut(&key) { inv.dirty = true; }
+            }
+            (updates, menu.carried.clone(), effect.dropped, applied)
+        };
+        self.spawn_menu_drops(key, &dropped);
+        let state = if applied {
+            match self.menus.get_mut(&key) {
+                Some(menu) => { menu.state_id = (menu.state_id + 1) & 0x7fff; menu.state_id }
+                None => state_id,
+            }
+        } else { state_id };
+        let prediction_ok = crate::containers::prediction_matches_with_context(
+            &click.changed_hashed,
+            &click.carried_hashed,
+            &updates,
+            &carried,
+            self.component_context.as_ref(),
+        );
+        Some(PlayerMenuOutcome {
+            state_id: state,
+            updates,
+            carried,
+            dropped,
+            awarded_recipes: Vec::new(),
+            applied,
+            prediction_ok,
+            stale_state,
+        })
+    }
+
+    /// `BeaconMenu.updateEffects`: validate and store the two effects on the
+    /// beacon block, consuming one payment item.
+    pub fn beacon_apply_effects(
+        &mut self,
+        key: u64,
+        primary: Option<&str>,
+        secondary: Option<&str>,
+    ) -> bool {
+        let Some(menu) = self.menus.get(&key) else { return false };
+        if menu.kind != crate::containers::MenuKind::Beacon { return false; }
+        let pos = menu.pos;
+        let payment = self.beacon_sessions.get(&key).cloned()
+            .unwrap_or(crate::inventory::Stack::EMPTY);
+        if payment.is_empty() { return false; }
+        let levels = self.beacon_levels_at(pos);
+        if !crate::beacon::validate_effects(primary, secondary, levels) { return false; }
+        self.beacon_sessions.insert(key, crate::inventory::Stack::EMPTY);
+        self.beacon_effects.insert(pos, (
+            primary.map(str::to_string), secondary.map(str::to_string)));
+        true
+    }
+
+    /// `BeaconBlockEntity.applyEffects` for every player inside the beacon
+    /// range; runs from the world tick.
+    pub(crate) fn tick_beacon_effects(&mut self) {
+        if self.beacon_effects.is_empty() { return; }
+        let entries: Vec<(Pos, (Option<String>, Option<String>))> =
+            self.beacon_effects.iter().map(|(pos, effects)| (*pos, effects.clone())).collect();
+        for (pos, (primary, secondary)) in entries {
+            let levels = self.beacon_levels_at(pos);
+            let Some((duration, amplifier, extra)) = crate::beacon::effect_application(
+                levels, primary.as_deref(), secondary.as_deref()) else { continue };
+            let Some(primary_name) = primary.clone() else { continue };
+            let Some(primary_id) = crate::mob_effects::MOB_EFFECTS
+                .id_of(&primary_name).map(|id| id as u32) else { continue };
+            let range = f64::from(levels * 10 + 10);
+            let center = (f64::from(pos.0) + 0.5, f64::from(pos.1) + 0.5, f64::from(pos.2) + 0.5);
+            let targets: Vec<u64> = self.players.iter()
+                .filter(|(_, player)| {
+                    let dx = player.0 - center.0;
+                    let dz = player.2 - center.2;
+                    dx * dx + dz * dz <= range * range
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            let mut effects: Vec<(u32, i32)> = vec![(primary_id, amplifier)];
+            for (name, amp) in extra {
+                if let Some(id) = crate::mob_effects::MOB_EFFECTS.id_of(&name) {
+                    effects.push((id as u32, amp));
+                }
+            }
+            for key in targets {
+                for (effect_id, amp) in &effects {
+                    let changed = self.player_active_effects.entry(key).or_default().apply(
+                        crate::mob_effects::ActiveEffect {
+                            id: *effect_id,
+                            details: component_core::EffectDetails {
+                                amplifier: *amp, duration, ambient: true, particles: true,
+                                icon: true, hidden: None,
+                            },
+                        },
+                    );
+                    if changed {
+                        if let Some(&entity_id) = self.player_entity_ids.get(&key) {
+                            let current = self.player_active_effects.get(&key)
+                                .and_then(|effects| effects.get(*effect_id)).cloned();
+                            self.publish_effect_change(entity_id, *effect_id, current.as_ref());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// `SmithingMenu` data slot 0 (`hasRecipeError`).
@@ -8287,6 +8456,9 @@ impl BlockWorld {
             // `LoomMenu` owns a fresh three-slot input container.
             self.loom_sessions.insert(key, [crate::inventory::Stack::EMPTY; 3]);
             self.loom_patterns.insert(key, (Vec::new(), -1));
+        } else if kind == crate::containers::MenuKind::Beacon {
+            // `BeaconMenu` owns a single payment slot.
+            self.beacon_sessions.insert(key, crate::inventory::Stack::EMPTY);
         } else if kind.is_furnace() {
             // R04.2c: the BE belongs to the (dimension, BlockPos), and its
             // stove kind comes from the block at that position. Opening a
@@ -8464,6 +8636,9 @@ impl BlockWorld {
                 .unwrap_or([crate::inventory::Stack::EMPTY; 3]);
             let result = BlockWorld::loom_result_of(&inputs);
             vec![inputs[0].clone(), inputs[1].clone(), inputs[2].clone(), result]
+        } else if kind == crate::containers::MenuKind::Beacon {
+            vec![self.beacon_sessions.get(&key).cloned()
+                .unwrap_or(crate::inventory::Stack::EMPTY)]
         } else {
             self.block_entities.slots_of(pos).unwrap_or_default()
         };
@@ -8513,6 +8688,7 @@ impl BlockWorld {
             || kind == crate::containers::MenuKind::Grindstone
             || kind == crate::containers::MenuKind::Smithing
             || kind == crate::containers::MenuKind::Loom
+            || kind == crate::containers::MenuKind::Beacon
         {
             // The grid, stonecutter ingredient, and anvil inputs belong to this player only;
             // so no other connection can change them behind this one's back.
@@ -9050,6 +9226,11 @@ impl BlockWorld {
                 .unwrap_or([crate::inventory::Stack::EMPTY; 3]);
             for stack in slots { self.return_menu_stack(key, &stack, at); }
             self.loom_patterns.remove(&key);
+        }
+        if menu.kind == crate::containers::MenuKind::Beacon {
+            if let Some(stack) = self.beacon_sessions.remove(&key) {
+                self.return_menu_stack(key, &stack, at);
+            }
         }
         if menu.kind == crate::containers::MenuKind::Merchant {
             if let Some(slots)=self.merchant_slots.remove(&key){
@@ -28766,6 +28947,79 @@ mod player_shift_input_tests {
     }
 
     #[test]
+    fn beacon_counts_base_layers_and_applies_the_selected_effects() {
+        let mut world = BlockWorld::new(5180);
+        for chunk in [(0, 0)] { world.get_or_generate(chunk.0, chunk.1); }
+        let key = 540;
+        let pos = (0, 70, 0);
+        world.set_block(pos, crate::worldgen::block_id("beacon").unwrap());
+        // A one-layer iron base: y=69, x/z in -1..=1.
+        let iron = crate::worldgen::block_id("iron_block").unwrap();
+        for x in -1..=1 { for z in -1..=1 { world.set_block((x, 69, z), iron); } }
+        assert_eq!(world.beacon_levels_at(pos), 1, "a full 3x3 layer is level 1");
+
+        let emerald = crate::inventory::Stack::of(ect_item("emerald"), 1);
+        world.open_container(key, pos, crate::containers::MenuKind::Beacon);
+        // Hotbar 0 maps to menu slot 28 in `BeaconMenu`.
+        world.join_inventory(key).set_slot(0, emerald.clone());
+        let click = ect_click(&world, key, 28, crate::containers::INPUT_PICKUP);
+        world.click_beacon(key, &click).expect("pick hotbar");
+        let click = ect_click(&world, key, crate::containers::BEACON_PAYMENT_SLOT,
+            crate::containers::INPUT_PICKUP);
+        world.click_beacon(key, &click).expect("place payment");
+        assert_eq!(world.beacon_sessions[&key], emerald);
+
+        // Level 1 only allows speed/haste.
+        assert!(!world.beacon_apply_effects(key, Some("strength"), None));
+        assert!(world.beacon_apply_effects(key, Some("speed"), None));
+        assert_eq!(world.beacon_effects[&pos], (Some("speed".to_string()), None));
+        assert_eq!(world.beacon_sessions[&key], crate::inventory::Stack::EMPTY,
+            "the payment item is consumed");
+
+        // The world tick applies the effect to players in range.
+        world.players.insert(key, (0.5, 70.5, 0.5));
+        world.player_entity_ids.insert(key, 900);
+        world.clock.game_time = 20;
+        world.tick_all_active_effects();
+        let speed = crate::mob_effects::MOB_EFFECTS.id_of("speed").unwrap() as u32;
+        let effect = world.player_active_effects.get(&key)
+            .and_then(|effects| effects.get(speed)).cloned()
+            .expect("speed applied by the beacon");
+        assert_eq!(effect.details.amplifier, 0);
+        // Native order is block entities then entities, so the same step that
+        // refreshes the duration also decrements it once.
+        assert_eq!(effect.details.duration, (9 + 2) * 20 - 1, "level 1 duration");
+        assert!(effect.details.ambient && effect.details.particles);
+    }
+
+    #[test]
+    fn beacon_rejects_a_secondary_below_level_four_and_decodes_the_packet() {
+        let mut world = BlockWorld::new(5181);
+        let key = 541;
+        let pos = (0, 70, 0);
+        world.set_block(pos, crate::worldgen::block_id("beacon").unwrap());
+        let iron = crate::worldgen::block_id("iron_block").unwrap();
+        for x in -3..=3 { for z in -3..=3 { world.set_block((x, 67, z), iron); } }
+        for x in -2..=2 { for z in -2..=2 { world.set_block((x, 68, z), iron); } }
+        for x in -1..=1 { for z in -1..=1 { world.set_block((x, 69, z), iron); } }
+        assert_eq!(world.beacon_levels_at(pos), 3);
+        world.open_container(key, pos, crate::containers::MenuKind::Beacon);
+        world.beacon_sessions.insert(key, crate::inventory::Stack::of(ect_item("diamond"), 1));
+        assert!(!world.beacon_apply_effects(key, Some("strength"), Some("strength")),
+            "a secondary effect needs level 4");
+        assert!(world.beacon_apply_effects(key, Some("strength"), None));
+
+        // `Optional<Holder<MobEffect>>` = presence byte + registry varint.
+        assert_eq!(crate::beacon::decode_set_beacon(&[0, 0]), Some((None, None)));
+        assert_eq!(crate::beacon::decode_set_beacon(&[1, 1, 0]), Some((Some(1), None)));
+        assert_eq!(crate::beacon::decode_set_beacon(&[1, 1, 1, 4]),
+            Some((Some(1), Some(4))));
+        assert_eq!(crate::beacon::decode_set_beacon(&[1]), None, "truncated");
+        assert_eq!(crate::beacon::decode_set_beacon(&[2, 0]), None, "bad presence byte");
+        assert_eq!(crate::beacon::decode_set_beacon(&[0, 0, 0]), None, "trailing bytes");
+    }
+
+    #[test]
     fn loom_applies_a_selected_pattern_and_consumes_banner_and_dye() {
         let mut world = BlockWorld::new(5170);
         let key = 530;
@@ -29963,7 +30217,82 @@ struct StonecutterMenuView<'a> {
     inv: &'a mut crate::inventory::PlayerInventory,
 }
 
-/// `SmithingMenu`: TEMPLATE(0), BASE(1), ADDITION(2), RESULT(3) then 36 slots.
+/// `BeaconMenu`: a single payment slot then the 36 player slots.
+struct BeaconMenuView<'a> {
+    payment: &'a mut crate::inventory::Stack,
+    inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+impl BeaconMenuView<'_> {
+    fn inventory_slot(menu_slot: i16) -> Option<usize> {
+        match menu_slot {
+            1..=27 => Some((menu_slot + 8) as usize),
+            28..=36 => Some((menu_slot - 28) as usize),
+            _ => None,
+        }
+    }
+
+    fn menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+        match inv_slot {
+            9..=35 => Some(inv_slot as i16 - 8),
+            0..=8 => Some(inv_slot as i16 + 28),
+            _ => None,
+        }
+    }
+}
+
+impl crate::containers::SlotAccess for BeaconMenuView<'_> {
+    fn slot_count(&self) -> i16 { crate::containers::BEACON_SLOTS as i16 + 36 }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        if menu_slot == crate::containers::BEACON_PAYMENT_SLOT {
+            return self.payment.clone();
+        }
+        Self::inventory_slot(menu_slot)
+            .map(|i| self.inv.slot(i))
+            .unwrap_or(crate::inventory::Stack::EMPTY)
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        if menu_slot == crate::containers::BEACON_PAYMENT_SLOT {
+            self.payment.clone_from(&stack);
+            return;
+        }
+        if let Some(i) = Self::inventory_slot(menu_slot) {
+            self.inv.set_slot(i, stack);
+        }
+    }
+
+    fn max_stack_size(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> u32 {
+        // `PaymentSlot.getMaxStackSize()` = 1.
+        if menu_slot == crate::containers::BEACON_PAYMENT_SLOT { 1 } else { stack.max_stack_size() }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() { return false; }
+        if menu_slot != crate::containers::BEACON_PAYMENT_SLOT { return true; }
+        let Some(name) = stack.item
+            .and_then(|id| crate::items::item_registry().name_of(id as usize)) else { return false };
+        crate::beacon::BEACON_PAYMENT_ITEMS.contains(&name)
+    }
+
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let player = 1..self.slot_count();
+        match from {
+            crate::containers::BEACON_PAYMENT_SLOT => player.collect(),
+            1..=36 => vec![crate::containers::BEACON_PAYMENT_SLOT],
+            _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> { Self::menu_slot_of_inventory(inv_slot) }
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack { self.inv.slot(inv_slot) }
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
+    }
+}
+
+/// `LoomMenu`: banner/dye/pattern and a derived banner result.
 struct LoomMenuView<'a> {
     inputs: &'a mut [crate::inventory::Stack; 3],
     result: crate::inventory::Stack,

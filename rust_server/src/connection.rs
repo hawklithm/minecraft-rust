@@ -3730,6 +3730,9 @@ async fn configuration_stage(
                         if kind == crate::containers::MenuKind::Loom {
                             sync_loom_data(conn, &state, player_key).await;
                         }
+                        if kind == crate::containers::MenuKind::Beacon {
+                            sync_beacon_data(conn, &state, player_key).await;
+                        }
                     } else {
                         // 原生空手右击床：`AbstractBedBlock#useWithoutItem` 进入
                         // 睡眠（`ServerPlayer#startSleepInBed`）而非放置。床状态
@@ -4793,6 +4796,33 @@ async fn configuration_stage(
                 );
                 let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
             }
+            // `ServerboundSetBeaconPacket`: the open `BeaconMenu` validates the
+            // two effects against the beacon level and consumes the payment.
+            Ok(Ok(Some((SB_SET_BEACON, payload)))) if game_entered => {
+                let Some((primary, secondary)) = crate::beacon::decode_set_beacon(&payload) else {
+                    continue;
+                };
+                let name_of = |registry_id: u32| {
+                    let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.component_context
+                        .name_by_registry("minecraft:mob_effect", registry_id)
+                        .map(|name| name.strip_prefix("minecraft:").unwrap_or(name).to_string())
+                        .or_else(|| crate::mob_effects::MOB_EFFECTS.by_id(registry_id as usize)
+                            .map(|effect| effect.path.to_string()))
+                };
+                let primary_name = primary.and_then(name_of);
+                let secondary_name = secondary.and_then(name_of);
+                let applied = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.beacon_apply_effects(
+                        player_key, primary_name.as_deref(), secondary_name.as_deref())
+                };
+                if applied {
+                    sync_menu(conn, &state, player_key).await;
+                    sync_inventory(conn, &state, player_key).await;
+                    sync_beacon_data(conn, &state, player_key).await;
+                }
+            }
             // E67: serverbound `container_click` (SB 18 in 26.3).
             Ok(Ok(Some((SB_CONTAINER_CLICK, payload)))) if game_entered => {
                 if let Some(click) = crate::containers::decode_click(&payload) {
@@ -5020,6 +5050,46 @@ async fn configuration_stage(
 
                     // `EnchantmentMenu`: item/lapis slots plus the three
                     // derived offers (`enchantment` MenuType 13).
+                    let beacon_menu = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.open_menu(player_key)
+                            .filter(|m| m.kind == crate::containers::MenuKind::Beacon)
+                            .map(|m| m.container_id)
+                    };
+                    if let Some(container_id) = beacon_menu {
+                        let outcome = {
+                            let mut world =
+                                state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.click_beacon(player_key, &click)
+                        };
+                        let Some(outcome) = outcome else {
+                            continue;
+                        };
+                        for (slot, stack) in &outcome.updates {
+                            let payload = crate::inventory::encode_set_slot(
+                                container_id,
+                                outcome.state_id,
+                                *slot as i32,
+                                stack,
+                            );
+                            let _ =
+                                conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                        }
+                        if outcome.applied || outcome.needs_full_resync() {
+                            {
+                                let mut world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(inv) = world.inventories.get_mut(&player_key) {
+                                    inv.dirty = true;
+                                }
+                            }
+                            sync_menu(conn, &state, player_key).await;
+                            sync_inventory(conn, &state, player_key).await;
+                        }
+                        sync_beacon_data(conn, &state, player_key).await;
+                        continue;
+                    }
+
                     let loom_menu = {
                         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         world.open_menu(player_key)
@@ -8662,6 +8732,39 @@ async fn sync_loom_data(conn: &mut GameConnection, state: &Arc<ServerState>, pla
             menu.container_id, 0, selected as i16 as u16)
     };
     let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
+}
+
+/// `BeaconMenu.addDataSlots`: levels, then the encoded primary/secondary effect
+/// ids (`BeaconMenu.encodeEffect` = registry id + 1, `0` = none).
+async fn sync_beacon_data(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
+    let payloads = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(menu) = world.open_menu(player_key) else {
+            return;
+        };
+        if menu.kind != crate::containers::MenuKind::Beacon {
+            return;
+        }
+        let levels = world.beacon_levels_at(menu.pos);
+        let effects = world.beacon_effects.get(&menu.pos).cloned().unwrap_or_default();
+        let context = world.component_context.clone();
+        let registry_id = |name: Option<&str>| name.and_then(|name| {
+            context.id_by_registry("minecraft:mob_effect", &format!("minecraft:{name}"))
+        }).or_else(|| {
+            // Worlds without a registry snapshot keep the static effect order.
+            name.and_then(|name| crate::mob_effects::MOB_EFFECTS.id_of(name).map(|id| id as u32))
+        });
+        let primary = crate::beacon::encode_effect(registry_id(effects.0.as_deref()));
+        let secondary = crate::beacon::encode_effect(registry_id(effects.1.as_deref()));
+        [levels.max(0) as u16, primary, secondary].into_iter().enumerate()
+            .map(|(index, value)| {
+                crate::furnace::encode_container_set_data(menu.container_id, index as u16, value)
+            })
+            .collect::<Vec<_>>()
+    };
+    for payload in payloads {
+        let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
+    }
 }
 
 /// R04.4: broadcast the player's four armor slots as CB 104 `set_equipment`

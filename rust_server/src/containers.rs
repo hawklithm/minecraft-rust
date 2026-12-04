@@ -105,6 +105,15 @@ pub const LOOM_BANNER_SLOT: i16 = 0;
 pub const LOOM_DYE_SLOT: i16 = 1;
 pub const LOOM_PATTERN_SLOT: i16 = 2;
 pub const LOOM_RESULT_SLOT: i16 = 3;
+/// `MenuType.BEACON` registry id (9th registration; `anvil` = 8).
+pub const MENU_BEACON: u32 = 9;
+/// `BeaconMenu`: a single payment slot plus the 36 player slots.
+pub const BEACON_SLOTS: usize = 1;
+pub const BEACON_PAYMENT_SLOT: i16 = 0;
+/// `BeaconMenu` data slots: levels, primary effect id, secondary effect id.
+pub const BEACON_DATA_LEVELS: u16 = 0;
+pub const BEACON_DATA_PRIMARY: u16 = 1;
+pub const BEACON_DATA_SECONDARY: u16 = 2;
 /// `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
 pub const FURNACE_SLOTS: usize = 3;
 /// `AbstractFurnaceMenu` data slots (`ContainerData` indices).
@@ -166,6 +175,8 @@ pub enum MenuKind {
     Smithing,
     /// `LoomMenu`: banner/dye/pattern and a derived banner result.
     Loom,
+    /// `BeaconMenu`: a single payment slot.
+    Beacon,
 }
 
 impl MenuKind {
@@ -187,6 +198,7 @@ impl MenuKind {
             MenuKind::Grindstone => GRINDSTONE_SLOTS,
             MenuKind::Smithing => SMITHING_SLOTS,
             MenuKind::Loom => LOOM_SLOTS,
+            MenuKind::Beacon => BEACON_SLOTS,
         }
     }
 
@@ -207,6 +219,7 @@ impl MenuKind {
             MenuKind::Grindstone => MENU_GRINDSTONE,
             MenuKind::Smithing => MENU_SMITHING,
             MenuKind::Loom => MENU_LOOM,
+            MenuKind::Beacon => MENU_BEACON,
         }
     }
 
@@ -227,6 +240,7 @@ impl MenuKind {
             MenuKind::Grindstone => "Repair & Disenchant",
             MenuKind::Smithing => "Upgrade Gear",
             MenuKind::Loom => "Loom",
+            MenuKind::Beacon => "Beacon",
         }
     }
 
@@ -252,6 +266,7 @@ impl MenuKind {
             MenuKind::Grindstone => ContainerKind::Chest,
             MenuKind::Smithing => ContainerKind::Chest,
             MenuKind::Loom => ContainerKind::Chest,
+            MenuKind::Beacon => ContainerKind::Chest,
         }
     }
 
@@ -271,6 +286,7 @@ impl MenuKind {
             "grindstone" => Some(MenuKind::Grindstone),
             "smithing_table" => Some(MenuKind::Smithing),
             "loom" => Some(MenuKind::Loom),
+            "beacon" => Some(MenuKind::Beacon),
             _ => None,
         }
     }
