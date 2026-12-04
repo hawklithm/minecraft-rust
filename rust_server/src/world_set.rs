@@ -335,7 +335,10 @@ impl NetherRuntime {
             &chunk.to_full_chunk_nbt(), chunk.seed, self.profile,
         ).map_err(|error| format!("validate generated Nether chunk ({},{}): {error}", chunk.x, chunk.z))?;
         let key = (chunk.x, chunk.z);
-        if self.chunks.contains_key(&key) { return Ok(false); }
+        // A job may be published without a prior lookup, or another request
+        // may have loaded/persisted the coordinate while it was generating.
+        // Never let the generated copy replace an existing Native chunk.
+        if self.load_chunk(key.0, key.1)?.is_some() { return Ok(false); }
         self.chunks.insert(key, chunk);
         self.dirty_chunks.insert(key);
         self.relight(key, true)?;
@@ -1215,6 +1218,40 @@ mod tests {
         assert_eq!(std::fs::read(&nether_region).unwrap(), nether_before);
         assert!(reopened.legacy_overworld().chunk(0, 0).is_none(),
             "failed Nether load must not publish data into the legacy world");
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn nether_publish_never_overwrites_an_unloaded_saved_chunk() {
+        let root = test_dir("nether_publish_existing");
+        let mut storage = crate::storage::NativeDimensionRegionStorage::new(&root, DimensionKey::TheNether, 42);
+        storage.save_chunk(&nether_chunk(0, 0, crate::worldgen::SAND)).unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(!worlds.publish_nether_chunk_if_missing(nether_chunk(0, 0, crate::worldgen::STONE)).unwrap());
+        assert_eq!(worlds.nether_block((1, 100, 2)), Some(crate::worldgen::SAND));
+        worlds.save_nether_runtime().unwrap();
+        drop(worlds);
+        let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(matches!(cold.request_nether_chunk(0, 0).unwrap(), NetherChunkRequest::Ready));
+        assert_eq!(cold.nether_block((1, 100, 2)), Some(crate::worldgen::SAND));
+        drop(cold);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn nether_publish_rejects_corrupt_saved_region_without_replacement() {
+        let root = test_dir("nether_publish_corrupt");
+        let region = root.join("dimensions/minecraft/the_nether/region/r.0.0.mca");
+        std::fs::create_dir_all(region.parent().unwrap()).unwrap();
+        let original = [0x80, 0x00, 0xff];
+        std::fs::write(&region, original).unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(worlds.publish_nether_chunk_if_missing(nether_chunk(0, 0, crate::worldgen::STONE)).is_err());
+        assert_eq!(worlds.nether_block((1, 100, 2)), None);
+        assert_eq!(std::fs::read(&region).unwrap(), original);
+        drop(worlds);
         remove_test_dir_safely(&root);
     }
 
