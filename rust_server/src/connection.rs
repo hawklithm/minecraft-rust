@@ -309,13 +309,30 @@ fn wear_melee_weapon(world: &mut crate::block_interaction::BlockWorld, attacker:
 }
 
 /// Apply the base piercing push after the target's ordinary damage knockback.
-fn piercing_knockback(velocity: (f64, f64, f64), yaw: f32, resistance: f64, on_ground: bool) -> (f64, f64, f64) {
-    let power = 0.4 * (1.0 - resistance.clamp(0.0, 1.0));
+fn attack_knockback(velocity: (f64, f64, f64), yaw: f32, resistance: f64, on_ground: bool, power: f64) -> (f64, f64, f64) {
+    let power = power * (1.0 - resistance.clamp(0.0, 1.0));
     if power <= 0.0 { return velocity; }
     let radians = f64::from(yaw).to_radians();
     (velocity.0 / 2.0 - radians.sin() * power,
      if on_ground { (velocity.1 / 2.0 + power).min(0.4) } else { velocity.1 },
      velocity.2 / 2.0 + radians.cos() * power)
+}
+
+fn piercing_knockback(velocity: (f64, f64, f64), yaw: f32, resistance: f64, on_ground: bool) -> (f64, f64, f64) {
+    attack_knockback(velocity, yaw, resistance, on_ground, 0.4)
+}
+
+/// Built-in knockback enchantment adds its level before Native halves the result.
+fn weapon_knockback(world: &crate::block_interaction::BlockWorld, stack: &crate::inventory::Stack) -> f64 {
+    let registry = &world.component_context;
+    let id = match registry.entries("minecraft:enchantment") {
+        Some(_) => registry.id_by_registry("minecraft:enchantment", "minecraft:knockback"),
+        None => crate::enchantments::ENCHANTMENTS.id_of("knockback").map(|id| id as u32),
+    };
+    match (id, stack.effective_value(component_core::component_ids::ENCHANTMENTS)) {
+        (Some(id), Some(component_core::Value::Enchantments(levels))) => f64::from(levels.get(&id).copied().unwrap_or(0)) / 2.0,
+        _ => 0.0,
+    }
 }
 
 /// Serverbound STAB: use the held component and the world ray, never a
@@ -357,6 +374,8 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
             crate::enchantments::target_is_smite_sensitive(target_path),
             crate::enchantments::target_is_arthropod(target_path));
         let amount = if using_item { base + bonus } else { crate::damage::total_attack_damage(base, bonus, strength, false) };
+        let enchantment_knockback = world.inventories.get(&attacker)
+            .map(|inventory| weapon_knockback(world, &inventory.held())).unwrap_or(0.0);
         match target {
             crate::piercing::Target::Player(key) => {
                 let Some(&id) = world.player_entity_ids.get(&key) else { continue };
@@ -369,6 +388,7 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
                     let on_ground = world.player_on_ground.get(&key).copied().unwrap_or(true);
                     let velocity = piercing_knockback(outcome.as_ref().and_then(|hit| hit.knockback)
                         .unwrap_or((0.0, 0.0, 0.0)), yaw, resistance, on_ground);
+                    let velocity = attack_knockback(velocity, yaw, resistance, on_ground, enchantment_knockback);
                     if let Some(hit) = outcome.as_mut() {
                         if hit.took_full_damage { hit.knockback = Some(velocity); }
                         else if resistance < 1.0 { world.send_to(key, CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(id as i32, velocity)); }
@@ -392,6 +412,7 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
                         let prior_y = hit.as_ref().filter(|result| result.outcome.took_full_damage)
                             .and_then(|result| result.outcome.knockback).map_or(brain.vel_y, |velocity| velocity.1);
                         let velocity = piercing_knockback((brain.kb_x, prior_y, brain.kb_z), yaw, 0.0, brain.on_ground);
+                        let velocity = attack_knockback(velocity, yaw, 0.0, brain.on_ground, enchantment_knockback);
                         (brain.kb_x, brain.vel_y, brain.kb_z) = velocity;
                         if let Some(result) = hit.as_mut() { result.outcome.knockback = Some(velocity); }
                         if hit.as_ref().is_none_or(|result| !result.outcome.took_full_damage) {
@@ -5569,6 +5590,25 @@ mod piercing_sb_attack_gate_tests {
     }
 
     #[test]
+    fn stab_knockback_uses_current_enchantment_registry_ids() {
+        let mut world = BlockWorld::new(9);
+        let mut frame = Vec::new();
+        crate::protocol::write_string(&mut frame, "minecraft:enchantment");
+        crate::protocol::write_varint(&mut frame, 2);
+        crate::protocol::write_string(&mut frame, "minecraft:knockback"); frame.push(0);
+        crate::protocol::write_string(&mut frame, "minecraft:sharpness"); frame.push(0);
+        let mut registry = component_core::registry_context::RegistryContext::default();
+        registry.observe_registry_data(&frame).unwrap();
+        world.component_context = std::sync::Arc::new(registry);
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(0, 2);
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::ENCHANTMENTS, component_core::Value::Enchantments(levels));
+        let spear = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+        assert_eq!(super::weapon_knockback(&world, &Stack::with_patch(spear, 1, patch)), 1.0);
+    }
+
+    #[test]
     fn stab_extra_knockback_updates_mob_even_when_damage_is_on_cooldown() {
         let mut world = BlockWorld::new(9);
         world.get_or_generate(0, 0);
@@ -5601,6 +5641,20 @@ mod piercing_sb_attack_gate_tests {
         assert_eq!(world.mob_vitals[&id].health, health, "damage cooldown rejects repeated damage");
         let second = world.mob_ai.brains[&id].kb_x;
         assert!(second < first, "piercing still applies its extra push: {second}");
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(crate::enchantments::ENCHANTMENTS.id_of("knockback").unwrap() as u32, 1);
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::ENCHANTMENTS, component_core::Value::Enchantments(levels));
+        patch.set(component_core::component_ids::PIERCING_WEAPON,
+            component_core::Value::PiercingWeapon(component_core::PiercingWeapon {
+                deals_knockback: true, dismounts: false, sound: None, hit_sound: None,
+            }));
+        world.inventories.get_mut(&attacker).unwrap().set_slot(0, Stack::with_patch(spear, 1, patch));
+        world.attack_ticks.insert(attacker, 100);
+        super::perform_stab(&mut world, attacker);
+        let enchanted = world.mob_ai.brains[&id].kb_x;
+        assert!((enchanted - ((second / 2.0 - 0.4) / 2.0 - 0.5)).abs() < 1e-6,
+            "base and enchantment are separate knockbacks: {enchanted}");
         let grounded = super::piercing_knockback((0.0, 0.0, 0.0), 0.0, 0.5, true);
         assert!((grounded.1 - 0.2).abs() < 1e-9 && (grounded.2 - 0.2).abs() < 1e-9);
         assert_eq!(super::piercing_knockback((1.0, 2.0, 3.0), 0.0, 1.0, true), (1.0, 2.0, 3.0));
