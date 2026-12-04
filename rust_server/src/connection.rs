@@ -3727,6 +3727,9 @@ async fn configuration_stage(
                         if kind == crate::containers::MenuKind::Smithing {
                             sync_smithing_data(conn, &state, player_key).await;
                         }
+                        if kind == crate::containers::MenuKind::Loom {
+                            sync_loom_data(conn, &state, player_key).await;
+                        }
                     } else {
                         // 原生空手右击床：`AbstractBedBlock#useWithoutItem` 进入
                         // 睡眠（`ServerPlayer#startSleepInBed`）而非放置。床状态
@@ -5017,6 +5020,46 @@ async fn configuration_stage(
 
                     // `EnchantmentMenu`: item/lapis slots plus the three
                     // derived offers (`enchantment` MenuType 13).
+                    let loom_menu = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.open_menu(player_key)
+                            .filter(|m| m.kind == crate::containers::MenuKind::Loom)
+                            .map(|m| m.container_id)
+                    };
+                    if let Some(container_id) = loom_menu {
+                        let outcome = {
+                            let mut world =
+                                state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.click_loom(player_key, &click)
+                        };
+                        let Some(outcome) = outcome else {
+                            continue;
+                        };
+                        for (slot, stack) in &outcome.updates {
+                            let payload = crate::inventory::encode_set_slot(
+                                container_id,
+                                outcome.state_id,
+                                *slot as i32,
+                                stack,
+                            );
+                            let _ =
+                                conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                        }
+                        if outcome.applied || outcome.needs_full_resync() {
+                            {
+                                let mut world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(inv) = world.inventories.get_mut(&player_key) {
+                                    inv.dirty = true;
+                                }
+                            }
+                            sync_menu(conn, &state, player_key).await;
+                            sync_inventory(conn, &state, player_key).await;
+                        }
+                        sync_loom_data(conn, &state, player_key).await;
+                        continue;
+                    }
+
                     let smithing_menu = {
                         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         world.open_menu(player_key)
@@ -8598,6 +8641,25 @@ async fn sync_smithing_data(conn: &mut GameConnection, state: &Arc<ServerState>,
         }
         let error = world.smithing_has_recipe_error(player_key).unwrap_or(false);
         crate::furnace::encode_container_set_data(menu.container_id, 0, u16::from(error))
+    };
+    let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
+}
+
+/// `LoomMenu.addDataSlot(selectedBannerPatternIndex)` (CB 20 property 0).
+async fn sync_loom_data(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
+    let payload = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(menu) = world.open_menu(player_key) else {
+            return;
+        };
+        if menu.kind != crate::containers::MenuKind::Loom {
+            return;
+        }
+        let selected = world.loom_patterns.get(&player_key)
+            .map(|(_, selected)| *selected)
+            .unwrap_or(-1);
+        crate::furnace::encode_container_set_data(
+            menu.container_id, 0, selected as i16 as u16)
     };
     let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
 }

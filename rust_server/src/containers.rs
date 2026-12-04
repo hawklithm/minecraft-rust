@@ -97,6 +97,14 @@ pub const SMITHING_TEMPLATE_SLOT: i16 = 0;
 pub const SMITHING_BASE_SLOT: i16 = 1;
 pub const SMITHING_ADDITION_SLOT: i16 = 2;
 pub const SMITHING_RESULT_SLOT: i16 = 3;
+/// `MenuType.LOOM` registry id (19th registration; `lectern` = 17).
+pub const MENU_LOOM: u32 = 18;
+/// `LoomMenu`: BANNER(0) + DYE(1) + PATTERN(2) + RESULT(3).
+pub const LOOM_SLOTS: usize = 4;
+pub const LOOM_BANNER_SLOT: i16 = 0;
+pub const LOOM_DYE_SLOT: i16 = 1;
+pub const LOOM_PATTERN_SLOT: i16 = 2;
+pub const LOOM_RESULT_SLOT: i16 = 3;
 /// `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
 pub const FURNACE_SLOTS: usize = 3;
 /// `AbstractFurnaceMenu` data slots (`ContainerData` indices).
@@ -156,6 +164,8 @@ pub enum MenuKind {
     Grindstone,
     /// `SmithingMenu`: template/base/addition and a derived result.
     Smithing,
+    /// `LoomMenu`: banner/dye/pattern and a derived banner result.
+    Loom,
 }
 
 impl MenuKind {
@@ -176,6 +186,7 @@ impl MenuKind {
             MenuKind::Enchanting => ENCHANTING_SLOTS,
             MenuKind::Grindstone => GRINDSTONE_SLOTS,
             MenuKind::Smithing => SMITHING_SLOTS,
+            MenuKind::Loom => LOOM_SLOTS,
         }
     }
 
@@ -195,6 +206,7 @@ impl MenuKind {
             MenuKind::Enchanting => MENU_ENCHANTMENT,
             MenuKind::Grindstone => MENU_GRINDSTONE,
             MenuKind::Smithing => MENU_SMITHING,
+            MenuKind::Loom => MENU_LOOM,
         }
     }
 
@@ -214,6 +226,7 @@ impl MenuKind {
             MenuKind::Enchanting => "Enchant",
             MenuKind::Grindstone => "Repair & Disenchant",
             MenuKind::Smithing => "Upgrade Gear",
+            MenuKind::Loom => "Loom",
         }
     }
 
@@ -238,6 +251,7 @@ impl MenuKind {
             MenuKind::Enchanting => ContainerKind::Chest,
             MenuKind::Grindstone => ContainerKind::Chest,
             MenuKind::Smithing => ContainerKind::Chest,
+            MenuKind::Loom => ContainerKind::Chest,
         }
     }
 
@@ -256,6 +270,7 @@ impl MenuKind {
             "enchanting_table" => Some(MenuKind::Enchanting),
             "grindstone" => Some(MenuKind::Grindstone),
             "smithing_table" => Some(MenuKind::Smithing),
+            "loom" => Some(MenuKind::Loom),
             _ => None,
         }
     }

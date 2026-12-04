@@ -1372,6 +1372,10 @@ pub struct BlockWorld {
     pub grindstone_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
     /// `SmithingMenu.inputSlots`: template/base/addition, private to this player.
     pub smithing_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 3]>,
+    /// `LoomMenu.inputContainer`: banner/dye/pattern, private to this player.
+    pub loom_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 3]>,
+    /// `LoomMenu.selectablePatterns` and `selectedBannerPatternIndex`.
+    pub loom_patterns: std::collections::BTreeMap<u64, (Vec<String>, i32)>,
     /// Last offers computed for this player's open enchantment menu.
     pub enchanting_offers: std::collections::BTreeMap<u64, EnchantingOffers>,
     /// `Player.enchantmentSeed` (`XpSeed`), retained while no menu is open.
@@ -1780,6 +1784,8 @@ impl BlockWorld {
             enchanting_sessions: std::collections::BTreeMap::new(),
             grindstone_sessions: std::collections::BTreeMap::new(),
             smithing_sessions: std::collections::BTreeMap::new(),
+            loom_sessions: std::collections::BTreeMap::new(),
+            loom_patterns: std::collections::BTreeMap::new(),
             enchanting_offers: std::collections::BTreeMap::new(),
             enchantment_seeds: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
@@ -2309,6 +2315,8 @@ impl BlockWorld {
         self.enchantment_seeds.remove(&key);
         self.grindstone_sessions.remove(&key);
         self.smithing_sessions.remove(&key);
+        self.loom_sessions.remove(&key);
+        self.loom_patterns.remove(&key);
         self.selected_trades.remove(&key);
         self.trading_with.remove(&key);
         self.pending_damage.retain(|damage| damage.victim != key);
@@ -4791,19 +4799,8 @@ impl BlockWorld {
             let effect = crate::containers::apply_click_with_drag(
                 &mut view, &mut menu.carried, &mut drag, click);
             menu.quick_craft = drag;
-            let mut changed = effect.changed;
-            if changed.contains(&crate::containers::SMITHING_RESULT_SLOT) {
-                // `SmithingMenu.onTake`: every input shrinks by one.
-                let inputs = self.smithing_sessions.entry(key)
-                    .or_insert([crate::inventory::Stack::EMPTY; 3]);
-                for slot in 0..3 {
-                    if !inputs[slot].is_empty() {
-                        inputs[slot].count = inputs[slot].count.saturating_sub(1);
-                        if inputs[slot].count == 0 { inputs[slot] = crate::inventory::Stack::EMPTY; }
-                        changed.push(slot as i16);
-                    }
-                }
-            }
+            // `SmithingMenu.onTake` consumption already happened in `take_result`.
+            let changed = effect.changed;
             let inv = self.inventories.get(&key).expect("inventory entry");
             let inputs_after = self.smithing_sessions.get(&key).cloned()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 3]);
@@ -4833,6 +4830,177 @@ impl BlockWorld {
                 updates.push((crate::containers::SMITHING_RESULT_SLOT, result_after.clone()));
             } else if let Some(entry) = updates.iter_mut()
                 .find(|(slot, _)| *slot == crate::containers::SMITHING_RESULT_SLOT) {
+                entry.1 = result_after;
+            }
+        }
+        let state = if applied {
+            match self.menus.get_mut(&key) {
+                Some(menu) => { menu.state_id = (menu.state_id + 1) & 0x7fff; menu.state_id }
+                None => state_id,
+            }
+        } else { state_id };
+        let prediction_ok = crate::containers::prediction_matches_with_context(
+            &click.changed_hashed,
+            &click.carried_hashed,
+            &updates,
+            &carried,
+            self.component_context.as_ref(),
+        );
+        Some(PlayerMenuOutcome {
+            state_id: state,
+            updates,
+            carried,
+            dropped,
+            awarded_recipes: Vec::new(),
+            applied,
+            prediction_ok,
+            stale_state,
+        })
+    }
+
+    /// The banner a full banner/dye/pattern triple would produce, ignoring the
+    /// selection (the menu content packet needs a value without mutating).
+    fn loom_result_of(inputs: &[crate::inventory::Stack; 3]) -> crate::inventory::Stack {
+        let data = crate::banner_pattern::BannerPatternData::builtin();
+        let pattern_name = inputs[2].item
+            .and_then(|id| crate::items::item_registry().name_of(id as usize));
+        let Some(pattern) = data.selectable(pattern_name).first().cloned() else {
+            return crate::inventory::Stack::EMPTY;
+        };
+        let color = inputs[1].item
+            .and_then(|id| crate::items::item_registry().name_of(id as usize))
+            .and_then(|name| name.strip_suffix("_dye").map(str::to_string))
+            .filter(|color| crate::banner_pattern::DYE_COLORS.contains(&color.as_str()));
+        match color {
+            Some(color) => crate::banner_pattern::BannerPatternData::with_added_layer(
+                &inputs[0], &pattern, &color).unwrap_or(crate::inventory::Stack::EMPTY),
+            None => crate::inventory::Stack::EMPTY,
+        }
+    }
+
+    /// `LoomMenu.slotsChanged` + `setupResultSlot`: resolve the selectable
+    /// patterns for the current pattern slot, keep the selection when it still
+    /// exists, and build the banner with the selected layer appended. Returns
+    /// the derived result, the candidate list and the selected index.
+    pub fn loom_refresh(&mut self, key: u64) -> (crate::inventory::Stack, Vec<String>, i32) {
+        let data = crate::banner_pattern::BannerPatternData::builtin();
+        let inputs = self.loom_sessions.get(&key).cloned()
+            .unwrap_or([crate::inventory::Stack::EMPTY; 3]);
+        let previous = self.loom_patterns.get(&key).cloned().unwrap_or_default();
+        if inputs[0].is_empty() || inputs[1].is_empty() {
+            self.loom_patterns.insert(key, (Vec::new(), -1));
+            return (crate::inventory::Stack::EMPTY, Vec::new(), -1);
+        }
+        let pattern_name = inputs[2].item
+            .and_then(|id| crate::items::item_registry().name_of(id as usize));
+        let selectable = data.selectable(pattern_name);
+        let mut selected = previous.1;
+        let selected_pattern = if selectable.len() == 1 {
+            selected = 0;
+            selectable.first().cloned()
+        } else if selected < 0 || selected as usize >= previous.0.len() {
+            selected = -1;
+            None
+        } else {
+            let previous_value = previous.0.get(selected as usize).cloned();
+            match previous_value.as_ref()
+                .and_then(|value| selectable.iter().position(|entry| entry == value)) {
+                Some(index) => { selected = index as i32; previous_value }
+                None => { selected = -1; None }
+            }
+        };
+        let result = match selected_pattern {
+            Some(pattern) => {
+                let dye_name = inputs[1].item
+                    .and_then(|id| crate::items::item_registry().name_of(id as usize));
+                let color = dye_name.and_then(|name| name.strip_suffix("_dye"))
+                    .filter(|color| crate::banner_pattern::DYE_COLORS.contains(color));
+                match color {
+                    Some(color) => crate::banner_pattern::BannerPatternData::with_added_layer(
+                        &inputs[0], &pattern, color).unwrap_or(crate::inventory::Stack::EMPTY),
+                    None => crate::inventory::Stack::EMPTY,
+                }
+            }
+            None => crate::inventory::Stack::EMPTY,
+        };
+        if result.is_empty() { selected = -1; }
+        self.loom_patterns.insert(key, (selectable.clone(), selected));
+        (result, selectable, selected)
+    }
+
+    /// `LoomMenu.clickMenuButton`: select one of the current candidates.
+    pub fn loom_select_pattern(&mut self, key: u64, index: i32) -> bool {
+        if !self.menus.get(&key).is_some_and(|menu| menu.kind == crate::containers::MenuKind::Loom) {
+            return false;
+        }
+        let (_, selectable, _) = self.loom_refresh(key);
+        if index < 0 || index as usize >= selectable.len() { return false; }
+        self.loom_patterns.insert(key, (selectable, index));
+        self.loom_refresh(key);
+        true
+    }
+
+    /// Apply one click to the open `LoomMenu`.
+    pub fn click_loom(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let (container_id, state_id) = {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::Loom { return None; }
+            (menu.container_id, menu.state_id)
+        };
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::LOOM_SLOTS as i16 + 36,
+            kind: Some(crate::containers::MenuKind::Loom),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let result_before = self.loom_refresh(key).0;
+        let (updates, carried, dropped, applied) = {
+            let menu = self.menus.get_mut(&key)?;
+            let inv = self.inventories.entry(key).or_default();
+            let inputs = self.loom_sessions.entry(key)
+                .or_insert([crate::inventory::Stack::EMPTY; 3]);
+            let mut drag = std::mem::take(&mut menu.quick_craft);
+            let mut view = LoomMenuView { inputs, result: result_before.clone(), inv };
+            let effect = crate::containers::apply_click_with_drag(
+                &mut view, &mut menu.carried, &mut drag, click);
+            menu.quick_craft = drag;
+            // `onTake` consumption already happened inside `take_result`.
+            let changed = effect.changed;
+            let inv = self.inventories.get(&key).expect("inventory entry");
+            let inputs_after = self.loom_sessions.get(&key).cloned()
+                .unwrap_or([crate::inventory::Stack::EMPTY; 3]);
+            let slots = [inputs_after[0].clone(), inputs_after[1].clone(),
+                inputs_after[2].clone(), crate::inventory::Stack::EMPTY];
+            let updates: Vec<(i16, crate::inventory::Stack)> = changed.iter()
+                .map(|&slot| (slot, crate::containers::read_menu_slot(
+                    crate::containers::MenuKind::Loom,
+                    &slots,
+                    inv,
+                    slot,
+                )))
+                .collect();
+            let applied = !changed.is_empty() || !effect.dropped.is_empty();
+            if applied {
+                if let Some(inv) = self.inventories.get_mut(&key) { inv.dirty = true; }
+            }
+            (updates, menu.carried.clone(), effect.dropped, applied)
+        };
+        self.spawn_menu_drops(key, &dropped);
+        let result_after = self.loom_refresh(key).0;
+        let mut updates = updates;
+        if applied {
+            if !updates.iter().any(|(slot, _)| *slot == crate::containers::LOOM_RESULT_SLOT) {
+                updates.push((crate::containers::LOOM_RESULT_SLOT, result_after.clone()));
+            } else if let Some(entry) = updates.iter_mut()
+                .find(|(slot, _)| *slot == crate::containers::LOOM_RESULT_SLOT) {
                 entry.1 = result_after;
             }
         }
@@ -8115,6 +8283,10 @@ impl BlockWorld {
         } else if kind == crate::containers::MenuKind::Smithing {
             // `SmithingMenu` owns a fresh three-slot input container.
             self.smithing_sessions.insert(key, [crate::inventory::Stack::EMPTY; 3]);
+        } else if kind == crate::containers::MenuKind::Loom {
+            // `LoomMenu` owns a fresh three-slot input container.
+            self.loom_sessions.insert(key, [crate::inventory::Stack::EMPTY; 3]);
+            self.loom_patterns.insert(key, (Vec::new(), -1));
         } else if kind.is_furnace() {
             // R04.2c: the BE belongs to the (dimension, BlockPos), and its
             // stove kind comes from the block at that position. Opening a
@@ -8287,6 +8459,11 @@ impl BlockWorld {
                 .unwrap_or([crate::inventory::Stack::EMPTY; 3]);
             let result = self.smithing_result_preview(&inputs).0;
             vec![inputs[0].clone(), inputs[1].clone(), inputs[2].clone(), result]
+        } else if kind == crate::containers::MenuKind::Loom {
+            let inputs = self.loom_sessions.get(&key).cloned()
+                .unwrap_or([crate::inventory::Stack::EMPTY; 3]);
+            let result = BlockWorld::loom_result_of(&inputs);
+            vec![inputs[0].clone(), inputs[1].clone(), inputs[2].clone(), result]
         } else {
             self.block_entities.slots_of(pos).unwrap_or_default()
         };
@@ -8335,6 +8512,7 @@ impl BlockWorld {
             || kind == crate::containers::MenuKind::Enchanting
             || kind == crate::containers::MenuKind::Grindstone
             || kind == crate::containers::MenuKind::Smithing
+            || kind == crate::containers::MenuKind::Loom
         {
             // The grid, stonecutter ingredient, and anvil inputs belong to this player only;
             // so no other connection can change them behind this one's back.
@@ -8866,6 +9044,12 @@ impl BlockWorld {
             let slots = self.smithing_sessions.remove(&key)
                 .unwrap_or([crate::inventory::Stack::EMPTY; 3]);
             for stack in slots { self.return_menu_stack(key, &stack, at); }
+        }
+        if menu.kind == crate::containers::MenuKind::Loom {
+            let slots = self.loom_sessions.remove(&key)
+                .unwrap_or([crate::inventory::Stack::EMPTY; 3]);
+            for stack in slots { self.return_menu_stack(key, &stack, at); }
+            self.loom_patterns.remove(&key);
         }
         if menu.kind == crate::containers::MenuKind::Merchant {
             if let Some(slots)=self.merchant_slots.remove(&key){
@@ -28582,6 +28766,79 @@ mod player_shift_input_tests {
     }
 
     #[test]
+    fn loom_applies_a_selected_pattern_and_consumes_banner_and_dye() {
+        let mut world = BlockWorld::new(5170);
+        let key = 530;
+        let pos = (0, 64, 0);
+        world.set_block(pos, crate::worldgen::block_id("loom").unwrap());
+        let banner = ect_item("white_banner");
+        let dye = ect_item("red_dye");
+        let pattern_item = ect_item("flower_banner_pattern");
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(banner, 2));
+        world.join_inventory(key).set_slot(1, crate::inventory::Stack::of(dye, 3));
+        world.join_inventory(key).set_slot(2, crate::inventory::Stack::of(pattern_item, 1));
+        world.open_container(key, pos, crate::containers::MenuKind::Loom);
+        // Hotbar 0/1/2 map to menu slots 31/32/33.
+        for (from, to) in [(31, 0), (32, 1), (33, 2)] {
+            let click = ect_click(&world, key, from, crate::containers::INPUT_PICKUP);
+            world.click_loom(key, &click).expect("pick hotbar");
+            let click = ect_click(&world, key, to, crate::containers::INPUT_PICKUP);
+            world.click_loom(key, &click).expect("place input");
+        }
+        let (result, selectable, selected) = world.loom_refresh(key);
+        assert_eq!(selectable, vec!["flower".to_string()],
+            "the flower banner pattern item offers exactly one pattern");
+        assert_eq!(selected, 0, "a single candidate is auto-selected");
+        assert_eq!(crate::banner_pattern::BannerPatternData::banner_layers(&result),
+            vec![("minecraft:flower".to_string(), "red".to_string())]);
+        assert_eq!(result.count, 1, "the result is a single banner");
+
+        // Taking the result consumes one banner and one dye; the pattern stays.
+        let click = ect_click(&world, key, crate::containers::LOOM_RESULT_SLOT,
+            crate::containers::INPUT_PICKUP);
+        let outcome = world.click_loom(key, &click).expect("result click");
+        assert!(outcome.applied);
+        assert_eq!(world.loom_sessions[&key][0].count, 1);
+        assert_eq!(world.loom_sessions[&key][1].count, 2);
+        assert_eq!(world.loom_sessions[&key][2].count, 1, "the pattern item is reusable");
+        assert_eq!(crate::banner_pattern::BannerPatternData::banner_layers(&outcome.carried),
+            vec![("minecraft:flower".to_string(), "red".to_string())]);
+    }
+
+    #[test]
+    fn loom_offers_the_no_item_patterns_and_caps_at_six_layers() {
+        let mut world = BlockWorld::new(5171);
+        let key = 531;
+        let pos = (0, 64, 0);
+        world.set_block(pos, crate::worldgen::block_id("loom").unwrap());
+        let banner = ect_item("white_banner");
+        world.open_container(key, pos, crate::containers::MenuKind::Loom);
+        // No pattern item: the 32 `no_item_required` patterns are offered.
+        world.loom_sessions.insert(key, [
+            crate::inventory::Stack::of(banner, 1),
+            crate::inventory::Stack::of(ect_item("red_dye"), 1),
+            crate::inventory::Stack::EMPTY,
+        ]);
+        let (result, selectable, selected) = world.loom_refresh(key);
+        assert_eq!(selectable.len(), 32);
+        assert_eq!(selected, -1, "32 candidates need an explicit selection");
+        assert!(result.is_empty(), "no pattern is selected yet");
+        assert!(world.loom_select_pattern(key, 0));
+        let (result, _, selected) = world.loom_refresh(key);
+        assert_eq!(selected, 0);
+        assert_eq!(crate::banner_pattern::BannerPatternData::banner_layers(&result).len(), 1);
+
+        // A banner already carrying six layers cannot take another.
+        let mut full = crate::inventory::Stack::of(banner, 1);
+        for _ in 0..6 {
+            full = crate::banner_pattern::BannerPatternData::with_added_layer(
+                &full, "flower", "red").expect("layer below the cap");
+        }
+        assert!(crate::banner_pattern::BannerPatternData::with_added_layer(
+            &full, "flower", "red").is_none(), "the seventh layer is refused");
+    }
+
+    #[test]
     fn smithing_transforms_netherite_and_keeps_the_base_components() {
         let mut world = BlockWorld::new(5160);
         let key = 520;
@@ -29704,6 +29961,121 @@ mod creative_mode_authority_tests {
 struct StonecutterMenuView<'a> {
     rt: &'a mut crate::crafting::StonecutterRuntime,
     inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+/// `SmithingMenu`: TEMPLATE(0), BASE(1), ADDITION(2), RESULT(3) then 36 slots.
+struct LoomMenuView<'a> {
+    inputs: &'a mut [crate::inventory::Stack; 3],
+    result: crate::inventory::Stack,
+    inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+impl LoomMenuView<'_> {
+    fn inventory_slot(menu_slot: i16) -> Option<usize> {
+        match menu_slot {
+            4..=30 => Some((menu_slot + 5) as usize),
+            31..=39 => Some((menu_slot - 31) as usize),
+            _ => None,
+        }
+    }
+
+    fn menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+        match inv_slot {
+            9..=35 => Some(inv_slot as i16 - 5),
+            0..=8 => Some(inv_slot as i16 + 31),
+            _ => None,
+        }
+    }
+}
+
+impl crate::containers::SlotAccess for LoomMenuView<'_> {
+    fn slot_count(&self) -> i16 { crate::containers::LOOM_SLOTS as i16 + 36 }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        match menu_slot {
+            crate::containers::LOOM_BANNER_SLOT => self.inputs[0].clone(),
+            crate::containers::LOOM_DYE_SLOT => self.inputs[1].clone(),
+            crate::containers::LOOM_PATTERN_SLOT => self.inputs[2].clone(),
+            crate::containers::LOOM_RESULT_SLOT => self.result.clone(),
+            _ => Self::inventory_slot(menu_slot)
+                .map(|i| self.inv.slot(i))
+                .unwrap_or(crate::inventory::Stack::EMPTY),
+        }
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        match menu_slot {
+            0..=2 => self.inputs[menu_slot as usize] = stack,
+            // The result is derived; a direct write would create items.
+            crate::containers::LOOM_RESULT_SLOT => {}
+            _ => {
+                if let Some(i) = Self::inventory_slot(menu_slot) {
+                    self.inv.set_slot(i, stack);
+                }
+            }
+        }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() { return false; }
+        let Some(name) = stack.item
+            .and_then(|id| crate::items::item_registry().name_of(id as usize)) else { return false };
+        match menu_slot {
+            // `Slot#mayPlace`: banner / dye / pattern item respectively.
+            crate::containers::LOOM_BANNER_SLOT => name.ends_with("_banner"),
+            crate::containers::LOOM_DYE_SLOT =>
+                crate::banner_pattern::BannerPatternData::builtin().is_dye_item(name),
+            crate::containers::LOOM_PATTERN_SLOT =>
+                crate::banner_pattern::BannerPatternData::builtin().is_pattern_item(name),
+            crate::containers::LOOM_RESULT_SLOT => false,
+            _ => true,
+        }
+    }
+
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        if menu_slot < 0 || menu_slot >= self.slot_count() { return false; }
+        if menu_slot == crate::containers::LOOM_RESULT_SLOT { return !self.result.is_empty(); }
+        true
+    }
+
+    fn is_result_slot(&self, menu_slot: i16) -> bool {
+        menu_slot == crate::containers::LOOM_RESULT_SLOT
+    }
+
+    fn take_result(&mut self, menu_slot: i16, carried: &mut crate::inventory::Stack) -> Vec<i16> {
+        if menu_slot != crate::containers::LOOM_RESULT_SLOT { return Vec::new(); }
+        if self.result.is_empty() { return Vec::new(); }
+        *carried = self.result.clone();
+        // `onTake` consumes one banner and one dye; the pattern item stays.
+        let mut changed = vec![crate::containers::LOOM_RESULT_SLOT];
+        for slot in [0usize, 1] {
+            if !self.inputs[slot].is_empty() {
+                self.inputs[slot].count = self.inputs[slot].count.saturating_sub(1);
+                if self.inputs[slot].count == 0 { self.inputs[slot] = crate::inventory::Stack::EMPTY; }
+                changed.push(slot as i16);
+            }
+        }
+        changed
+    }
+
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let player = 4..self.slot_count();
+        match from {
+            0..=3 => player.collect(),
+            4..=39 => vec![
+                crate::containers::LOOM_BANNER_SLOT,
+                crate::containers::LOOM_DYE_SLOT,
+                crate::containers::LOOM_PATTERN_SLOT,
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> { Self::menu_slot_of_inventory(inv_slot) }
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack { self.inv.slot(inv_slot) }
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
+    }
 }
 
 /// `SmithingMenu`: TEMPLATE(0), BASE(1), ADDITION(2), RESULT(3) then 36 slots.

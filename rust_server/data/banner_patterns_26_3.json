@@ -1,0 +1,99 @@
+{
+ "dyes": [
+  "white_dye",
+  "orange_dye",
+  "magenta_dye",
+  "light_blue_dye",
+  "yellow_dye",
+  "lime_dye",
+  "pink_dye",
+  "gray_dye",
+  "light_gray_dye",
+  "cyan_dye",
+  "purple_dye",
+  "blue_dye",
+  "brown_dye",
+  "green_dye",
+  "red_dye",
+  "black_dye"
+ ],
+ "loom_patterns": [
+  "flower_banner_pattern",
+  "creeper_banner_pattern",
+  "skull_banner_pattern",
+  "mojang_banner_pattern",
+  "globe_banner_pattern",
+  "piglin_banner_pattern",
+  "flow_banner_pattern",
+  "guster_banner_pattern",
+  "field_masoned_banner_pattern",
+  "bordure_indented_banner_pattern"
+ ],
+ "no_item_required": [
+  "square_bottom_left",
+  "square_bottom_right",
+  "square_top_left",
+  "square_top_right",
+  "stripe_bottom",
+  "stripe_top",
+  "stripe_left",
+  "stripe_right",
+  "stripe_center",
+  "stripe_middle",
+  "stripe_downright",
+  "stripe_downleft",
+  "small_stripes",
+  "cross",
+  "straight_cross",
+  "triangle_bottom",
+  "triangle_top",
+  "triangles_bottom",
+  "triangles_top",
+  "diagonal_left",
+  "diagonal_up_right",
+  "diagonal_up_left",
+  "diagonal_right",
+  "circle",
+  "rhombus",
+  "half_vertical",
+  "half_horizontal",
+  "half_vertical_right",
+  "half_horizontal_bottom",
+  "border",
+  "gradient",
+  "gradient_up"
+ ],
+ "pattern_items": {
+  "bordure_indented": [
+   "curly_border"
+  ],
+  "creeper": [
+   "creeper"
+  ],
+  "field_masoned": [
+   "bricks"
+  ],
+  "flow": [
+   "flow"
+  ],
+  "flower": [
+   "flower"
+  ],
+  "globe": [
+   "globe"
+  ],
+  "guster": [
+   "guster"
+  ],
+  "mojang": [
+   "mojang"
+  ],
+  "piglin": [
+   "piglin"
+  ],
+  "skull": [
+   "skull"
+  ]
+ },
+ "source_jar_sha256": "A362163EEC5D1612D520772BC16E5B39C09E3B234FDC045F56BF544284EE8AE6"
+}

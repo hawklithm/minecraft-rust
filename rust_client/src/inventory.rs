@@ -33,6 +33,8 @@ pub const ENCHANTMENT_MENU_TYPE: u32 = 13;
 pub const GRINDSTONE_MENU_TYPE: u32 = 15;
 /// `MenuType.SMITHING` registry id (`shulker_box` = 20).
 pub const SMITHING_MENU_TYPE: u32 = 21;
+/// `MenuType.LOOM` registry id (`lectern` = 17).
+pub const LOOM_MENU_TYPE: u32 = 18;
 /// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
 pub const SLOT_OUTSIDE: i16 = -999;
 /// `ContainerInput` ids.
@@ -244,6 +246,7 @@ impl Window {
             ENCHANTMENT_MENU_TYPE => 2, // Enchantment: item + lapis
             GRINDSTONE_MENU_TYPE => 3, // Grindstone: two inputs + result
             SMITHING_MENU_TYPE => 4, // Smithing: template/base/addition/result
+            LOOM_MENU_TYPE => 4, // Loom: banner/dye/pattern/result
             16 => 5,
             19 => 3,  // Merchant: two inputs + result
             24 => 2,  // Stonecutter: input + selected result
@@ -491,6 +494,7 @@ impl InventoryState {
             ENCHANTMENT_MENU_TYPE => 2 + 36,
             GRINDSTONE_MENU_TYPE => 3 + 36,
             SMITHING_MENU_TYPE => 4 + 36,
+            LOOM_MENU_TYPE => 4 + 36,
             _ => 36,
         };
         self.window = Some(Window {
@@ -961,6 +965,12 @@ impl WindowLayout {
                 add(1, 26.0, 48.0); // base
                 add(2, 44.0, 48.0); // addition
                 add(3, 98.0, 48.0); // result
+            }
+            18 => {
+                add(0, 13.0, 26.0); // banner
+                add(1, 33.0, 26.0); // dye
+                add(2, 23.0, 45.0); // pattern
+                add(3, 143.0, 57.0); // result
             }
             _ => {
                 for slot in 0..container {
