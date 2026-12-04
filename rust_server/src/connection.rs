@@ -3514,7 +3514,22 @@ async fn configuration_stage(
                             w.players.get(&player_key).copied().unwrap_or((0.0, 64.0, 0.0)),
                             sim_player.as_ref().map_or(true, |p| p.on_ground),
                         );
-                        let crit = !on_ground;
+                        // `Player#attack`: `fullStrengthAttack = scale > 0.9f` and
+                        // `criticalAttack = fullStrengthAttack && canCriticalAttack`.
+                        // The previous gate was `!on_ground` alone, which admitted
+                        // partially charged hits and ignored the pose exclusions
+                        // (water, climbing, blindness, passenger, sprinting).
+                        let full_strength =
+                            strength > crate::attack_admission::FULL_STRENGTH_THRESHOLD;
+                        let pose = w.critical_attack_pose(
+                            player_key,
+                            target_path.is_some(),
+                            on_ground,
+                        );
+                        let crit = crate::attack_admission::can_critical_attack(
+                            &pose,
+                            full_strength,
+                        );
                         let amount = crate::damage::total_attack_damage(base, bonus, strength, crit);
                         w.reset_attack_ticks(player_key);
                         let source = crate::damage::DamageSource {
@@ -5265,6 +5280,59 @@ mod piercing_sb_attack_gate_tests {
         let mut payload = Vec::new();
         crate::protocol::write_varint(&mut payload, id);
         payload
+    }
+
+    #[test]
+    fn attack_admission_uses_the_weapon_attack_range_component() {
+        // `Player#getAttackRangeWith(weaponItem)`: a spear carries ATTACK_RANGE
+        // (2.0 / 4.5 / 2.0 / 6.5 / 0.125 / 0.5), so its reach is far shorter
+        // than the default ENTITY_INTERACTION_RANGE (3.0) used by bare hands.
+        let player_key = 0x68;
+        let mut world = BlockWorld::new(9);
+        world.set_player_pos(player_key, (8.0, 62.0, 8.0));
+        let zombie = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap() as u32;
+        let category = crate::entity_types::ENTITY_TYPES
+            .by_id(zombie as usize)
+            .unwrap()
+            .category;
+        world.mobs.insert(
+            902,
+            crate::mob_spawn::Mob {
+                id: 902,
+                entity_type: zombie,
+                category,
+                x: 8.0 + 6.0,
+                y: 62.0,
+                z: 8.0,
+                age: 0,
+            },
+        );
+        // Bare hands: default range 3.0 + buffer 3.0 = 6.0 from the eye; a
+        // target whose AABB starts 5.7 away is admitted.
+        world.join_inventory(player_key).set_slot(0, Stack::of(1, 1));
+        assert!(world.player_within_attack_range(
+            player_key,
+            902,
+            crate::attack_admission::ATTACK_RANGE_BUFFER
+        ));
+
+        // The same distance with an iron spear: max 4.5 + margin 0.125 + buffer
+        // 3.0 = 7.625 from the eye, but the min range is 2.0 - 0.125 - 3.0, so
+        // the far bound still admits; check the component is actually read.
+        let spear = 1450u32;
+        world.inventories.get_mut(&player_key).unwrap().set_slot(0, Stack::of(spear, 1));
+        let range = world.main_hand_attack_range(player_key, false);
+        assert!(
+            (range.max_reach - 4.5).abs() < 1e-6,
+            "the spear ATTACK_RANGE component must override the default: {range:?}"
+        );
+        assert!((range.hitbox_margin - 0.125).abs() < 1e-6);
+
+        // A plain item still uses the default interaction range.
+        world.inventories.get_mut(&player_key).unwrap().set_slot(0, Stack::of(1, 1));
+        let plain = world.main_hand_attack_range(player_key, false);
+        assert!((plain.max_reach - 3.0).abs() < 1e-6);
+        assert_eq!(plain.hitbox_margin, 0.0);
     }
 
     #[test]

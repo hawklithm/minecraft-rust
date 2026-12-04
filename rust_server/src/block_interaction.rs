@@ -4902,6 +4902,84 @@ impl BlockWorld {
         None
     }
 
+    /// `Player#getAttackRangeWith(weaponItem)`: the weapon's `ATTACK_RANGE`
+    /// component when present, otherwise `AttackRange.defaultFor(player)`.
+    ///
+    /// `AttackRange.defaultFor` derives its reach from `ENTITY_INTERACTION_RANGE`;
+    /// vanilla gives creative players a `+2.0` modifier on that attribute.
+    pub fn main_hand_attack_range(
+        &self,
+        player_key: u64,
+        creative: bool,
+    ) -> crate::attack_admission::AttackRange {
+        let component = self.inventories.get(&player_key).and_then(|inv| {
+            match inv
+                .held()
+                .effective_value(component_core::component_ids::ATTACK_RANGE)
+            {
+                Some(component_core::Value::AttackRange(range)) => Some(*range),
+                _ => None,
+            }
+        });
+        match component {
+            Some(range) => crate::attack_admission::AttackRange {
+                min_reach: f64::from(range.min_reach()),
+                max_reach: f64::from(range.max_reach()),
+                min_creative_reach: f64::from(range.min_creative_reach()),
+                max_creative_reach: f64::from(range.max_creative_reach()),
+                hitbox_margin: f64::from(range.hitbox_margin()),
+                mob_factor: f64::from(range.mob_factor()),
+            },
+            None => {
+                let interaction_range = crate::attack_admission::DEFAULT_ENTITY_INTERACTION_RANGE
+                    + if creative {
+                        crate::attack_admission::CREATIVE_ENTITY_INTERACTION_RANGE_MODIFIER
+                    } else {
+                        0.0
+                    };
+                crate::attack_admission::AttackRange::default_for(interaction_range)
+            }
+        }
+    }
+
+    /// `Player#canCriticalAttack` inputs for the current pose.
+    ///
+    /// Bounded: climbing and `fallDistance` are client-authoritative in this
+    /// server (no ladder/collision authority), so `on_climbable` is false and
+    /// `fall_distance` comes from the fall tracker this server maintains.
+    pub fn critical_attack_pose(
+        &self,
+        player_key: u64,
+        target_is_living: bool,
+        on_ground: bool,
+    ) -> crate::attack_admission::CriticalAttackPose {
+        let pos = self.players.get(&player_key).copied().unwrap_or((0.0, 64.0, 0.0));
+        let feet = (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32);
+        let in_water = self
+            .fluid_kind_at(feet)
+            .map(|k| k == crate::fluids::FluidKind::Water)
+            .unwrap_or(false);
+        let blindness = crate::mob_effects::MOB_EFFECTS
+            .id_of("blindness")
+            .map(|id| {
+                self.player_active_effects
+                    .get(&player_key)
+                    .map(|effects| effects.get(id as u32).is_some())
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        crate::attack_admission::CriticalAttackPose {
+            fall_distance: self.player_fall_distance.get(&player_key).copied().unwrap_or(0.0),
+            on_ground,
+            on_climbable: false,
+            in_water,
+            mobility_restricted: blindness,
+            is_passenger: self.cart_ridden_by(player_key).is_some(),
+            target_is_living,
+            sprinting: self.player_sprinting.contains(&player_key),
+        }
+    }
+
     /// `ServerPlayer#isWithinAttackRange` for the player's main hand.
     pub fn player_within_attack_range(
         &self,
@@ -4919,16 +4997,8 @@ impl BlockWorld {
             .get(&player_key)
             .map(|v| v.game_mode == crate::vitals::GameMode::Creative)
             .unwrap_or(false);
-        // No weapon `ATTACK_RANGE` component is modelled yet, so every item
-        // uses `AttackRange.defaultFor(player)` off ENTITY_INTERACTION_RANGE.
-        crate::attack_admission::is_within_attack_range(
-            eye,
-            &bounds,
-            buffer,
-            creative,
-            None,
-            crate::attack_admission::DEFAULT_ENTITY_INTERACTION_RANGE,
-        )
+        let range = self.main_hand_attack_range(player_key, creative);
+        range.is_in_range(eye, &bounds, buffer, creative)
     }
 
     /// `Player#cannotAttackWithItem(mainHand, 5)` for the player's main hand.

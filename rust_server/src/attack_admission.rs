@@ -164,6 +164,81 @@ pub fn cannot_attack_with_item(
     minimum_attack_charge > 0.0 && strength < minimum_attack_charge
 }
 
+/// `Player#attack`'s `fullStrengthAttack = attackStrengthScale > 0.9f`.
+pub const FULL_STRENGTH_THRESHOLD: f32 = 0.9;
+
+/// The player pose facts `Player#canCriticalAttack` consults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CriticalAttackPose {
+    /// `Player#fallDistance`.
+    pub fall_distance: f64,
+    pub on_ground: bool,
+    pub on_climbable: bool,
+    pub in_water: bool,
+    /// `Player#isMobilityRestricted()` — `hasEffect(BLINDNESS)`.
+    pub mobility_restricted: bool,
+    pub is_passenger: bool,
+    /// Whether the target is a `LivingEntity` (mobs are; vehicles are not).
+    pub target_is_living: bool,
+    pub sprinting: bool,
+}
+
+/// `Player#canCriticalAttack(Entity)` (pinned 26.3):
+///
+/// ```text
+/// return (fallDistance <= 0.0 || onGround() || onClimbable() || isInWater()
+///         || isMobilityRestricted() || isPassenger()
+///         || !(entity instanceof LivingEntity) || isSprinting()) ? false : true;
+/// ```
+///
+/// Combined with `Player#attack`'s `criticalAttack = fullStrengthAttack &&
+/// canCriticalAttack(entity)`, the old Rust gate of `!on_ground` alone both
+/// admitted weak (partially charged) hits and ignored the pose exclusions.
+pub fn can_critical_attack(pose: &CriticalAttackPose, full_strength_attack: bool) -> bool {
+    if !full_strength_attack {
+        return false;
+    }
+    if pose.fall_distance <= 0.0
+        || pose.on_ground
+        || pose.on_climbable
+        || pose.in_water
+        || pose.mobility_restricted
+        || pose.is_passenger
+        || !pose.target_is_living
+        || pose.sprinting
+    {
+        return false;
+    }
+    true
+}
+
+/// `Player#isSweepAttack(fullStrengthAttack, criticalAttack, knockbackAttack)`
+/// with the `SWORDS` item-tag and horizontal-speed gate.
+///
+/// ```text
+/// if (fullStrengthAttack && !criticalAttack && !knockbackAttack && onGround()) {
+///     if (knownMovement.horizontalDistanceSqr() < square(getSpeed() * 2.5))
+///         return getItemInHand(MAIN_HAND).is(ItemTags.SWORDS);
+///     return false;
+/// }
+/// return false;
+/// ```
+pub fn is_sweep_attack(
+    full_strength_attack: bool,
+    critical_attack: bool,
+    knockback_attack: bool,
+    on_ground: bool,
+    horizontal_speed_sqr: f64,
+    player_speed: f64,
+    main_hand_is_sword: bool,
+) -> bool {
+    if !(full_strength_attack && !critical_attack && !knockback_attack && on_ground) {
+        return false;
+    }
+    let max_speed = player_speed * 2.5;
+    horizontal_speed_sqr < max_speed * max_speed && main_hand_is_sword
+}
+
 /// `ServerPlayer#isWithinAttackRange(mainHand, bounds, buffer)`.
 ///
 /// `AttackRange.defaultFor(entity)` derives its reach from
