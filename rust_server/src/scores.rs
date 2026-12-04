@@ -147,6 +147,8 @@ impl Default for Team {
 pub struct Scoreboard {
     /// objective name → criterion
     pub objectives: HashMap<String, String>,
+    /// Literal display names supplied by this server for newly created objectives.
+    pub objective_displays: HashMap<String, String>,
     /// holder → objective → score
     pub scores: HashMap<String, HashMap<String, i32>>,
     pub teams: HashMap<String, Team>,
@@ -225,6 +227,12 @@ impl Scoreboard {
     }
 }
 
+const DISPLAY_SLOT_NAMES: [&str; 19] = ["list", "sidebar", "below_name", "sidebar.team.black",
+    "sidebar.team.dark_blue", "sidebar.team.dark_green", "sidebar.team.dark_aqua", "sidebar.team.dark_red",
+    "sidebar.team.dark_purple", "sidebar.team.gold", "sidebar.team.gray", "sidebar.team.dark_gray",
+    "sidebar.team.blue", "sidebar.team.green", "sidebar.team.aqua", "sidebar.team.red",
+    "sidebar.team.light_purple", "sidebar.team.yellow", "sidebar.team.white"];
+
 /// Retain the full Native scoreboard document while updating supported team fields.
 #[derive(Debug, Clone)]
 pub struct TeamSavedData {
@@ -244,7 +252,7 @@ impl Default for TeamSavedData {
 impl TeamSavedData {
     pub fn path(root: &std::path::Path) -> std::path::PathBuf { root.join("data/minecraft/scoreboard.dat") }
 
-    pub fn read(root: &std::path::Path) -> Result<(Self, HashMap<String, Team>), String> {
+    pub fn read(root: &std::path::Path) -> Result<(Self, Scoreboard), String> {
         use crate::nbt::{Compound, Tag};
         let path = Self::path(root);
         let bytes = crate::clock_saved_data::read_bounded(&path, "scoreboard")?;
@@ -278,7 +286,40 @@ impl TeamSavedData {
                 if teams.insert(name.to_owned(), team).is_some() { return Err("duplicate scoreboard team".into()); }
             }
         }
-        Ok((Self { root: document, present, unrepresentable }, teams))
+        let mut board = Scoreboard { teams, ..Scoreboard::default() };
+        if let Some(tag) = data.get("Objectives") {
+            let Tag::List(entries) = tag else { return Err("scoreboard Objectives must be a list".into()) };
+            for entry in entries {
+                let Tag::Compound(entry) = entry else { return Err("objective must be a compound".into()) };
+                let name = entry.get_string("Name").ok_or("objective lacks Name")?;
+                let criterion = match entry.get("CriteriaName") {
+                    None => "dummy", Some(Tag::String(value)) => value, _ => return Err("invalid CriteriaName".into()),
+                };
+                if !entry.contains("DisplayName") { return Err("objective lacks DisplayName".into()); }
+                if board.objectives.insert(name.into(), criterion.into()).is_some() { return Err("duplicate objective".into()); }
+                if let Some(Tag::String(display)) = entry.get("DisplayName") { board.objective_displays.insert(name.into(), display.clone()); }
+            }
+        }
+        if let Some(tag) = data.get("PlayerScores") {
+            let Tag::List(entries) = tag else { return Err("PlayerScores must be a list".into()) };
+            for entry in entries {
+                let Tag::Compound(entry) = entry else { return Err("score must be a compound".into()) };
+                let name = entry.get_string("Name").ok_or("score lacks Name")?;
+                let objective = entry.get_string("Objective").ok_or("score lacks Objective")?;
+                let value = match entry.get("Score") { None => 0, Some(Tag::Int(value)) => *value, _ => return Err("invalid Score".into()) };
+                if board.scores.entry(name.into()).or_default().insert(objective.into(), value).is_some() { return Err("duplicate score".into()); }
+            }
+        }
+        if let Some(tag) = data.get("DisplaySlots") {
+            let Tag::Compound(slots) = tag else { return Err("DisplaySlots must be a compound".into()) };
+            for (index, name) in DISPLAY_SLOT_NAMES.iter().enumerate() {
+                if let Some(tag) = slots.get(name) {
+                    let Tag::String(objective) = tag else { return Err("invalid display slot objective".into()) };
+                    board.displays.insert(index as u8, objective.clone());
+                }
+            }
+        }
+        Ok((Self { root: document, present, unrepresentable }, board))
     }
 
     pub fn forget_team(&mut self, name: &str) {
@@ -298,10 +339,12 @@ impl TeamSavedData {
         Ok(())
     }
 
-    pub fn save(&mut self, root: &std::path::Path, teams: &HashMap<String, Team>) -> Result<(), String> {
+    pub fn save(&mut self, root: &std::path::Path, board: &Scoreboard) -> Result<(), String> {
+        let teams = &board.teams;
         use crate::nbt::{Compound, Tag};
         self.validate_writable()?;
-        if !self.present && teams.is_empty() { return Ok(()); }
+        if board.displays.keys().any(|slot| *slot as usize >= DISPLAY_SLOT_NAMES.len()) { return Err("invalid scoreboard display slot".into()); }
+        if !self.present && teams.is_empty() && board.objectives.is_empty() && board.scores.is_empty() && board.displays.is_empty() { return Ok(()); }
         let mut data = self.root.get_compound("data").ok_or("scoreboard lacks data")?.clone();
         let original = data.get_list("Teams").cloned().unwrap_or_default();
         let mut names: Vec<_> = teams.keys().collect(); names.sort();
@@ -318,6 +361,44 @@ impl TeamSavedData {
             entries.push(Tag::Compound(entry));
         }
         data.put_list("Teams", entries);
+        let original_objectives = data.get_list("Objectives").cloned().unwrap_or_default();
+        let mut names: Vec<_> = board.objectives.keys().collect(); names.sort();
+        let mut objectives = Vec::with_capacity(names.len());
+        for name in names {
+            let existing = original_objectives.iter().find_map(|tag| match tag {
+                Tag::Compound(entry) if entry.get_string("Name") == Some(name.as_str()) => Some(entry.clone()), _ => None,
+            });
+            let is_new = existing.is_none();
+            let mut entry = existing.unwrap_or_else(Compound::new);
+            entry.put_string("Name", name).put_string("CriteriaName", &board.objectives[name]);
+            if is_new {
+                entry.put_string("DisplayName", board.objective_displays.get(name).map(String::as_str).unwrap_or(name));
+            }
+            objectives.push(Tag::Compound(entry));
+        }
+        if !objectives.is_empty() || data.contains("Objectives") { data.put_list("Objectives", objectives); }
+        let original_scores = data.get_list("PlayerScores").cloned().unwrap_or_default();
+        let mut scores = Vec::new();
+        let mut holders: Vec<_> = board.scores.keys().collect(); holders.sort();
+        for holder in holders {
+            let mut names: Vec<_> = board.scores[holder].keys().collect(); names.sort();
+            for name in names {
+                let mut entry = original_scores.iter().find_map(|tag| match tag {
+                    Tag::Compound(entry) if entry.get_string("Name") == Some(holder.as_str()) && entry.get_string("Objective") == Some(name.as_str()) => Some(entry.clone()), _ => None,
+                }).unwrap_or_else(Compound::new);
+                entry.put_string("Name", holder).put_string("Objective", name).put_int("Score", board.scores[holder][name]);
+                scores.push(Tag::Compound(entry));
+            }
+        }
+        if !scores.is_empty() || data.contains("PlayerScores") { data.put_list("PlayerScores", scores); }
+        if !board.displays.is_empty() || data.contains("DisplaySlots") {
+            let mut slots = data.get_compound("DisplaySlots").cloned().unwrap_or_default();
+            for (index, name) in DISPLAY_SLOT_NAMES.iter().enumerate() {
+                if let Some(objective) = board.displays.get(&(index as u8)) { slots.put_string(name, objective); }
+                else { slots.remove(name); }
+            }
+            data.put_compound("DisplaySlots", slots);
+        }
         let mut next = self.root.clone(); next.put_compound("data", data);
         let bytes = crate::clock_saved_data::encode_gzip_root(&next, "scoreboard")?;
         crate::clock_saved_data::install_same_directory(&Self::path(root), &bytes)?;
@@ -409,6 +490,51 @@ mod tests {
         assert!(!recreated.contains("CollisionRule"), "recreated teams do not inherit deleted data");
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scoreboard_objectives_scores_and_slots_cold_reopen_without_losing_extra_fields() {
+        use crate::nbt::{Compound, Tag};
+        let dir = std::env::temp_dir().join(format!("mc_score_save_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut objective = Compound::new();
+        objective.put_string("Name", "points").put_string("CriteriaName", "dummy")
+            .put_string("DisplayName", "Points").put_string("RenderType", "hearts");
+        let mut score = Compound::new();
+        score.put_string("Name", "Alice").put_string("Objective", "points").put_int("Score", 5).put_bool("Locked", true);
+        let mut slots = Compound::new(); slots.put_string("sidebar", "points").put_string("custom_slot", "keep");
+        let mut data = Compound::new(); data.put_list("Objectives", vec![Tag::Compound(objective)])
+            .put_list("PlayerScores", vec![Tag::Compound(score)]).put_compound("DisplaySlots", slots);
+        let mut root = Compound::new(); root.put_int("DataVersion", 5023).put_compound("data", data);
+        let bytes = crate::clock_saved_data::encode_gzip_root(&root, "scoreboard").unwrap();
+        crate::clock_saved_data::install_same_directory(&super::TeamSavedData::path(&dir), &bytes).unwrap();
+        let context = std::sync::Arc::new(component_core::registry_context::RegistryContext::default());
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context.clone()).unwrap();
+        assert_eq!(world.scoreboard.score_of("Alice", "points"), Some(5));
+        assert_eq!(world.scoreboard.displays.get(&1).map(String::as_str), Some("points"));
+        world.scoreboard.set_score("Alice", "points", 13);
+        world.scoreboard.add_objective("other", "dummy").unwrap();
+        world.scoreboard.objective_displays.insert("other".into(), "Other".into());
+        world.scoreboard.set_score("Bob", "other", 7);
+        world.scoreboard.displays.insert(2, "other".into());
+        world.save_world().unwrap(); drop(world);
+        let reopened = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context).unwrap();
+        assert_eq!(reopened.scoreboard.score_of("Alice", "points"), Some(13));
+        assert_eq!(reopened.scoreboard.score_of("Bob", "other"), Some(7));
+        assert_eq!(reopened.scoreboard.displays.get(&2).map(String::as_str), Some("other"));
+        let bytes = std::fs::read(super::TeamSavedData::path(&dir)).unwrap();
+        let (saved, _) = crate::clock_saved_data::decode_gzip_root(&bytes, "scoreboard").unwrap();
+        let data = saved.get_compound("data").unwrap();
+        assert_eq!(data.get_compound("DisplaySlots").unwrap().get_string("custom_slot"), Some("keep"));
+        let alice = data.get_list("PlayerScores").unwrap().iter().find_map(|tag| match tag {
+            Tag::Compound(c) if c.get_string("Name") == Some("Alice") => Some(c), _ => None,
+        }).unwrap();
+        assert_eq!(alice.get_bool("Locked"), Some(true));
+        let points = data.get_list("Objectives").unwrap().iter().find_map(|tag| match tag {
+            Tag::Compound(c) if c.get_string("Name") == Some("points") => Some(c), _ => None,
+        }).unwrap();
+        assert_eq!(points.get_string("RenderType"), Some("hearts"));
+        drop(reopened); std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

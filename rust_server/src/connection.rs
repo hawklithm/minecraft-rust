@@ -2836,6 +2836,7 @@ async fn configuration_stage(
                     // admitted and has an entity in the shared World.
                     world.register_broadcast_listener(player_key);
                     queue_team_snapshot(world, player_key);
+                    queue_scoreboard_snapshot(world, player_key);
                     world.set_player_chunk_view(player_key, (0, 0));
                     let vitals = *world.join_vitals(player_key);
                     let latency = world.player_latency_ms(player_key);
@@ -6054,6 +6055,30 @@ mod piercing_sb_attack_gate_tests {
         world.inventories.insert(player_key, inventory);
         assert_eq!(sb_attack_piercing_gate(&world, player_key, &payload), (Some(77), false));
     }
+}
+
+fn queue_scoreboard_snapshot(world: &mut crate::block_interaction::BlockWorld, viewer: u64) {
+    let mut packets = Vec::new();
+    let mut names: Vec<_> = world.scoreboard.objectives.keys().collect(); names.sort();
+    for name in names {
+        let criterion = &world.scoreboard.objectives[name];
+        let display = world.scoreboard.objective_displays.get(name).map(String::as_str).unwrap_or(name);
+        packets.push((crate::game_packets_data::CB_SET_OBJECTIVE,
+            crate::game_packets_extra::encode_set_objective(name, 0, display, u32::from(criterion == "health"))));
+        let mut holders: Vec<_> = world.scoreboard.scores.iter().filter_map(|(holder, scores)| scores.get(name).map(|value| (holder, *value))).collect();
+        holders.sort_by(|a, b| a.0.cmp(b.0));
+        for (holder, value) in holders {
+            packets.push((crate::game_packets_data::CB_SET_SCORE, crate::game_packets_extra::encode_set_score(holder, name, value)));
+        }
+    }
+    let mut slots: Vec<_> = world.scoreboard.displays.iter().collect(); slots.sort_by_key(|(slot, _)| **slot);
+    for (slot, name) in slots {
+        if world.scoreboard.objectives.contains_key(name) {
+            packets.push((crate::game_packets_data::CB_SET_DISPLAY_OBJECTIVE,
+                crate::game_packets_extra::encode_set_display_objective(*slot as u32, name)));
+        }
+    }
+    for (id, payload) in packets { world.send_to(viewer, id, payload); }
 }
 
 fn queue_team_snapshot(world: &mut crate::block_interaction::BlockWorld, viewer: u64) {
@@ -11240,6 +11265,7 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 if let Err(e) = w.scoreboard.add_objective(name, criterion) {
                     return format!("error: {e}");
                 }
+                w.scoreboard.objective_displays.insert(name.to_owned(), display.to_owned());
                 // RenderType follows the criterion default: health → HEARTS(1).
                 let render = if criterion == "health" { 1 } else { 0 };
                 let payload = crate::game_packets_extra::encode_set_objective(name, 0, display, render);
@@ -11251,6 +11277,7 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                     .get(2)
                     .and_then(|s| s.parse::<u8>().ok())
                     .unwrap_or(1); // SIDEBAR
+                if slot > 18 { return "error: invalid display slot".into(); }
                 let Some(name) = parts.get(3).copied() else {
                     return "Usage: objectives setdisplay <slot> <objective>".into();
                 };
@@ -12795,6 +12822,18 @@ mod r07_chunk_generation_tests {
             assert_eq!(snapshots.len(), 2, "new listener receives both current teams");
             assert!(snapshots.iter().any(|(_, data)| data.windows(5).any(|bytes| bytes == b"Alice")));
             assert!(snapshots.iter().any(|(_, data)| data.windows(3).any(|bytes| bytes == b"Bob")));
+        }
+        assert_eq!(super::run_command(&state, "objectives add points dummy Points"), "objective points (dummy) added");
+        assert_eq!(super::run_command(&state, "score Alice points 13"), "score Alice points = 13");
+        assert_eq!(super::run_command(&state, "objectives setdisplay 1 points"), "display slot 1 -> points");
+        {
+            let mut world = state.world.lock().unwrap();
+            world.register_broadcast_listener(4);
+            super::queue_scoreboard_snapshot(&mut world, 4);
+            let packets = world.take_broadcast(4);
+            assert_eq!(packets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![
+                crate::game_packets_data::CB_SET_OBJECTIVE, crate::game_packets_data::CB_SET_SCORE,
+                crate::game_packets_data::CB_SET_DISPLAY_OBJECTIVE]);
         }
         assert_eq!(super::run_command(&state, "team join red @a"), "Team selectors are not supported yet");
         assert_eq!(state.world.lock().unwrap().scoreboard.team_of("Bob"), Some("blue"));
