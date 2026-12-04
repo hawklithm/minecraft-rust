@@ -308,6 +308,16 @@ fn wear_melee_weapon(world: &mut crate::block_interaction::BlockWorld, attacker:
     queue_player_hands_equipment_update(world, attacker);
 }
 
+/// Apply the base piercing push after the target's ordinary damage knockback.
+fn piercing_knockback(velocity: (f64, f64, f64), yaw: f32, resistance: f64, on_ground: bool) -> (f64, f64, f64) {
+    let power = 0.4 * (1.0 - resistance.clamp(0.0, 1.0));
+    if power <= 0.0 { return velocity; }
+    let radians = f64::from(yaw).to_radians();
+    (velocity.0 / 2.0 - radians.sin() * power,
+     if on_ground { (velocity.1 / 2.0 + power).min(0.4) } else { velocity.1 },
+     velocity.2 / 2.0 + radians.cos() * power)
+}
+
 /// Serverbound STAB: use the held component and the world ray, never a
 /// client-supplied entity id. Remaining special-entity effects are documented
 /// separately from this living-entity attack path.
@@ -331,6 +341,7 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
         ..crate::damage::DamageSource::of_type(damage_type)
     };
     let mut hit_something = false;
+    let yaw = world.player_rot.get(&attacker).map(|rotation| rotation.0).unwrap_or(0.0);
     for target in targets {
         // Native reports a hit when knockback is requested even if damage is rejected.
         hit_something |= weapon.deals_knockback;
@@ -350,14 +361,45 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
             crate::piercing::Target::Player(key) => {
                 let Some(&id) = world.player_entity_ids.get(&key) else { continue };
                 let Some(&pos) = world.players.get(&key) else { continue };
-                if let Some(outcome) = world.hurt_player(key, amount, &source) {
+                let mut outcome = world.hurt_player(key, amount, &source);
+                if weapon.deals_knockback {
+                    let armor: Vec<_> = (36..=39).map(|slot| world.inventories.get(&key)
+                        .map(|inventory| inventory.slot(slot)).unwrap_or_default()).collect();
+                    let resistance = f64::from(crate::armor_data::total_armor(&armor).2);
+                    let velocity = piercing_knockback(outcome.as_ref().and_then(|hit| hit.knockback)
+                        .unwrap_or((0.0, 0.0, 0.0)), yaw, resistance, true);
+                    if let Some(hit) = outcome.as_mut() {
+                        if hit.took_full_damage { hit.knockback = Some(velocity); }
+                        else if resistance < 1.0 { world.send_to(key, CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(id as i32, velocity)); }
+                    } else if resistance < 1.0 {
+                        world.send_to(key, CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(id as i32, velocity));
+                    }
+                    world.set_player_sprinting(attacker, false);
+                }
+                if let Some(outcome) = outcome {
                     hit_something = true;
                     finish_melee_hit(world, attacker, outcome.health_lost);
                     publish_player_melee_hit(world, key, id, pos, &source, &outcome);
                 }
             }
             crate::piercing::Target::Mob(id) => {
-                if let Some(hit) = world.hurt_mob(id, amount, &source) {
+                let mut hit = world.hurt_mob(id, amount, &source);
+                if weapon.deals_knockback {
+                    if let Some(pos) = world.mobs.get(&id).map(|mob| mob.pos()) {
+                        let brain = world.mob_ai.brains.entry(id)
+                            .or_insert_with(|| crate::mob_ai::MobBrain::new(pos));
+                        let prior_y = hit.as_ref().filter(|result| result.outcome.took_full_damage)
+                            .and_then(|result| result.outcome.knockback).map_or(brain.vel_y, |velocity| velocity.1);
+                        let velocity = piercing_knockback((brain.kb_x, prior_y, brain.kb_z), yaw, 0.0, brain.on_ground);
+                        (brain.kb_x, brain.vel_y, brain.kb_z) = velocity;
+                        if let Some(result) = hit.as_mut() { result.outcome.knockback = Some(velocity); }
+                        if hit.as_ref().is_none_or(|result| !result.outcome.took_full_damage) {
+                            world.broadcast_entity(CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(id as i32, velocity), pos, 160.0);
+                        }
+                        world.set_player_sprinting(attacker, false);
+                    }
+                }
+                if let Some(hit) = hit {
                     hit_something = true;
                     finish_melee_hit(world, attacker, hit.outcome.health_lost);
                     world.broadcast_entity(CB_DAMAGE_EVENT, crate::damage::encode_damage_event(id as i32, &source, source.position), hit.pos, 160.0);
@@ -5496,6 +5538,44 @@ mod piercing_sb_attack_gate_tests {
     }
 
     #[test]
+    fn stab_extra_knockback_updates_mob_even_when_damage_is_on_cooldown() {
+        let mut world = BlockWorld::new(9);
+        world.get_or_generate(0, 0);
+        for x in 3..=10 { for y in 99..=103 { for z in 6..=10 {
+            world.set_block((x, y, z), crate::worldgen::AIR);
+        } } }
+        let attacker = 21;
+        world.set_player_pos(attacker, (8.0, 100.0, 8.0));
+        world.join_vitals(attacker); world.join_inventory(attacker); world.join_player_entity(attacker);
+        world.register_broadcast_listener(attacker);
+        world.set_player_rot(attacker, 90.0, 0.0);
+        let spear = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::PIERCING_WEAPON,
+            component_core::Value::PiercingWeapon(component_core::PiercingWeapon {
+                deals_knockback: true, dismounts: false, sound: None, hit_sound: None,
+            }));
+        world.inventories.get_mut(&attacker).unwrap().set_slot(0, Stack::with_patch(spear, 1, patch));
+        let id = 600;
+        let kind = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap();
+        let category = crate::entity_types::ENTITY_TYPES.by_id(kind).unwrap().category;
+        world.mobs.insert(id, crate::mob_spawn::Mob { id, entity_type: kind as u32, category,
+            x: 5.0, y: 100.0, z: 8.0, age: 0 });
+        super::perform_stab(&mut world, attacker);
+        let health = world.mob_vitals[&id].health;
+        let first = world.mob_ai.brains[&id].kb_x;
+        assert!(first < -0.59, "ordinary and piercing pushes combine: {first}");
+        world.attack_ticks.insert(attacker, 100);
+        super::perform_stab(&mut world, attacker);
+        assert_eq!(world.mob_vitals[&id].health, health, "damage cooldown rejects repeated damage");
+        let second = world.mob_ai.brains[&id].kb_x;
+        assert!(second < first, "piercing still applies its extra push: {second}");
+        let grounded = super::piercing_knockback((0.0, 0.0, 0.0), 0.0, 0.5, true);
+        assert!((grounded.1 - 0.2).abs() < 1e-9 && (grounded.2 - 0.2).abs() < 1e-9);
+        assert_eq!(super::piercing_knockback((1.0, 2.0, 3.0), 0.0, 1.0, true), (1.0, 2.0, 3.0));
+    }
+
+    #[test]
     fn stab_component_sounds_reach_expected_listeners_on_miss_and_hit() {
         let mut world = BlockWorld::new(9);
         world.get_or_generate(0, 0);
@@ -5577,6 +5657,10 @@ mod piercing_sb_attack_gate_tests {
         assert_eq!(world.player_vitals(victim).unwrap().health, 20.0);
         super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, true, &packet).unwrap();
         assert!(world.player_vitals(victim).unwrap().health < 20.0, "first player hit");
+        let victim_id = world.player_entity_ids[&victim];
+        let velocity = super::piercing_knockback((0.0, 0.4, 0.4), 0.0, 0.0, true);
+        assert!(world.broadcast_log.iter().any(|event| event.packet_id == crate::game_packets_data::CB_SET_ENTITY_MOTION
+            && event.payload == crate::damage::encode_set_entity_motion(victim_id as i32, velocity)), "victim receives combined knockback");
         assert!(world.mob_vitals[&id].health < crate::mob_spawn::max_health("zombie"), "second mob hit through player");
         assert_eq!(world.inventories[&attacker].held().damage(), 2, "each living hit wears the spear");
         let victim_health = world.player_vitals(victim).unwrap().health;
