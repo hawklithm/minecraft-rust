@@ -10021,6 +10021,15 @@ impl BlockWorld {
         self.player_dimensions.get(&key).copied().unwrap_or_default()
     }
 
+    pub(crate) fn tracked_chunk_dimension(&self, key: u64) -> Option<crate::storage::DimensionKey> {
+        self.player_tracked_chunk_dimensions.get(&key).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_player_dimension(&mut self, key: u64, dimension: crate::storage::DimensionKey) {
+        self.player_dimensions.insert(key,dimension);
+    }
+
     fn is_chunk_tracked_in_dimension(&self, key: u64, dimension: crate::storage::DimensionKey, chunk: (i32,i32)) -> bool {
         if self.player_dimension(key) != dimension { return false; }
         match self.player_tracked_chunks.get(&key) {

@@ -5363,10 +5363,24 @@ async fn sync_chunk_view(
     generation: &mut Option<ChunkGenerationTask>,
 ) -> Result<(), std::io::Error> {
     if generation.as_ref().is_some_and(|job| job.dimension != dimension) { *generation = None; }
-    if dimension != crate::storage::DimensionKey::Overworld {
-        return Err(std::io::Error::other("dimension-specific player tracking and generation are not ready"));
-    }
     use crate::chunk_streaming as cs;
+    // Session ownership and world-side dimension must agree before any output.
+    // Clear old watcher membership before a dimension change can expose an
+    // identically numbered chunk in the destination world.
+    let departed = {
+        let mut world=state.world.lock().unwrap_or_else(|error| error.into_inner());
+        if world.player_dimension(player_key) != dimension {
+            return Err(std::io::Error::other("player runtime and session dimensions differ"));
+        }
+        if world.tracked_chunk_dimension(player_key).is_some_and(|old| old != dimension) {
+            world.set_player_tracked_chunks(player_key,&std::collections::BTreeSet::new());
+            *center=None;
+            std::mem::take(sent)
+        } else { std::collections::BTreeSet::new() }
+    };
+    for key in departed {
+        conn.write_packet_plain(cs::ID_FORGET_LEVEL_CHUNK,&cs::encode_forget_level_chunk(key)).await?;
+    }
     use crate::worldgen::{
         ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START, ID_LEVEL_CHUNK_WITH_LIGHT,
     };
@@ -5476,7 +5490,8 @@ async fn sync_chunk_view(
             // A newly loaded/generated chunk can carry stale stored light.
             // Settle its loaded neighborhood before freezing any CB 46 bytes.
             let light_started = perf.then(std::time::Instant::now);
-            world.settle_light_before_chunk_send();
+            if dimension == crate::storage::DimensionKey::Overworld { world.settle_light_before_chunk_send(); }
+            // Native dimension runtimes relight at their own load/publish points.
             light_settle_us = light_started.map_or(0, |started| started.elapsed().as_micros());
             let payload_started = perf.then(std::time::Instant::now);
             let mut payloads = Vec::with_capacity(add.len());
@@ -14406,6 +14421,106 @@ mod r07_chunk_generation_tests {
         assert!(sync_chunk_view(&mut conn,&state,1,crate::storage::DimensionKey::TheEnd,
             &mut sent,&mut center,&mut generation).await.is_err());
         assert!(generation.is_none()); assert!(sent.is_empty()); assert!(center.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_overworld_view_streams_its_own_generated_chunk_and_light() {
+        use crate::storage::DimensionKey;
+        for dimension in [DimensionKey::TheNether, DimensionKey::TheEnd] {
+            let (client,mut conn)=socket_pair().await;
+            let state=isolated_state();
+            let root=std::env::temp_dir().join(format!("re_minecraft_dimension_stream_{}_{}_{dimension:?}",std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            let mut world=crate::block_interaction::BlockWorld::with_storage(42,&root);
+            world.players.insert(1,(8.5,64.0,8.5)); world.test_set_player_dimension(1,dimension);
+            let desired=crate::chunk_streaming::view_for((0,0),crate::chunk_streaming::VIEW_RADIUS);
+            let mut sent=desired.clone(); sent.remove(&(0,0)); world.set_player_tracked_chunks(1,&sent);
+            state.world.lock().unwrap().replace_legacy_overworld(world).unwrap();
+            let mut center=Some((0,0)); let mut generation=None;
+            sync_chunk_view(&mut conn,&state,1,dimension,&mut sent,&mut center,&mut generation).await.unwrap();
+            assert_eq!(generation.as_ref().unwrap().dimension,dimension);
+            tokio::time::timeout(std::time::Duration::from_secs(30),async {
+                while !generation.as_ref().unwrap().is_finished() { tokio::task::yield_now().await; }
+            }).await.expect("dimension worker finished");
+            let reader=tokio::spawn(async move {
+                let mut peer=GameConnection::new(client,0); let mut packets=Vec::new();
+                for _ in 0..4 { packets.push(peer.read_packet_plain().await.unwrap().unwrap()); }
+                packets
+            });
+            sync_chunk_view(&mut conn,&state,1,dimension,&mut sent,&mut center,&mut generation).await.unwrap();
+            let packets=reader.await.unwrap();
+            assert_eq!(packets[0].0,crate::worldgen::ID_CHUNK_BATCH_START);
+            assert_eq!(packets[1].0,crate::worldgen::ID_LEVEL_CHUNK_WITH_LIGHT);
+            assert_eq!(packets[2].0,crate::worldgen::ID_CHUNK_BATCH_FINISHED);
+            assert_eq!(packets[3].0,crate::game_packets_data::CB_CHUNKS_BIOMES);
+            let payload=&packets[1].1; let mut off=8;
+            let _=crate::chunk_packet::read_heightmaps(payload,&mut off);
+            off+=p::read_varint(payload,&mut off) as usize;
+            assert_eq!(p::read_varint(payload,&mut off),0);
+            let light=crate::chunk_packet::read_light_data(payload,&mut off);
+            assert_eq!(!light.sky_updates.is_empty(),dimension==DimensionKey::TheEnd);
+            assert_eq!(off,payload.len()); assert_eq!(sent,desired);
+            assert!(state.world.lock().unwrap().chunk_tracking_players.get(&(dimension,0,0)).unwrap().contains(&1));
+            drop(conn); drop(state);
+            let temp=std::fs::canonicalize(std::env::temp_dir()).unwrap(); let path=std::fs::canonicalize(&root).unwrap();
+            assert_ne!(path,temp); assert!(path.starts_with(temp)); std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn end_view_streams_full_cold_batch_to_loopback_client() {
+        use crate::storage::DimensionKey;
+        let (client,mut conn)=socket_pair().await; let state=isolated_state();
+        let root=std::env::temp_dir().join(format!("re_minecraft_full_end_view_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=crate::block_interaction::BlockWorld::with_storage(42,&root);
+        world.players.insert(1,(8.5,64.0,8.5)); world.test_set_player_dimension(1,DimensionKey::TheEnd);
+        state.world.lock().unwrap().replace_legacy_overworld(world).unwrap();
+        let mut sent=std::collections::BTreeSet::new(); let mut center=None; let mut generation=None;
+        let reader=tokio::spawn(async move {
+            let mut peer=GameConnection::new(client,0); let mut ids=Vec::new();
+            for _ in 0..29 { ids.push(peer.read_packet_plain().await.unwrap().unwrap().0); } ids
+        });
+        sync_chunk_view(&mut conn,&state,1,DimensionKey::TheEnd,&mut sent,&mut center,&mut generation).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(120),async {
+            while !generation.as_ref().unwrap().is_finished() { tokio::task::yield_now().await; }
+        }).await.expect("full End view generation completed");
+        sync_chunk_view(&mut conn,&state,1,DimensionKey::TheEnd,&mut sent,&mut center,&mut generation).await.unwrap();
+        let ids=tokio::time::timeout(std::time::Duration::from_secs(30),reader).await.unwrap().unwrap();
+        assert_eq!(ids.iter().filter(|&&id| id==crate::worldgen::ID_LEVEL_CHUNK_WITH_LIGHT).count(),25);
+        assert_eq!(ids.iter().filter(|&&id| id==crate::game_packets_data::CB_CHUNKS_BIOMES).count(),1);
+        assert_eq!(sent.len(),25); assert!(generation.is_none());
+        let world=state.world.lock().unwrap();
+        assert_eq!(world.player_tracked_chunks[&1].len(),25);
+        assert!(world.chunks.is_empty(),"End generation must not publish into Overworld");
+        drop(world); drop(conn); drop(state);
+        let temp=std::fs::canonicalize(std::env::temp_dir()).unwrap(); let path=std::fs::canonicalize(&root).unwrap();
+        assert_ne!(path,temp); assert!(path.starts_with(temp)); std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dimension_switch_forgets_old_chunks_before_new_generation() {
+        use crate::storage::DimensionKey;
+        let (client,mut conn)=socket_pair().await; let state=isolated_state();
+        let root=std::env::temp_dir().join(format!("re_minecraft_dimension_switch_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=crate::block_interaction::BlockWorld::with_storage(42,&root);
+        world.players.insert(1,(8.5,64.0,8.5));
+        let mut sent=std::collections::BTreeSet::from([(0,0)]); world.set_player_tracked_chunks(1,&sent);
+        world.test_set_player_dimension(1,DimensionKey::TheEnd);
+        state.world.lock().unwrap().replace_legacy_overworld(world).unwrap();
+        let mut center=Some((0,0)); let mut generation=None;
+        sync_chunk_view(&mut conn,&state,1,DimensionKey::TheEnd,&mut sent,&mut center,&mut generation).await.unwrap();
+        let mut peer=GameConnection::new(client,0);
+        assert_eq!(peer.read_packet_plain().await.unwrap().unwrap().0,crate::chunk_streaming::ID_FORGET_LEVEL_CHUNK);
+        assert_eq!(peer.read_packet_plain().await.unwrap().unwrap().0,crate::chunk_streaming::ID_SET_CHUNK_CACHE_CENTER);
+        assert!(sent.is_empty()); assert_eq!(generation.as_ref().unwrap().dimension,DimensionKey::TheEnd);
+        let world=state.world.lock().unwrap();
+        assert!(!world.chunk_tracking_players.contains_key(&(DimensionKey::Overworld,0,0)));
+        assert!(!world.chunk_tracking_players.contains_key(&(DimensionKey::TheEnd,0,0)));
+        drop(world); drop(generation); drop(conn); drop(state);
+        let temp=std::fs::canonicalize(std::env::temp_dir()).unwrap(); let path=std::fs::canonicalize(&root).unwrap();
+        assert_ne!(path,temp); assert!(path.starts_with(temp)); std::fs::remove_dir_all(path).unwrap();
     }
 
     #[tokio::test]
