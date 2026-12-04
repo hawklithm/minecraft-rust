@@ -64,7 +64,7 @@ fn block_clip(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> Option<f64>
 
 /// `ProjectileUtil.getHitEntitiesAlong`: attack starts at the minimum range,
 /// clips to the first block, and can hit multiple living entities on the ray.
-/// Movement reach, world-border clipping, dynamic shapes and nonliving entity
+/// World-border clipping, dynamic shapes and nonliving entity
 /// interactions are not yet fully represented by the server's world model.
 pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
     let Some(&(x, y, z)) = world.players.get(&attacker) else { return Vec::new() };
@@ -76,8 +76,15 @@ pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
     let eye = [x, y + PLAYER_EYE_HEIGHT, z];
     let creative = world.player_vitals(attacker).is_some_and(|v| v.game_mode == crate::vitals::GameMode::Creative);
     let range = world.main_hand_attack_range(attacker, creative);
-    let (min, max) = (range.effective_min_range(creative), range.effective_max_range(creative));
-    if !min.is_finite() || !max.is_finite() || min < 0.0 || max < min || max > 64.0 { return Vec::new(); }
+    let (min, base_max) = (range.effective_min_range(creative), range.effective_max_range(creative));
+    if !min.is_finite() || !base_max.is_finite() || min < 0.0 || base_max < min || base_max > 64.0 { return Vec::new(); }
+    let movement = world.player_known_movement.get(&attacker).copied().unwrap_or((0.0, 0.0, 0.0));
+    let forward = movement.0 * look[0] + movement.1 * look[1] + movement.2 * look[2];
+    if !forward.is_finite() { return Vec::new(); }
+    let max = base_max + forward.max(0.0);
+    // This server does not yet enforce Native's moved-too-quickly rejection;
+    // bound the scan until movement admission supplies that guarantee.
+    if max > 64.0 { return Vec::new(); }
     let from = std::array::from_fn(|i| eye[i] + look[i] * min);
     let end = std::array::from_fn(|i| eye[i] + look[i] * max);
     let block_t = block_clip(world, eye, end).unwrap_or(1.0);
@@ -110,4 +117,35 @@ pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
     }
     targets.sort_by(|a, b| a.0.total_cmp(&b.0));
     targets.into_iter().map(|(_, target)| target).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_known_movement_extends_spear_range_but_backward_does_not() {
+        let mut world = BlockWorld::new(9);
+        world.get_or_generate(0, 0);
+        for x in 6..=10 { for y in 99..=103 { for z in 6..=15 {
+            world.set_block((x, y, z), crate::worldgen::AIR);
+        } } }
+        let (attacker, victim) = (21, 22);
+        for (key, z) in [(attacker, 8.0), (victim, 13.0)] {
+            world.set_player_pos(key, (8.0, 100.0, z));
+            world.join_vitals(key);
+            world.join_inventory(key);
+            world.join_player_entity(key);
+        }
+        let spear = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+        world.inventories.get_mut(&attacker).unwrap().set_slot(0, crate::inventory::Stack::of(spear, 1));
+        world.set_player_rot(attacker, 0.0, 0.0);
+        assert!(living_targets(&world, attacker).is_empty());
+        world.player_known_movement.insert(attacker, (0.0, 0.0, 0.5));
+        assert_eq!(living_targets(&world, attacker), vec![Target::Player(victim)]);
+        world.player_known_movement.insert(attacker, (0.0, 0.0, -0.5));
+        assert!(living_targets(&world, attacker).is_empty());
+        world.player_known_movement.insert(attacker, (0.0, 0.0, 1000.0));
+        assert!(living_targets(&world, attacker).is_empty(), "unvalidated movement cannot trigger unbounded scans");
+    }
 }

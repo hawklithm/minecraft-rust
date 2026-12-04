@@ -3228,6 +3228,12 @@ async fn configuration_stage(
                     if let Some((y_rot, x_rot)) = rot {
                         world.set_player_rot(player_key, y_rot, x_rot);
                     }
+                    let known_movement = match (pos, world.players.get(&player_key)) {
+                        (Some(p), Some(previous)) => (p.x - previous.0, p.y - previous.1, p.z - previous.2),
+                        _ => (0.0, 0.0, 0.0),
+                    };
+                    world.player_known_movement.insert(player_key, known_movement);
+                    movement_session.record_known_movement();
                     if let Some(p) = pos {
                         // E77: `ServerPlayer#checkMovementStatistics` —— 冲刺
                         // 0.1/米、游泳 0.01/米，走路/潜行是 0。
@@ -3988,8 +3994,9 @@ async fn configuration_stage(
             Ok(Ok(Some((SB_CLIENT_TICK_END, payload)))) if game_entered => {
                 // `client_tick_end` = unit codec（空载荷），每 tick 一条。
                 if !payload.is_empty() { break; }
-                movement_session.client_tick_end();
+                let reset_movement = movement_session.client_tick_end();
                 let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                if reset_movement { w.player_known_movement.remove(&player_key); }
                 w.session_counters.client_tick_ends += 1;
             }
             Ok(Ok(Some((crate::game_packets_data::SB_RECIPE_BOOK_CHANGE_SETTINGS, payload))))

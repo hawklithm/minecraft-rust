@@ -135,6 +135,7 @@ pub struct MovementSessionState {
     client_loaded_timeout: i32,
     waiting_for_respawn: bool,
     received_position_this_tick: bool,
+    received_movement_this_tick: bool,
     next_teleport_id: u32,
     pending_teleport: Option<PendingPosition>,
 }
@@ -172,6 +173,7 @@ impl MovementSessionState {
             client_loaded_timeout: 60,
             waiting_for_respawn: false,
             received_position_this_tick: false,
+            received_movement_this_tick: false,
             next_teleport_id: 0,
             pending_teleport: None,
         }
@@ -191,7 +193,14 @@ impl MovementSessionState {
         true
     }
 
-    pub fn client_tick_end(&mut self) { self.received_position_this_tick = false; }
+    pub fn record_known_movement(&mut self) { self.received_movement_this_tick = true; }
+    /// Returns whether the player's known movement must reset to zero.
+    pub fn client_tick_end(&mut self) -> bool {
+        self.received_position_this_tick = false;
+        let reset_movement = !self.received_movement_this_tick;
+        self.received_movement_this_tick = false;
+        reset_movement
+    }
     pub fn mark_client_loaded(&mut self) { self.client_loaded_timeout = 0; }
     pub fn mark_client_unloaded_after_death(&mut self) { self.waiting_for_respawn = true; }
     pub fn restart_client_load_timer_after_respawn(&mut self) {
@@ -491,6 +500,16 @@ mod tests {
         assert!(!s.has_client_loaded());
         s.mark_client_loaded();
         assert!(s.has_client_loaded());
+    }
+
+    #[test]
+    fn client_tick_end_clears_known_movement_only_after_an_idle_tick() {
+        let mut session = MovementSessionState::new();
+        session.record_known_movement();
+        assert!(!session.client_tick_end(), "movement survives the tick that reported it");
+        assert!(session.client_tick_end(), "the following idle tick clears movement");
+        session.record_known_movement();
+        assert!(!session.client_tick_end());
     }
 
     #[test]
