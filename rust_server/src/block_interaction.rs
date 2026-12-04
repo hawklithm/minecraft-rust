@@ -3907,6 +3907,94 @@ impl BlockWorld {
         Ok(())
     }
 
+    /// `CrafterBlockEntity.saveAdditional`: `Items`, `disabled_slots` and
+    /// `triggered`. The crafting result is derived and never stored.
+    fn embed_crafter_state(&self, chunk: &mut crate::worldgen::WorldChunk) -> Result<(), String> {
+        for be in chunk.block_entities.iter_mut() {
+            if be.id != "minecraft:crafter" { continue; }
+            let pos = (be.x, be.y, be.z);
+            let Some(runtime) = self.crafters.get(&pos) else { continue };
+            let mut items = Vec::new();
+            for (index, stack) in runtime.grid.iter().enumerate() {
+                if stack.is_empty() { continue; }
+                let mut entry = crate::nbt::Compound::new();
+                entry.put_byte("Slot", index as i8);
+                let name = crate::items::item_registry()
+                    .name_of(stack.item.unwrap_or(0) as usize)
+                    .unwrap_or("air");
+                entry.put_string("id", &format!("minecraft:{name}"));
+                entry.put_int("count", stack.count as i32);
+                if let Some(components) = crate::inventory::components_to_nbt(
+                    stack, self.component_context.as_ref())? {
+                    entry.put_compound("components", components);
+                }
+                items.push(crate::nbt::Tag::Compound(entry));
+            }
+            be.data.put_list("Items", items);
+            let disabled: Vec<i32> = runtime.slot_disabled.iter().enumerate()
+                .filter(|(_, disabled)| **disabled)
+                .map(|(index, _)| index as i32)
+                .collect();
+            be.data.put_int_array("disabled_slots", disabled);
+            be.data.put_int("triggered", i32::from(runtime.triggered));
+        }
+        Ok(())
+    }
+
+    /// `CrafterBlockEntity.loadAdditional`: restore `Items`, `disabled_slots`
+    /// and `triggered` for every crafter record in the chunk.
+    fn crafter_states_from_chunk(
+        chunk: &crate::worldgen::WorldChunk,
+        context: &impl component_core::persistent::RegistryIds,
+    ) -> Result<Vec<(Pos, crate::crafting::CrafterRuntime)>, String> {
+        let mut out = Vec::new();
+        for be in &chunk.block_entities {
+            if be.id != "minecraft:crafter" { continue; }
+            let mut runtime = crate::crafting::CrafterRuntime::default();
+            if let Some(crate::nbt::Tag::List(items)) = be.data.get("Items") {
+                for tag in items {
+                    let crate::nbt::Tag::Compound(entry) = tag else {
+                        return Err("crafter item must be a compound".into());
+                    };
+                    let slot = match entry.get("Slot") {
+                        Some(crate::nbt::Tag::Byte(value)) => *value as usize,
+                        Some(crate::nbt::Tag::Int(value)) => *value as usize,
+                        _ => return Err("crafter item has no slot".into()),
+                    };
+                    if slot >= 9 { return Err(format!("crafter slot {slot} is out of range")); }
+                    let Some(crate::nbt::Tag::String(id)) = entry.get("id") else {
+                        return Err("crafter item id must be a string".into());
+                    };
+                    let Some(item) = crate::items::item_registry().id_of_persisted(id) else {
+                        return Err(format!("unsupported crafter item {id}"));
+                    };
+                    let count = match entry.get("count") {
+                        Some(crate::nbt::Tag::Int(value)) if (0..=99).contains(value) => *value as u32,
+                        Some(crate::nbt::Tag::Byte(value)) if *value >= 0 => *value as u32,
+                        None => 1,
+                        _ => return Err("unsupported crafter item count".into()),
+                    };
+                    let mut stack = crate::inventory::Stack::of(item as u32, count);
+                    if let Some(crate::nbt::Tag::Compound(components)) = entry.get("components") {
+                        crate::inventory::apply_components_nbt(&mut stack, components, context)?;
+                    }
+                    runtime.grid[slot] = stack;
+                }
+            }
+            if let Some(crate::nbt::Tag::IntArray(disabled)) = be.data.get("disabled_slots") {
+                for index in disabled {
+                    if (0..9).contains(index) {
+                        runtime.slot_disabled[*index as usize] = true;
+                    }
+                }
+            }
+            runtime.triggered = be.data.get_int("triggered").unwrap_or(0) != 0;
+            runtime.refresh();
+            out.push(((be.x, be.y, be.z), runtime));
+        }
+        Ok(out)
+    }
+
     /// `BeaconBlockEntity.saveAdditional`: `primary_effect` / `secondary_effect`
     /// hold the effect id, and `Levels` the last computed base level.
     fn embed_beacon_effects(&self, chunk: &mut crate::worldgen::WorldChunk) {
@@ -3952,6 +4040,9 @@ impl BlockWorld {
         for be in &chunk.block_entities {
             let Some(tag)=be.data.get("Items")else{continue;};
             let crate::nbt::Tag::List(list)=tag else{return Err("container Items must be a list".into());};
+            // The crafter grid is owned by `crafter_states_from_chunk`, which
+            // also restores the slot flags; it is not a generic item container.
+            if be.id == "minecraft:crafter" { continue; }
             if !matches!(be.id.as_str(),"minecraft:chest"|"minecraft:trapped_chest"|"minecraft:barrel"|"minecraft:hopper"){return Err(format!("unsupported persisted item container {}",be.id));}
             if !positions.insert((be.x,be.y,be.z)){return Err("duplicate persisted item container position".into());}
             let mut seen=std::collections::BTreeSet::new();
@@ -10598,6 +10689,18 @@ impl BlockWorld {
         for (pos, effects) in Self::beacon_effects_from_chunk(&self.chunks[&(cx, cz)]) {
             self.beacon_effects.insert(pos, effects);
         }
+        // `CrafterBlockEntity.loadAdditional` restores the grid and flags.
+        let crafter_chunk = self.chunks[&(cx, cz)].clone();
+        match Self::crafter_states_from_chunk(&crafter_chunk, self.component_context.as_ref()) {
+            Ok(states) => {
+                for (pos, runtime) in states { self.crafters.insert(pos, runtime); }
+            }
+            Err(error) => {
+                eprintln!("crafter storage chunk ({cx},{cz}): {error}");
+                self.component_storage_error = Some(error);
+                return;
+            }
+        }
         if dirty_on_insert {
             self.dirty_chunks.insert((cx, cz));
         }
@@ -11159,6 +11262,7 @@ impl BlockWorld {
                 let mut copy = chunk.clone();
                 self.embed_container_items(&mut copy)?;
                 self.embed_beacon_effects(&mut copy);
+                self.embed_crafter_state(&mut copy)?;
                 snapshots.push(copy);
             }
         }
@@ -13131,6 +13235,9 @@ impl BlockWorld {
         // `BeaconBlock` is a `BaseEntityBlock` too: it needs a persisted block
         // entity record so `primary_effect`/`secondary_effect` survive a save.
         let beacon_block = block_name_of(id) == "beacon";
+        // `CrafterBlock` is a `BaseEntityBlock` as well; without a record its
+        // grid and slot flags could never be written back.
+        let crafter_block = block_name_of(id) == "crafter";
         let old_id = {
             let chunk = match self.try_get_or_generate(cx, cz) {
                 Ok(chunk) => chunk,
@@ -13195,6 +13302,13 @@ impl BlockWorld {
             {
                 chunk.block_entities.push(crate::feature_placement::BlockEntity {
                     x, y, z, id: "minecraft:beacon".into(), data: crate::nbt::Compound::new(),
+                });
+            }
+            if crafter_block
+                && !chunk.block_entities.iter().any(|be| (be.x, be.y, be.z) == pos)
+            {
+                chunk.block_entities.push(crate::feature_placement::BlockEntity {
+                    x, y, z, id: "minecraft:crafter".into(), data: crate::nbt::Compound::new(),
                 });
             }
             previous
@@ -29715,6 +29829,45 @@ mod player_shift_input_tests {
         world.tick_crafters();
         assert!(!world.crafters[&pos].triggered);
         assert_eq!(world.crafters[&pos].grid[4].count, 1, "no second craft");
+    }
+
+    #[test]
+    fn crafter_grid_and_flags_survive_a_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_crafter_persist_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pos = (8, 64, 8);
+        {
+            let mut world = BlockWorld::with_storage(5211, &dir);
+            world.get_or_generate(0, 0);
+            world.set_block_with_props(pos, crate::worldgen::block_id("crafter").unwrap(),
+                &[("orientation", "north_up"), ("crafting", "false"), ("triggered", "false")]);
+            assert!(world.chunks[&(0, 0)].block_entities.iter()
+                .any(|be| (be.x, be.y, be.z) == pos && be.id == "minecraft:crafter"),
+                "placing a crafter must create its block entity record");
+            let mut runtime = crate::crafting::CrafterRuntime::default();
+            runtime.grid[4] = crate::inventory::Stack::of(ect_item("oak_log"), 3);
+            runtime.slot_disabled[0] = true;
+            runtime.slot_disabled[8] = true;
+            runtime.triggered = true;
+            runtime.refresh();
+            world.crafters.insert(pos, runtime.clone());
+            world.save_world().expect("the crafter state persists");
+        }
+        let mut reopened = BlockWorld::with_storage(5211, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        let restored = reopened.crafters.get(&pos).expect("the crafter state is restored");
+        assert_eq!(restored.grid[4].item, Some(ect_item("oak_log")));
+        assert_eq!(restored.grid[4].count, 3);
+        assert_eq!(restored.slot_disabled, [true, false, false, false, false, false, false, false, true],
+            "the disabled slot list round-trips");
+        assert!(restored.triggered, "the triggered bit round-trips");
+        assert_eq!(restored.result.count, 4, "the preview is recomputed on load");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
