@@ -148,6 +148,15 @@ mod player_water_movement_tests {
     }
 }
 
+fn attack_end_crystal(world: &mut crate::block_interaction::BlockWorld, player_key: u64, player_id: u32, target: u32) -> bool {
+    let Some(crystal) = world.end_crystals.remove(&target) else { return false };
+    world.end_crystals_dirty = true;
+    world.reset_attack_ticks(player_key);
+    let outcome = crate::mob_ai::explode_end_crystal(world, target, crystal.pos, Some(player_id));
+    queue_ai_outcome(world, &outcome);
+    true
+}
+
 /// Packet-level `SB_ATTACK` preflight used directly by the connection handler.
 /// 26.3 returns for an effective `PIERCING_WEAPON` before `Player#attack`; the
 /// server keeps that stack out of ordinary damage until the complete STAB path
@@ -3880,6 +3889,15 @@ async fn configuration_stage(
                         let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
                         continue;
                     }
+                    let crystal_hit = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        attack_end_crystal(&mut world, player_key, player_entity_id, target)
+                    };
+                    if crystal_hit {
+                        let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
+                        let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
+                        continue;
+                    }
                     // E151: 攻击矿车 → 破坏 + 掉落 minecart 物品（CB 73 + CB 1 + CB 101）。
                     let cart_pos = {
                         let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -6360,6 +6378,11 @@ fn queue_entity_tracking(
         tracked.push(TrackedAdd { id: tnt.id, origin: tnt.pos, range: entity_range(kind),
             add: tnt.add_packet(), pairing_packets: vec![(CB_SET_ENTITY_DATA, tnt.fuse_packet())] });
     }
+    for crystal in world.end_crystals.values() {
+        let kind = crate::entity_types::ENTITY_TYPES.id_of("end_crystal").expect("built-in end crystal") as u32;
+        tracked.push(TrackedAdd { id: crystal.id, origin: crystal.pos, range: entity_range(kind),
+            add: crystal.add_packet(), pairing_packets: crystal.metadata().into_iter().map(|data| (CB_SET_ENTITY_DATA, data)).collect() });
+    }
     // 矿车。
     for cart in world.minecarts.values() {
         let mut buf = Vec::new();
@@ -6869,6 +6892,35 @@ mod creeper_explosion_delivery_tests {
         assert_eq!(packets.iter().find(|entry| entry.only == Some(1)).unwrap().payload[32], 1);
         assert_eq!(packets.iter().find(|entry| entry.only == Some(2)).unwrap().payload[32], 0);
         assert!(packets.iter().all(|entry| entry.only != Some(3)));
+    }
+
+    #[test]
+    fn end_crystal_tracks_late_viewer_and_attack_explodes_once() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.get_or_generate(0, 0);
+        world.apply_game_rule("mob_griefing", Some("false")).unwrap();
+        world.set_block((9, 101, 8), crate::worldgen::STONE);
+        let crystal = crate::end_crystal::EndCrystal { id: 2010, pos: (8.5, 101.0, 8.5), show_bottom: false };
+        world.end_crystals.insert(crystal.id, crystal.clone());
+        world.register_broadcast_listener(10);
+        world.set_player_pos(10, (8.5, 100.0, 6.5));
+        world.join_vitals(10); world.join_inventory(10); world.join_player_entity(10);
+        world.set_player_chunk_view(10, (0, 0));
+        super::queue_entity_tracking(&mut world, 10);
+        let packets = world.take_broadcast(10);
+        assert!(packets.iter().any(|(id, body)| *id == super::CB_ADD_ENTITY && *body == crystal.add_packet()));
+        assert!(packets.iter().any(|(id, body)| *id == super::CB_SET_ENTITY_DATA && Some(body.clone()) == crystal.metadata()));
+        assert_eq!(super::sb_attack_admission(&world, 10, crystal.id, false), super::AttackAdmission::Admitted);
+        let player_id = world.player_entity_ids[&10];
+        assert!(super::attack_end_crystal(&mut world, 10, player_id, crystal.id));
+        assert!(!world.end_crystals.contains_key(&crystal.id));
+        assert!(!super::attack_end_crystal(&mut world, 10, player_id, crystal.id));
+        let packets = world.take_broadcast(10);
+        assert!(packets.iter().any(|(id, _)| *id == super::CB_REMOVE_ENTITIES));
+        assert!(packets.iter().any(|(id, _)| *id == crate::game_packets_data::CB_EXPLODE));
+        assert!(world.player_vitals(10).unwrap().health < 20.0);
+        assert_eq!(world.block((9, 101, 8)), Some(crate::worldgen::AIR),
+            "block-type crystal blasts do not obey the mob-griefing toggle");
     }
 
     #[test]

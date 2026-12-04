@@ -2554,6 +2554,24 @@ impl WorldStorage {
         crate::brewing::brewing_from_nbt_with_context(&root, context)
     }
 
+    pub fn save_end_crystals(&self, entities: &[crate::end_crystal::EndCrystal]) -> Result<(), String> {
+        if entities.len() > 100_000 || entities.iter().any(|entity| !entity.validate()) { return Err("invalid end crystals".into()); }
+        let data = serde_json::to_vec(entities).map_err(|error| format!("encode end crystals: {error}"))?;
+        install_component_file(&self.root().join("end_crystals.json"), &data, Some(&self.root().join("end_crystals.json_old")))
+    }
+    pub fn load_end_crystals(root: &Path) -> Result<Vec<crate::end_crystal::EndCrystal>, String> {
+        let path = root.join("end_crystals.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes, Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        if bytes.len() > 16 * 1024 * 1024 { return Err("end crystal sidecar is too large".into()); }
+        let entities: Vec<crate::end_crystal::EndCrystal> = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("parse {}: {error}", path.display()))?;
+        if entities.len() > 100_000 || entities.iter().any(|entity| !entity.validate()) { return Err("invalid end crystal sidecar".into()); }
+        Ok(entities)
+    }
+
     pub fn save_primed_tnt(&self, entities: &[crate::primed_tnt::PrimedTnt]) -> Result<(), String> {
         if entities.iter().any(|entity| !entity.validate()) {
             return Err("refusing to save invalid primed TNT".into());
@@ -2690,6 +2708,18 @@ impl WorldStorage {
 mod tests {
     use super::*;
     use crate::worldgen::{generate_chunk, WorldSection, AIR, HEIGHT, MIN_Y};
+
+    #[test]
+    fn invalid_end_crystal_sidecar_is_rejected_without_overwrite() {
+        let dir = temp_dir("invalid_end_crystal");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("end_crystals.json");
+        let bytes = b"[{invalid json}]";
+        std::fs::write(&path, bytes).unwrap();
+        assert!(WorldStorage::load_end_crystals(&dir).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn invalid_primed_tnt_sidecar_is_rejected_without_overwrite() {

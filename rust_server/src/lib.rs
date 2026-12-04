@@ -20,6 +20,7 @@ mod fluid_dynamics;
 mod mob_spawn;
 mod mob_ai;
 mod primed_tnt;
+mod end_crystal;
 mod projectile;
 mod piercing;
 mod attack_admission;

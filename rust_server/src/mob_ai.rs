@@ -942,7 +942,7 @@ impl MobAi {
                 Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { continue; }
             let center = (tnt.pos.0, tnt.pos.1 + 0.06125, tnt.pos.2);
             let before = outcome.block_updates.len();
-            let impulses = explode_impl(world, center, 4.0, Some(id), tnt.owner, true, outcome, || self.next_float());
+            let impulses = explode_impl(world, center, 4.0, Some(id), tnt.owner, true, false, outcome, || self.next_float());
             for (target, pos, impulse) in impulses.mobs {
                 let brain = self.brains.entry(target).or_insert_with(|| MobBrain::new(pos));
                 brain.kb_x += impulse.0; brain.vel_y += impulse.1; brain.kb_z += impulse.2;
@@ -1001,6 +1001,26 @@ pub fn explode(
     let _ = explode_with_random(world, center, radius, None, outcome, || random.next_float());
 }
 
+/// End crystal blast through the same block and damage consumers as TNT.
+pub(crate) fn explode_end_crystal(world: &mut BlockWorld, id: u32, center: (f64, f64, f64), owner: Option<u32>) -> AiOutcome {
+    let mut random = MobAi::new(world.seed ^ world.clock.game_time as u64);
+    let mut outcome = AiOutcome::default();
+    let impulses = explode_impl(world, center, 6.0, Some(id), owner, false, true, &mut outcome, || random.next_float());
+    for (target, pos, impulse) in impulses.mobs {
+        let velocity = {
+            let brain = world.mob_ai.brains.entry(target).or_insert_with(|| MobBrain::new(pos));
+            brain.kb_x += impulse.0; brain.vel_y += impulse.1; brain.kb_z += impulse.2;
+            (brain.kb_x, brain.vel_y, brain.kb_z)
+        };
+        world.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_MOTION,
+            crate::damage::encode_set_entity_motion(target as i32, velocity), pos, 160.0);
+    }
+    outcome.removed.push(id);
+    outcome.explosions.push(ExplosionInfo { id, pos: center, radius: 6.0, powered: false,
+        block_count: outcome.block_updates.len() as i32, player_knockback: impulses.players, interacts_with_blocks: true });
+    outcome
+}
+
 #[derive(Default)]
 struct BlastImpulses {
     players: Vec<(u64, (f64, f64, f64))>,
@@ -1023,7 +1043,7 @@ fn explode_with_random(
     outcome: &mut AiOutcome,
     mut next_float: impl FnMut() -> f32,
 ) -> BlastImpulses {
-    explode_impl(world, center, radius, source_id, source_id, false, outcome, &mut next_float)
+    explode_impl(world, center, radius, source_id, source_id, false, false, outcome, &mut next_float)
 }
 
 fn explode_impl(
@@ -1033,6 +1053,7 @@ fn explode_impl(
     source_id: Option<u32>,
     owner_id: Option<u32>,
     tnt: bool,
+    block_explosion: bool,
     outcome: &mut AiOutcome,
     mut next_float: impl FnMut() -> f32,
 ) -> BlastImpulses {
@@ -1095,7 +1116,7 @@ fn explode_impl(
             }
         }
     }
-    if !tnt && matches!(world.game_rules.get("minecraft:mob_griefing"),
+    if !tnt && !block_explosion && matches!(world.game_rules.get("minecraft:mob_griefing"),
         Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return impulses; }
     // ServerExplosion.calculateExplodedPositions traces the surface of a
     // 16-cube, draining power at each 0.3-block step. Compute the complete
@@ -1140,7 +1161,9 @@ fn explode_impl(
             }
             continue;
         }
-        if world.destroy_block_by_explosion(pos, radius, tnt).unwrap_or(false) {
+        let decay_rule = if block_explosion { "minecraft:block_explosion_drop_decay" }
+            else if tnt { "minecraft:tnt_explosion_drop_decay" } else { "minecraft:mob_explosion_drop_decay" };
+        if world.destroy_block_by_explosion_with_rule(pos, radius, decay_rule).unwrap_or(false) {
             outcome.block_updates.push((pos, AIR));
         }
     }

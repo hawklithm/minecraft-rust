@@ -1241,6 +1241,8 @@ pub struct BlockWorld {
     pub xp_orbs: std::collections::BTreeMap<u32, crate::xp_orb::ExperienceOrb>,
     pub(crate) primed_tnt: std::collections::BTreeMap<u32, crate::primed_tnt::PrimedTnt>,
     pub(crate) primed_tnt_dirty: bool,
+    pub(crate) end_crystals: std::collections::BTreeMap<u32, crate::end_crystal::EndCrystal>,
+    pub(crate) end_crystals_dirty: bool,
     /// Autosave gate for the XP-orb entity sidecar, including when the last orb
     /// was removed and an empty entity list must replace the previous save.
     pub(crate) xp_orbs_dirty: bool,
@@ -1524,6 +1526,31 @@ impl BlockWorld {
         self.spawn_primed_tnt(pos, owner, fuse, play_sound)
     }
 
+    fn place_end_crystal(&mut self, base: Pos) -> bool {
+        if !matches!(self.block(base).map(block_name_of), Some("obsidian" | "bedrock")) { return false; }
+        let Some(y) = base.1.checked_add(1) else { return false };
+        if self.block((base.0, y, base.2)) != Some(crate::worldgen::AIR) { return false; }
+        let aabb = crate::core::Aabb::new(base.0 as f64, y as f64, base.2 as f64,
+            base.0 as f64 + 1.0, y as f64 + 2.0, base.2 as f64 + 1.0);
+        if self.players.values().any(|&pos| aabb.intersects(&player_aabb(pos)))
+            || self.mobs.values().any(|mob| aabb.intersects(&mob_aabb(mob.pos(), mob.entity_type)))
+            || self.minecarts.values().any(|cart| aabb.intersects(&minecart_aabb(cart.pos())))
+            || self.dropped_items.values().any(|item| aabb.intersects(&item_entity_aabb(item.pos)))
+            || self.projectiles.values().any(|arrow| aabb.intersects(&arrow_aabb((arrow.x, arrow.y, arrow.z))))
+            || self.xp_orbs.values().any(|orb| aabb.intersects(&xp_orb_aabb((orb.x, orb.y, orb.z))))
+            || self.primed_tnt.values().any(|tnt| aabb.intersects(&crate::core::Aabb::new(
+                tnt.pos.0-0.49, tnt.pos.1, tnt.pos.2-0.49, tnt.pos.0+0.49, tnt.pos.1+0.98, tnt.pos.2+0.49)))
+            || self.end_crystals.values().any(|crystal| aabb.intersects(&crystal.bounds())) { return false; }
+        let id = self.take_entity_id();
+        let crystal = crate::end_crystal::EndCrystal { id, pos: (base.0 as f64 + 0.5, y as f64, base.2 as f64 + 0.5), show_bottom: false };
+        if !crystal.validate() { return false; }
+        self.broadcast_entity(crate::game_packets_data::CB_ADD_ENTITY, crystal.add_packet(), crystal.pos, 160.0);
+        if let Some(data) = crystal.metadata() { self.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_DATA, data, crystal.pos, 160.0); }
+        self.end_crystals.insert(id, crystal);
+        self.end_crystals_dirty = true;
+        true
+    }
+
     fn spawn_primed_tnt(&mut self, pos: Pos, owner: Option<u32>, fuse: i32, play_sound: bool) -> bool {
         if matches!(self.game_rules.get("minecraft:tnt_explodes"),
             Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) || !(1..=80).contains(&fuse) { return false; }
@@ -1627,6 +1654,8 @@ impl BlockWorld {
             xp_orbs: std::collections::BTreeMap::new(),
             primed_tnt: std::collections::BTreeMap::new(),
             primed_tnt_dirty: false,
+            end_crystals: std::collections::BTreeMap::new(),
+            end_crystals_dirty: false,
             xp_orbs_dirty: false,
             furnaces_dirty: false,
             brewing_stands: std::collections::BTreeMap::new(),
@@ -5008,6 +5037,11 @@ impl BlockWorld {
                 (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
             ));
         }
+        if let Some(crystal) = self.end_crystals.get(&target_id) {
+            let pos = crystal.pos;
+            return Some((crate::attack_admission::AttackTargetClass::Other, crystal.bounds(),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32)));
+        }
         if let Some(cart) = self.minecarts.get(&target_id) {
             let pos = cart.pos();
             return Some((
@@ -8304,6 +8338,11 @@ impl BlockWorld {
     }
 
     pub(crate) fn destroy_block_by_explosion(&mut self, pos: Pos, radius: f32, tnt: bool) -> Result<bool, String> {
+        let rule = if tnt { "minecraft:tnt_explosion_drop_decay" } else { "minecraft:mob_explosion_drop_decay" };
+        self.destroy_block_by_explosion_with_rule(pos, radius, rule)
+    }
+
+    pub(crate) fn destroy_block_by_explosion_with_rule(&mut self, pos: Pos, radius: f32, decay_rule: &str) -> Result<bool, String> {
         let Some(id) = self.block(pos) else { return Ok(false) };
         let name = block_name_of(id);
         if name == "air" { return Ok(false); }
@@ -8336,7 +8375,6 @@ impl BlockWorld {
             c.values.contains_key(&component_core::component_ids::CONTAINER_LOOT)) {
             return Err(format!("unresolved container loot at {pos:?}"));
         }
-        let decay_rule = if tnt { "minecraft:tnt_explosion_drop_decay" } else { "minecraft:mob_explosion_drop_decay" };
         let decay = matches!(self.game_rules.get(decay_rule),
             Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(true))));
         let drops = if block_drops {
@@ -8671,6 +8709,10 @@ impl BlockWorld {
             let id = world.take_entity_id();
             saved.id = id;
             world.primed_tnt.insert(id, saved);
+        }
+        for mut crystal in crate::storage::WorldStorage::load_end_crystals(storage.root())? {
+            crystal.id = world.take_entity_id();
+            world.end_crystals.insert(crystal.id, crystal);
         }
         world.storage = Some(storage);
         Ok(world)
@@ -9383,6 +9425,7 @@ impl BlockWorld {
             .collect();
         let xp_orbs: Vec<_> = self.xp_orbs.values().copied().collect();
         let primed_tnt: Vec<_> = self.primed_tnt.values().cloned().collect();
+        let end_crystals: Vec<_> = self.end_crystals.values().cloned().collect();
         let dropped_items: Vec<_> = self.dropped_items.values().cloned().collect();
         // The persisted settings carry the live size; a still-running lerp keeps
         // its remaining time so a reopen continues the same move. Computed before
@@ -9435,6 +9478,8 @@ impl BlockWorld {
         self.brewing_stands_dirty = false;
         storage.save_experience_orbs(&xp_orbs)?;
         self.xp_orbs_dirty = false;
+        storage.save_end_crystals(&end_crystals)?;
+        self.end_crystals_dirty = false;
         storage.save_primed_tnt(&primed_tnt)?;
         self.primed_tnt_dirty = false;
         storage.save_dropped_items(&dropped_items)?;
@@ -9653,6 +9698,7 @@ impl BlockWorld {
         if self.storage.is_none()
             || (self.dirty_chunks.is_empty()
                 && !self.xp_orbs_dirty
+                && !self.end_crystals_dirty
                 && !self.primed_tnt_dirty
                 && !self.furnaces_dirty
                 && !self.brewing_stands_dirty
@@ -13812,6 +13858,14 @@ impl PlayerInteraction {
             .get(held)
             .map(|item| item.name.clone())
             .unwrap_or_default();
+        if held_item_name == "end_crystal" {
+            if self.player_key.and_then(|key| world.player_vitals(key))
+                .is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return Vec::new(); }
+            if world.place_end_crystal(hit.pos) && !self.creative {
+                if let Some(key) = self.player_key { world.consume_hand_item(key, hit.hand); }
+            }
+            return Vec::new();
+        }
         if held_item_name == "ender_eye" && world.block(hit.pos).map(block_name_of) == Some("end_portal_frame") {
             if self.player_key.and_then(|key| world.player_vitals(key))
                 .is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return Vec::new(); }
@@ -15943,6 +15997,57 @@ mod tests {
             click: (0.5,1.0,0.5), inside: false, world_border_hit: false, sequence: 2 });
         assert!(world.inventories[&key].held().is_empty());
         assert_eq!(world.block((8,100,8)), crate::worldgen::block_id("end_portal"));
+    }
+
+    #[test]
+    fn end_crystal_placement_requires_empty_space_valid_base_and_no_entities() {
+        let mut world = BlockWorld::new(42);
+        let pos = (8,100,8);
+        world.set_block(pos, crate::worldgen::STONE);
+        assert!(!world.place_end_crystal(pos));
+        world.set_block(pos, crate::worldgen::block_id("bedrock").unwrap());
+        world.set_block((8,101,8), crate::worldgen::STONE);
+        assert!(!world.place_end_crystal(pos));
+        world.set_block((8,101,8), crate::worldgen::AIR);
+        world.set_player_pos(1, (8.5,101.0,8.5));
+        assert!(!world.place_end_crystal(pos));
+        world.set_player_pos(1, (4.0,101.0,4.0));
+        assert!(world.place_end_crystal(pos));
+        assert!(!world.place_end_crystal(pos));
+    }
+
+    #[test]
+    fn end_crystal_item_placement_and_sidecar_survive_cold_reload() {
+        let root = std::env::temp_dir().join(format!("re_minecraft_crystal_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let pos = (8, 100, 8); let key = 77;
+        {
+            let mut world = BlockWorld::with_storage(42, &root);
+            world.set_block(pos, crate::worldgen::block_id("obsidian").unwrap());
+            world.set_player_pos(key, (8.5, 100.0, 6.5)); world.join_vitals(key);
+            let item = crate::items::item_registry().id_of("end_crystal").unwrap() as u32;
+            world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(item, 2));
+            let mut action = PlayerInteraction::new(); action.player_key = Some(key);
+            let hit = BlockHit { hand:0, pos, direction:DIR_UP, click:(0.5,1.0,0.5), inside:false, world_border_hit:false, sequence:1 };
+            action.handle_use_item_on(&mut world, hit);
+            assert_eq!(world.end_crystals.len(), 1);
+            assert_eq!(world.inventories[&key].held().count, 1);
+            let crystal = world.end_crystals.values().next().unwrap();
+            assert_eq!(crystal.pos, (8.5, 101.0, 8.5)); assert!(!crystal.show_bottom);
+            action.handle_use_item_on(&mut world, hit);
+            assert_eq!(world.end_crystals.len(), 1, "existing crystal blocks placement");
+            assert_eq!(world.inventories[&key].held().count, 1);
+            world.save_world().unwrap();
+        }
+        let world = BlockWorld::with_storage(42, &root);
+        assert_eq!(world.end_crystals.len(), 1);
+        assert_eq!(world.end_crystals.values().next().unwrap().pos, (8.5, 101.0, 8.5));
+        assert!(!world.end_crystals.values().next().unwrap().show_bottom);
+        drop(world);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]
