@@ -68,6 +68,15 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::{BTreeMap, VecDeque};
 
+/// Chest tables extracted from the pinned 26.3 server data pack. The evaluator
+/// still rejects unsupported functions and conditions before changing a chest.
+pub fn builtin_chest_table(id: &str) -> Option<&'static str> {
+    static TABLES: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| serde_json::from_str(include_str!("../data/chest_loot_26_3.json"))
+        .expect("pinned chest loot tables must be valid JSON"))
+        .get(id).map(String::as_str)
+}
+
 pub trait LootRandom {
     fn next_float(&mut self) -> f32;
     fn next_int_bounded(&mut self, bound: i32) -> i32;
@@ -811,7 +820,11 @@ impl Entry {
                     quality: self.quality,
                 }])
             }
-            "empty" => (true, Vec::new()),
+            // Empty entries still participate in weighted selection; they
+            // merely emit no item if chosen.
+            "empty" => (true, vec![PendingItem {
+                name: String::new(), functions: Vec::new(), weight: self.weight, quality: self.quality,
+            }]),
             "alternatives" => {
                 for child in &self.children {
                     let (expanded, items) = child.expand(ctx, rng, state);
@@ -861,12 +874,13 @@ fn select_weighted(entries: &[&Entry], ctx: &LootContext, rng: &mut (impl LootRa
     }
     if candidates.is_empty() { return Vec::new(); }
     if candidates.len() == 1 {
-        return vec![candidates.pop().expect("one candidate").1];
+        let item = candidates.pop().expect("one candidate").1;
+        return if item.name.is_empty() { Vec::new() } else { vec![item] };
     }
     let mut pick = rng.next_int_bounded(total);
     for (weight, item) in candidates {
         pick -= weight;
-        if pick < 0 { return vec![item]; }
+        if pick < 0 { return if item.name.is_empty() { Vec::new() } else { vec![item] }; }
     }
     Vec::new()
 }
@@ -1058,6 +1072,19 @@ mod tests {
 
     fn item(name: &str) -> String {
         format!(r#"{{"type":"minecraft:item","name":"minecraft:{name}"}}"#)
+    }
+
+    #[test]
+    fn weighted_empty_entry_can_win_without_emitting_loot() {
+        let json = r#"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:empty","weight":4},{"type":"minecraft:item","name":"minecraft:diamond","weight":1}]}]}"#;
+        let mut empty = ScriptedRandom { ints: VecDeque::from([3]), ..Default::default() };
+        let result = evaluate_chest_with_random_status(json, &LootContext::default(), &mut empty);
+        assert!(result.complete);
+        assert!(result.drops.is_empty());
+        assert_eq!(empty.bounds, vec![5]);
+        let mut item = ScriptedRandom { ints: VecDeque::from([4]), ..Default::default() };
+        assert_eq!(evaluate_chest_with_random_status(json, &LootContext::default(), &mut item).drops,
+            vec![("diamond".to_string(), 1)]);
     }
 
     #[test]

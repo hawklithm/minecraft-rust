@@ -8094,18 +8094,19 @@ impl BlockWorld {
             Some(crate::nbt::Tag::Long(value)) => *value,
             _ => return Err("invalid container loot table seed".into()),
         };
-        let json = match table.as_str() {
-            // The legacy alias was emitted by older versions of this project.
-            "minecraft:chests/igloo_chest" | "minecraft:chests/igloo" =>
-                include_str!("../data/igloo_chest_loot_26_3.json"),
-            _ => return Err(format!("unsupported container loot table {table}")),
-        };
+        // The legacy alias was emitted by older versions of this project.
+        let canonical = if table == "minecraft:chests/igloo" { "minecraft:chests/igloo_chest" } else { table.as_str() };
+        let json = crate::loot_tables::builtin_chest_table(canonical)
+            .ok_or_else(|| format!("unsupported container loot table {table}"))?;
         let slots = self.block_entities.contents(pos).ok_or("container loot runtime is not loaded")?.to_vec();
         let mut seeded = crate::loot_tables::SeededChestRandom(crate::core::LegacyRandom::new(seed));
         let world_seed = self.seed as i64;
-        let random: &mut dyn crate::loot_tables::LootRandom = if seed == 0 {
-            self.random_sequences.get("minecraft:chests/igloo_chest", world_seed)
-        } else { &mut seeded };
+        let sequence = crate::loot_tables::table_random_sequence(json);
+        let random: &mut dyn crate::loot_tables::LootRandom = if seed != 0 {
+            &mut seeded
+        } else if let Some(sequence) = sequence.as_deref() {
+            self.random_sequences.get(sequence, world_seed)
+        } else { &mut self.loot_rng };
         let filled = crate::loot_tables::fill_chest_with_random(json, &crate::loot_tables::LootContext::default(), random, &slots)?;
         if !self.block_entities.set_slots(pos, &filled) { return Err("container disappeared during loot materialization".into()); }
         let entity = self.chunks.get_mut(&(pos.0 >> 4, pos.2 >> 4)).unwrap().block_entities.iter_mut()
@@ -15624,6 +15625,25 @@ mod tests {
     }
 
     #[test]
+    fn village_chest_uses_its_own_builtin_loot_table() {
+        let mut world = BlockWorld::new(42);
+        let pos = (8,100,8);
+        world.set_block(pos, crate::worldgen::block_id("chest").unwrap());
+        let entity = world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x,entity.y,entity.z) == pos).unwrap();
+        entity.data.put_string("LootTable", "minecraft:chests/village/village_armorer");
+        entity.data.put_long("LootTableSeed", 31);
+        world.materialize_container_loot(pos).unwrap();
+        let slots = world.block_entities.contents(pos).unwrap();
+        assert!(slots.iter().any(|item| !item.is_empty()));
+        let valid = ["bread", "iron_ingot", "iron_helmet", "emerald"]
+            .map(|name| crate::items::item_registry().id_of(name).unwrap() as u32);
+        assert!(slots.iter().filter_map(|stack| stack.item).all(|id| valid.contains(&id)));
+        assert!(world.chunks[&(0,0)].block_entities.iter().find(|entity|
+            (entity.x,entity.y,entity.z) == pos).unwrap().data.get("LootTable").is_none());
+    }
+
+    #[test]
     fn replacing_a_container_drops_its_contents_once_and_creates_a_fresh_runtime() {
         let root = std::env::temp_dir().join(format!("re_minecraft_container_replace_{}_{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -15671,7 +15691,7 @@ mod tests {
         world.set_block(pos, chest);
         world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
             .find(|entity| (entity.x,entity.y,entity.z) == pos).unwrap().data
-            .put_string("LootTable", "minecraft:chests/simple_dungeon");
+            .put_string("LootTable", "minecraft:chests/unknown_fixture");
         assert!(!world.set_block(pos, crate::worldgen::STONE));
         assert_eq!(world.block(pos), Some(chest));
         assert!(world.destroy_block_by_mob_explosion(pos, 3.0).is_err());
@@ -15750,7 +15770,7 @@ mod tests {
         world.set_block((8,100,8), chest);
         world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
             .find(|entity| (entity.x, entity.y, entity.z) == (8,100,8)).unwrap().data
-            .put_string("LootTable", "minecraft:chests/simple_dungeon");
+            .put_string("LootTable", "minecraft:chests/unknown_fixture");
         world.set_player_pos(key, (8.5,100.0,5.0));
         world.join_vitals(key);
         let eye = crate::items::item_registry().id_of("ender_eye").unwrap() as u32;
