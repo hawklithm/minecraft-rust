@@ -8216,17 +8216,29 @@ impl BlockWorld {
 
     /// Preflight portal replacement before consuming the final eye. Container
     /// contents and loot must be representable before any interior cell changes.
-    fn prepare_end_portal_container(&mut self, pos: Pos) -> Result<Option<(Vec<crate::inventory::Stack>, Vec<BlockDrop>)>, String> {
+    fn prepare_end_portal_block_entity(&mut self, pos: Pos) -> Result<Option<(Vec<crate::inventory::Stack>, Vec<BlockDrop>)>, String> {
         let Some(components) = self.loot_block_entity_components(pos)? else { return Ok(None) };
         let name = self.block(pos).map(block_name_of).ok_or("portal interior is not loaded")?;
-        if !matches!(name, "chest" | "trapped_chest" | "barrel" | "hopper") {
+        let container = matches!(name, "chest" | "trapped_chest" | "barrel" | "hopper");
+        let furnace = matches!(name, "furnace" | "blast_furnace" | "smoker");
+        let brewing = name == "brewing_stand";
+        if !(container || furnace || brewing) {
             return Err(format!("unsupported portal block entity at {pos:?}"));
         }
         if components.values.contains_key(&component_core::component_ids::CONTAINER_LOOT) {
             return Err(format!("unresolved portal container loot at {pos:?}"));
         }
-        let contents = self.block_entities.contents(pos)
-            .ok_or_else(|| format!("unloaded portal container at {pos:?}"))?.to_vec();
+        let contents = if container {
+            self.block_entities.contents(pos)
+                .ok_or_else(|| format!("unloaded portal container at {pos:?}"))?.to_vec()
+        } else { Vec::new() };
+        // Furnace and brewing contents are ejected by remove_block_entity.
+        if furnace && !self.furnaces.keys().any(|key| key.pos == pos) {
+            return Err(format!("unloaded portal furnace at {pos:?}"));
+        }
+        if brewing && !self.brewing_stands.keys().any(|key| key.pos == pos) {
+            return Err(format!("unloaded portal brewing stand at {pos:?}"));
+        }
         let block_drops = !matches!(self.game_rules.get("minecraft:block_drops"),
             Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false))));
         let drops = if block_drops {
@@ -13693,7 +13705,7 @@ impl PlayerInteraction {
             if let Some(center) = center {
                 for dx in -1..=1 { for dz in -1..=1 {
                     let pos = (center.0 + dx, center.1, center.2 + dz);
-                    let prepared = world.prepare_end_portal_container(pos);
+                    let prepared = world.prepare_end_portal_block_entity(pos);
                     if world.block(pos).is_none() || prepared.is_err() {
                         // Keep the last eye available until block-entity
                         // destruction is supported, so this can be retried.
@@ -15452,7 +15464,7 @@ mod tests {
     }
 
     #[test]
-    fn end_portal_replaces_loaded_chest_and_drops_contents() {
+    fn end_portal_replaces_loaded_containers_and_drops_contents() {
         let mut world = BlockWorld::new(42);
         let key = 621;
         let last = (8,100,6);
@@ -15468,6 +15480,22 @@ mod tests {
         world.block_entities.ensure_container(chest_pos, crate::block_entities::ContainerKind::Chest);
         let diamond = crate::items::item_registry().id_of("diamond").unwrap() as u32;
         assert_eq!(world.block_entities.insert_item(chest_pos, diamond, 3), 3);
+        let furnace_pos = (7,100,8);
+        let brew_pos = (9,100,8);
+        for (pos, name) in [(furnace_pos, "furnace"), (brew_pos, "brewing_stand")] {
+            world.set_block(pos, crate::worldgen::block_id(name).unwrap());
+            world.chunks.get_mut(&(0,0)).unwrap().block_entities.push(crate::feature_placement::BlockEntity {
+                x: pos.0, y: pos.1, z: pos.2, id: format!("minecraft:{name}"), data: crate::nbt::Compound::new(),
+            });
+        }
+        let iron = crate::items::item_registry().id_of("iron_ingot").unwrap() as u32;
+        let mut furnace = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        furnace.input = crate::inventory::Stack::of(iron, 4);
+        world.furnaces.insert(crate::furnace::FurnaceKey::new(furnace_pos), furnace);
+        let blaze = crate::items::item_registry().id_of("blaze_powder").unwrap() as u32;
+        let mut brewing = crate::brewing::BrewingStandRuntime::new();
+        brewing.set_slot(crate::brewing::SLOT_FUEL, crate::inventory::Stack::of(blaze, 2));
+        world.brewing_stands.insert(crate::brewing::BrewingStandKey::new(brew_pos), brewing);
         world.set_player_pos(key, (8.5,100.0,5.0));
         world.join_vitals(key);
         let eye = crate::items::item_registry().id_of("ender_eye").unwrap() as u32;
@@ -15481,6 +15509,12 @@ mod tests {
         assert!(world.dropped_items.values().any(|drop| drop.stack.item == Some(diamond) && drop.stack.count == 3));
         let chest_item = crate::items::item_registry().id_of("chest").unwrap() as u32;
         assert!(world.dropped_items.values().any(|drop| drop.stack.item == Some(chest_item)));
+        assert_eq!(world.block(furnace_pos), crate::worldgen::block_id("end_portal"));
+        assert_eq!(world.block(brew_pos), crate::worldgen::block_id("end_portal"));
+        assert!(!world.furnaces.contains_key(&crate::furnace::FurnaceKey::new(furnace_pos)));
+        assert!(!world.brewing_stands.contains_key(&crate::brewing::BrewingStandKey::new(brew_pos)));
+        assert!(world.dropped_items.values().any(|drop| drop.stack.item == Some(iron) && drop.stack.count == 4));
+        assert!(world.dropped_items.values().any(|drop| drop.stack.item == Some(blaze) && drop.stack.count == 2));
     }
 
     #[test]
