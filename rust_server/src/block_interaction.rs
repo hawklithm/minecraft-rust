@@ -3483,6 +3483,7 @@ impl BlockWorld {
         step.projectiles = self.tick_projectiles();
         step.minecarts = self.tick_minecarts_one_simulation_step();
         self.sync_minecart_riders();
+        self.tick_pressure_plates();
         step.redstone = self.tick_redstone();
         step.block_entities = self.tick_block_entities();
         step.item_moves = self.step_items();
@@ -8797,7 +8798,7 @@ impl BlockWorld {
         let (Some(base_x), Some(base_z)) = (cx.checked_mul(16), cz.checked_mul(16)) else { return };
         let ids: std::collections::HashSet<u32> = block_registry().iter()
             .filter(|(_, _, block)| matches!(block.name, "redstone_wire" | "redstone_block" | "lever" | "redstone_lamp")
-                || block.name.ends_with("_button"))
+                || block.name.ends_with("_button") || block.name.ends_with("_pressure_plate"))
             .map(|(id, _, _)| id as u32).collect();
         let mut positions = Vec::new();
         if let Some(chunk) = self.chunks.get(&(cx, cz)) {
@@ -8828,8 +8829,11 @@ impl BlockWorld {
                 }
             }
             "redstone_block" => self.redstone.set_static_source(pos, 15),
-            name if name == "lever" || name.ends_with("_button") => {
-                let power = if crate::state_props::state_value(self.state_at(pos), "powered") == Some("true") { 15 } else { 0 };
+            name if name == "lever" || name.ends_with("_button") || name.ends_with("_pressure_plate") => {
+                let state = self.state_at(pos);
+                let power = crate::state_props::state_value(state, "power")
+                    .and_then(|value| value.parse::<i32>().ok())
+                    .unwrap_or_else(|| if crate::state_props::state_value(state, "powered") == Some("true") { 15 } else { 0 });
                 self.redstone.set_static_source(pos, power);
             }
             "redstone_lamp" => {
@@ -8841,6 +8845,79 @@ impl BlockWorld {
                     self.redstone.devices.remove(&pos);
                     self.redstone.cancel_scheduled(pos);
                 }
+            }
+        }
+    }
+
+    fn pressure_plate_signal(&self, pos: Pos, name: &str) -> i32 {
+        let overlaps = |center: (f64, f64, f64), width: f64, height: f64| {
+            let (x, y, z) = center;
+            x.is_finite() && y.is_finite() && z.is_finite()
+                && x + width / 2.0 > pos.0 as f64 + 0.0625
+                && x - width / 2.0 < pos.0 as f64 + 0.9375
+                && z + width / 2.0 > pos.2 as f64 + 0.0625
+                && z - width / 2.0 < pos.2 as f64 + 0.9375
+                && y + height > pos.1 as f64 && y < pos.1 as f64 + 0.25
+        };
+        let players = self.players.iter().filter(|(key, point)| {
+            self.player_vitals(**key).is_none_or(|v| v.game_mode != crate::vitals::GameMode::Spectator)
+                && overlaps(**point, 0.6, 1.8)
+        }).count();
+        let mobs = self.mobs.values().filter(|mob| {
+            crate::entity_types::ENTITY_TYPES.by_id(mob.entity_type as usize).is_some_and(|kind| {
+                let scale = if mob.is_baby() { 0.5 } else { 1.0 };
+                overlaps(mob.pos(), kind.width as f64 * scale, kind.height as f64 * scale)
+            })
+        }).count();
+        let mut count = players + mobs;
+        if !matches!(name, "stone_pressure_plate" | "polished_blackstone_pressure_plate") {
+            count += self.dropped_items.values().filter(|item| overlaps(item.pos, 0.25, 0.25)).count();
+            count += self.projectiles.values().filter(|arrow| overlaps((arrow.x, arrow.y, arrow.z), 0.5, 0.5)).count();
+            count += self.minecarts.values().filter(|cart| overlaps(cart.pos(), 0.98, 0.7)).count();
+            count += self.primed_tnt.values().filter(|tnt| overlaps(tnt.pos, 0.98, 0.98)).count();
+            count += self.xp_orbs.values().filter(|orb| overlaps((orb.x, orb.y, orb.z), 0.5, 0.5)).count();
+        }
+        match name {
+            "light_weighted_pressure_plate" => count.min(15) as i32,
+            "heavy_weighted_pressure_plate" => ((count.min(150) * 15 + 149) / 150) as i32,
+            _ => if count > 0 { 15 } else { 0 },
+        }
+    }
+
+    fn update_pressure_plate(&mut self, pos: Pos, id: u32) {
+        let name = block_name_of(id);
+        let power = self.pressure_plate_signal(pos, name);
+        let state = self.state_at(pos);
+        let current = crate::state_props::state_value(state, "power")
+            .and_then(|value| value.parse::<i32>().ok())
+            .unwrap_or_else(|| if crate::state_props::state_value(state, "powered") == Some("true") { 15 } else { 0 });
+        if current != power {
+            let value = power.to_string();
+            let properties = if name.contains("weighted_pressure_plate") { vec![("power", value.as_str())] }
+                else { vec![("powered", if power > 0 { "true" } else { "false" })] };
+            self.set_block_with_props(pos, id, &properties);
+        }
+        if power > 0 {
+            let delay = if name.contains("weighted_pressure_plate") { 10 } else { 20 };
+            self.block_ticks.reschedule_block_at(id, pos, self.block_ticks.ticks.saturating_add(delay),
+                crate::block_ticks::TickPriority::Normal);
+        }
+    }
+
+    fn tick_pressure_plates(&mut self) {
+        let mut plates: Vec<_> = self.redstone.devices.keys().filter_map(|&pos| {
+            self.block(pos).filter(|id| block_name_of(*id).ends_with("_pressure_plate")).map(|id| (pos, id))
+        }).collect();
+        plates.sort_unstable();
+        for (pos, id) in plates {
+            let state = self.state_at(pos);
+            let active = crate::state_props::state_value(state, "powered") == Some("true")
+                || crate::state_props::state_value(state, "power").and_then(|v| v.parse::<u8>().ok()).is_some_and(|p| p > 0);
+            if !active && self.pressure_plate_signal(pos, block_name_of(id)) > 0 {
+                self.update_pressure_plate(pos, id);
+            } else if active && !self.block_ticks.has_typed_tick(id, pos) {
+                let delay = if block_name_of(id).contains("weighted_pressure_plate") { 10 } else { 20 };
+                self.block_ticks.schedule_block(id, pos, delay, crate::block_ticks::TickPriority::Normal);
             }
         }
     }
@@ -10472,6 +10549,15 @@ impl BlockWorld {
                 continue;
             }
             if self.can_survive(id, pos) {
+                if block_name_of(id).ends_with("_pressure_plate") {
+                    let state = self.state_at(pos);
+                    if crate::state_props::state_value(state, "powered") == Some("true")
+                        || crate::state_props::state_value(state, "power").and_then(|v| v.parse::<u8>().ok()).is_some_and(|p| p > 0) {
+                        self.update_pressure_plate(pos, id);
+                        removed.push((pos, id));
+                    }
+                    continue;
+                }
                 if block_name_of(id).ends_with("_button")
                     && crate::state_props::state_value(self.state_at(pos), "powered") == Some("true") {
                     if let Some((_, mut properties)) = crate::state_props::state_values(self.state_at(pos)) {
@@ -25236,6 +25322,74 @@ mod e71_tests {
             assert!(path.starts_with(&temp) && path != temp);
             std::fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    #[test]
+    fn pressure_plate_world_counts_entities_and_rechecks_after_delay() {
+        let mut world = BlockWorld::new(42);
+        let positions = [(4, 100, 5), (7, 100, 5), (10, 100, 5), (13, 100, 5)];
+        let names = ["stone_pressure_plate", "oak_pressure_plate", "light_weighted_pressure_plate", "heavy_weighted_pressure_plate"];
+        for (pos, name) in positions.into_iter().zip(names) {
+            world.set_block((pos.0, pos.1 - 1, pos.2), crate::worldgen::STONE);
+            world.set_block(pos, block_registry().id_of(name).unwrap() as u32);
+        }
+        let item = crate::items::item_registry().id_of("dirt").unwrap() as u32;
+        let mut next_id = 100;
+        for (pos, quantity) in [(positions[0], 1), (positions[1], 1), (positions[2], 3), (positions[3], 11)] {
+            for _ in 0..quantity {
+                let drop = crate::inventory::DroppedItem::from_stack(next_id,
+                    (pos.0 as f64 + 0.5, pos.1 as f64 + 0.05, pos.2 as f64 + 0.5), crate::inventory::Stack::of(item, 1));
+                world.dropped_items.insert(next_id, drop);
+                next_id += 1;
+            }
+        }
+        world.tick_pressure_plates();
+        assert_eq!(crate::state_props::state_value(world.state_at(positions[0]), "powered"), Some("false"), "stone ignores items");
+        assert_eq!(crate::state_props::state_value(world.state_at(positions[1]), "powered"), Some("true"));
+        assert_eq!(crate::state_props::state_value(world.state_at(positions[2]), "power"), Some("3"));
+        assert_eq!(crate::state_props::state_value(world.state_at(positions[3]), "power"), Some("2"));
+        world.set_player_pos(1, (4.5, 100.05, 5.5));
+        world.join_vitals(1);
+        world.tick_pressure_plates();
+        assert_eq!(crate::state_props::state_value(world.state_at(positions[0]), "powered"), Some("true"));
+        world.set_player_pos(1, (30.0, 100.0, 5.5));
+        for _ in 0..19 { world.tick_block_ticks(); }
+        assert_eq!(crate::state_props::state_value(world.state_at(positions[0]), "powered"), Some("true"));
+        world.tick_block_ticks();
+        assert_eq!(crate::state_props::state_value(world.state_at(positions[0]), "powered"), Some("false"));
+        assert_eq!(world.redstone.devices[&positions[0]].power, 0);
+    }
+
+    #[test]
+    fn pressure_plate_scheduled_release_survives_cold_restart() {
+        let dir = std::env::temp_dir().join(format!("re_minecraft_plate_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let pos = (5, 100, 5);
+        let plate = block_registry().id_of("stone_pressure_plate").unwrap() as u32;
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.set_block((5, 99, 5), crate::worldgen::STONE);
+            world.set_block(pos, plate);
+            world.set_player_pos(1, (5.5, 100.05, 5.5));
+            world.join_vitals(1);
+            world.tick_pressure_plates();
+            assert_eq!(crate::state_props::state_value(world.state_at(pos), "powered"), Some("true"));
+            for _ in 0..5 { world.tick_block_ticks(); }
+            world.clock.game_time = world.block_ticks.ticks as i64;
+            world.save_world().unwrap();
+        }
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+            for _ in 0..14 { world.tick_block_ticks(); }
+            assert_eq!(crate::state_props::state_value(world.state_at(pos), "powered"), Some("true"));
+            world.tick_block_ticks();
+            assert_eq!(crate::state_props::state_value(world.state_at(pos), "powered"), Some("false"));
+        }
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap();
+        assert!(path.starts_with(&temp) && path != temp);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

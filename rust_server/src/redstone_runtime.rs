@@ -30,7 +30,7 @@
 //!   moving-block entities (CB 36): piston movement is an instantaneous
 //!   block-id migration with the vanilla 12-block limit.
 //! - World placements and loaded chunks register wire, redstone blocks,
-//!   levers, buttons and lamps. Other production devices are not yet registered here.
+//!   levers, buttons, pressure plates and lamps. Other production devices are not yet registered here.
 
 use std::collections::{BTreeMap, HashMap};
 
