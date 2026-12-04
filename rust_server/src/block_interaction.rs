@@ -1167,6 +1167,7 @@ pub struct BlockWorld {
     /// broadcast
 /// packets.
     pub scoreboard: crate::scores::Scoreboard,
+    pub(crate) team_saved_data: crate::scores::TeamSavedData,
     /// E98: state-aware placements waiting to be broadcast as CB 5. Filled by
     /// `set_block_with_props` (RCON `setblock ...[k=v]`, later interactive
     /// placement) and drained once per game tick by the connection
@@ -1646,6 +1647,7 @@ impl BlockWorld {
             difficulty: crate::food::Difficulty::Normal,
             natural_regen: true,
             scoreboard: crate::scores::Scoreboard::default(),
+            team_saved_data: crate::scores::TeamSavedData::default(),
             tame_states: std::collections::BTreeMap::new(),
             player_uuids: std::collections::BTreeMap::new(),
             player_session_tokens: std::collections::BTreeMap::new(),
@@ -8152,6 +8154,8 @@ impl BlockWorld {
         let clocks_on_disk = crate::clock_saved_data::WorldClocksSavedData::read(&clocks_path)?;
         let weather_on_disk = crate::clock_saved_data::WeatherSavedData::read(&weather_path)?;
         let rules_on_disk = crate::game_rules_saved_data::GameRulesSavedData::read(&rules_path)?;
+        let (team_saved_data, teams) = crate::scores::TeamSavedData::read(dir)?;
+        team_saved_data.validate_writable()?;
         let border_on_disk = crate::world_border_saved_data::WorldBorderSavedData::read(&border_path)?;
         let random_sequences = random_sequences_on_disk
             .unwrap_or_else(crate::random_sequences::RandomSequences::default);
@@ -8200,6 +8204,8 @@ impl BlockWorld {
         )?;
         let worldgen_plan = crate::worldgen_plan::WorldgenPlan::from_saved_data(&saved_world_gen)?;
         let mut world = BlockWorld::new(seed);
+        world.team_saved_data = team_saved_data;
+        world.scoreboard.teams = teams;
         world.component_context=context;
         world.worldgen_plan = worldgen_plan;
         let mut storage = crate::storage::WorldStorage::try_open_with_seed(dir, seed as i64)?;
@@ -8879,6 +8885,7 @@ impl BlockWorld {
     pub fn save_world(&mut self) -> Result<(), String> {
         let mut cleared_native_import_chunks = Vec::new();
         if let Some(error)=&self.component_storage_error{return Err(error.clone());}
+        self.team_saved_data.validate_writable()?;
         self.retry_pending_uuid_player_saves()?;
         let light_updates = self.take_light_updates();
         self.pending_light_updates.extend(light_updates);
@@ -9051,6 +9058,7 @@ impl BlockWorld {
         self.game_rules.save(
             &crate::game_rules_saved_data::GameRulesSavedData::sidecar_path(&world_dir),
         )?;
+        self.team_saved_data.save(&world_dir, &self.scoreboard.teams)?;
         let game_ticks = self.clock.game_time.max(0) as u64;
         let cleared_in_flushed_snapshots: std::collections::BTreeSet<(i32, i32)> = snapshots.iter()
             .filter(|chunk| chunk.native_block_ticks.is_none() && chunk.native_fluid_ticks.is_none())

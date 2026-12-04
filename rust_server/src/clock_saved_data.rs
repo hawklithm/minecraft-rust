@@ -387,7 +387,7 @@ fn validate_envelope(root: &Compound, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn decode_gzip_root(bytes: &[u8], kind: &str) -> Result<(Compound, Option<String>), String> {
+pub(crate) fn decode_gzip_root(bytes: &[u8], kind: &str) -> Result<(Compound, Option<String>), String> {
     let mut decoder = GzDecoder::new(bytes);
     let mut raw = Vec::new();
     decoder
@@ -407,7 +407,7 @@ fn decode_gzip_root(bytes: &[u8], kind: &str) -> Result<(Compound, Option<String
     Ok((root, unrepresentable_unknown))
 }
 
-fn encode_gzip_root(root: &Compound, kind: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_gzip_root(root: &Compound, kind: &str) -> Result<Vec<u8>, String> {
     let raw =
         nbt::to_bytes_checked(root, "").map_err(|error| format!("encode {kind} NBT: {error:?}"))?;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -467,7 +467,7 @@ pub(crate) fn install_same_directory(path: &Path, bytes: &[u8]) -> Result<(), St
 // few legal wire forms exactly. Keep those records readable, but refuse writes.
 pub(crate) fn scan_nbt_losses(bytes: &[u8], saved_kind: &str) -> Result<Option<String>, String> {
     match saved_kind {
-        "world_clocks" | "weather" | "game_rules" | "world_border" | "random_sequences" => {}
+        "world_clocks" | "weather" | "game_rules" | "world_border" | "random_sequences" | "scoreboard" => {}
         _ => return Err("unsupported saved-data kind".into()),
     }
     struct Cursor<'a> {

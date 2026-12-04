@@ -225,6 +225,107 @@ impl Scoreboard {
     }
 }
 
+/// Retain the full Native scoreboard document while updating supported team fields.
+#[derive(Debug, Clone)]
+pub struct TeamSavedData {
+    root: crate::nbt::Compound,
+    present: bool,
+    unrepresentable: Option<String>,
+}
+
+impl Default for TeamSavedData {
+    fn default() -> Self {
+        let mut root = crate::nbt::Compound::new();
+        root.put_int("DataVersion", 5023).put_compound("data", crate::nbt::Compound::new());
+        Self { root, present: false, unrepresentable: None }
+    }
+}
+
+impl TeamSavedData {
+    pub fn path(root: &std::path::Path) -> std::path::PathBuf { root.join("data/minecraft/scoreboard.dat") }
+
+    pub fn read(root: &std::path::Path) -> Result<(Self, HashMap<String, Team>), String> {
+        use crate::nbt::{Compound, Tag};
+        let path = Self::path(root);
+        let bytes = crate::clock_saved_data::read_bounded(&path, "scoreboard")?;
+        let (document, unrepresentable, present) = if let Some(bytes) = bytes {
+            let (document, loss) = crate::clock_saved_data::decode_gzip_root(&bytes, "scoreboard")?;
+            (document, loss, true)
+        } else {
+            let mut document = Compound::new();
+            document.put_int("DataVersion", 5023).put_compound("data", Compound::new());
+            (document, None, false)
+        };
+        if document.get_int("DataVersion") != Some(5023) { return Err("unsupported scoreboard DataVersion".into()); }
+        let data = document.get_compound("data").ok_or("scoreboard lacks data compound")?;
+        let mut teams = HashMap::new();
+        let mut players = std::collections::HashSet::new();
+        if let Some(tag) = data.get("Teams") {
+            let Tag::List(entries) = tag else { return Err("scoreboard Teams must be a list".into()) };
+            for entry in entries {
+                let Tag::Compound(entry) = entry else { return Err("scoreboard team must be a compound".into()) };
+                let name = entry.get_string("Name").ok_or("scoreboard team lacks Name")?;
+                let friendly_fire = match entry.get("AllowFriendlyFire") { None => true, Some(Tag::Byte(v)) => *v != 0, _ => return Err("invalid AllowFriendlyFire".into()) };
+                let mut team = Team { friendly_fire, ..Team::default() };
+                if let Some(tag) = entry.get("Players") {
+                    let Tag::List(members) = tag else { return Err("team Players must be a list".into()) };
+                    for member in members {
+                        let Tag::String(name) = member else { return Err("team player must be a string".into()) };
+                        if !players.insert(name.clone()) { return Err("duplicate scoreboard team member".into()); }
+                        team.members.push(name.clone());
+                    }
+                }
+                if teams.insert(name.to_owned(), team).is_some() { return Err("duplicate scoreboard team".into()); }
+            }
+        }
+        Ok((Self { root: document, present, unrepresentable }, teams))
+    }
+
+    pub fn forget_team(&mut self, name: &str) {
+        use crate::nbt::Tag;
+        if let Some(mut data) = self.root.get_compound("data").cloned() {
+            if let Some(entries) = data.get_list("Teams") {
+                let retained = entries.iter().filter(|entry| !matches!(entry,
+                    Tag::Compound(record) if record.get_string("Name") == Some(name))).cloned().collect();
+                data.put_list("Teams", retained);
+                self.root.put_compound("data", data);
+            }
+        }
+    }
+
+    pub fn validate_writable(&self) -> Result<(), String> {
+        if let Some(reason) = &self.unrepresentable { return Err(format!("scoreboard cannot be written losslessly: {reason}")); }
+        Ok(())
+    }
+
+    pub fn save(&mut self, root: &std::path::Path, teams: &HashMap<String, Team>) -> Result<(), String> {
+        use crate::nbt::{Compound, Tag};
+        self.validate_writable()?;
+        if !self.present && teams.is_empty() { return Ok(()); }
+        let mut data = self.root.get_compound("data").ok_or("scoreboard lacks data")?.clone();
+        let original = data.get_list("Teams").cloned().unwrap_or_default();
+        let mut names: Vec<_> = teams.keys().collect(); names.sort();
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            let team = &teams[name];
+            let mut entry = original.iter().find_map(|tag| match tag {
+                Tag::Compound(entry) if entry.get_string("Name") == Some(name.as_str()) => Some(entry.clone()),
+                _ => None,
+            }).unwrap_or_else(Compound::new);
+            entry.put_string("Name", name);
+            entry.put_bool("AllowFriendlyFire", team.friendly_fire);
+            entry.put_list("Players", team.members.iter().cloned().map(Tag::String).collect());
+            entries.push(Tag::Compound(entry));
+        }
+        data.put_list("Teams", entries);
+        let mut next = self.root.clone(); next.put_compound("data", data);
+        let bytes = crate::clock_saved_data::encode_gzip_root(&next, "scoreboard")?;
+        crate::clock_saved_data::install_same_directory(&Self::path(root), &bytes)?;
+        self.root = next; self.present = true;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +367,61 @@ mod tests {
         assert_eq!(sb.score_of("Steve", "kills"), Some(10));
         sb.reset_score("Steve", "kills");
         assert_eq!(sb.score_of("Steve", "kills"), None);
+    }
+
+    #[test]
+    fn team_saved_data_cold_reopens_and_preserves_unmodeled_scoreboard_fields() {
+        use crate::nbt::{Compound, Tag};
+        let dir = std::env::temp_dir().join(format!("mc_scoreboard_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut team = Compound::new();
+        team.put_string("Name", "red").put_bool("AllowFriendlyFire", false)
+            .put_string("CollisionRule", "never").put_list("Players", vec![Tag::String("Alice".into())]);
+        let mut data = Compound::new();
+        data.put_string("OtherData", "preserve").put_list("Teams", vec![Tag::Compound(team)]);
+        let mut root = Compound::new(); root.put_int("DataVersion", 5023).put_compound("data", data);
+        let bytes = crate::clock_saved_data::encode_gzip_root(&root, "scoreboard").unwrap();
+        crate::clock_saved_data::install_same_directory(&super::TeamSavedData::path(&dir), &bytes).unwrap();
+        let context = std::sync::Arc::new(component_core::registry_context::RegistryContext::default());
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context.clone()).unwrap();
+        assert_eq!(world.scoreboard.team_of("Alice"), Some("red"));
+        assert!(!world.scoreboard.teams["red"].friendly_fire);
+        world.scoreboard.join_team("red", "Bob").unwrap();
+        world.save_world().unwrap();
+        drop(world);
+        let mut reopened = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context).unwrap();
+        assert_eq!(reopened.scoreboard.team_of("Bob"), Some("red"));
+        assert!(!reopened.scoreboard.teams["red"].friendly_fire);
+        let bytes = std::fs::read(super::TeamSavedData::path(&dir)).unwrap();
+        let (saved, loss) = crate::clock_saved_data::decode_gzip_root(&bytes, "scoreboard").unwrap();
+        assert!(loss.is_none());
+        let data = saved.get_compound("data").unwrap();
+        assert_eq!(data.get_string("OtherData"), Some("preserve"));
+        let Tag::Compound(team) = &data.get_list("Teams").unwrap()[0] else { panic!("team compound") };
+        assert_eq!(team.get_string("CollisionRule"), Some("never"));
+        reopened.scoreboard.teams.remove("red");
+        reopened.team_saved_data.forget_team("red");
+        reopened.scoreboard.add_team("red").unwrap();
+        reopened.save_world().unwrap();
+        let bytes = std::fs::read(super::TeamSavedData::path(&dir)).unwrap();
+        let (saved, _) = crate::clock_saved_data::decode_gzip_root(&bytes, "scoreboard").unwrap();
+        let Tag::Compound(recreated) = &saved.get_compound("data").unwrap().get_list("Teams").unwrap()[0] else { panic!("team compound") };
+        assert!(!recreated.contains("CollisionRule"), "recreated teams do not inherit deleted data");
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_scoreboard_refuses_world_open_without_replacing_file() {
+        let dir = std::env::temp_dir().join(format!("mc_bad_scoreboard_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let path = super::TeamSavedData::path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"invalid scoreboard").unwrap();
+        let context = std::sync::Arc::new(component_core::registry_context::RegistryContext::default());
+        assert!(crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid scoreboard");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

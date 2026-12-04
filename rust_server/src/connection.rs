@@ -12024,6 +12024,7 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 }
                 ["remove", name] => {
                     if w.scoreboard.teams.remove(*name).is_none() { return "Unknown team".into(); }
+                    w.team_saved_data.forget_team(name);
                     w.broadcast(crate::game_packets_data::CB_SET_PLAYER_TEAM, crate::game_packets_extra::encode_set_player_team_team_remove(name));
                     format!("Removed team {name}")
                 }
