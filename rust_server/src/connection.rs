@@ -10409,7 +10409,7 @@ fn resolve_command_players(world: &crate::block_interaction::BlockWorld, source:
     }
     let origin = source_key.and_then(|key| world.players.get(&key).copied())
         .unwrap_or((0.0, 64.0, 0.0));
-    let candidates: Vec<crate::selectors::SelectorCandidate> = online.iter()
+    let mut candidates: Vec<crate::selectors::SelectorCandidate> = online.iter()
         .map(|(key, name)| crate::selectors::SelectorCandidate {
             key: *key,
             name: name.clone(),
@@ -10433,9 +10433,97 @@ fn resolve_command_players(world: &crate::block_interaction::BlockWorld, source:
             level: world.player_vitals(*key).map_or(0, |vitals| vitals.xp_level),
         })
         .collect();
+    // `@e` must not enter this player-keyed resolver: its ids are mob entity ids,
+    // and every caller here treats the result as a player key, so a numeric
+    // collision would mutate a real player. Non-player entities are exposed
+    // through `resolve_command_entities` instead.
+    if selector.kind == crate::selectors::SelectorKind::AllEntities {
+        return Err("Use an entity-targeting command for @e".into());
+    }
     let targets = crate::selectors::resolve(&selector, &candidates, origin);
     if targets.is_empty() { Err("No matching player".into()) } else { Ok(targets) }
 
+}
+
+/// A resolved command target that remembers whether it names a player runtime
+/// key or a mob entity id, so callers never confuse the two id spaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandEntity {
+    Player(u64),
+    Mob(u32),
+}
+
+/// `EntitySelector.findEntities` over players **and** the Overworld mob runtime.
+/// Unlike `resolve_command_players`, the result carries its id space.
+pub(crate) fn resolve_command_entities(
+    world: &crate::block_interaction::BlockWorld,
+    source: Option<[u8; 16]>,
+    target: &str,
+) -> Result<Vec<CommandEntity>, String> {
+    let selector = crate::selectors::Selector::parse(target)?;
+    let source_key = source.and_then(|uuid| world.player_uuids.iter()
+        .find_map(|(&key, &candidate)| (candidate == uuid
+            && world.player_names.contains_key(&key) && world.inventories.contains_key(&key)).then_some(key)));
+    if selector.kind == crate::selectors::SelectorKind::SelfEntity && selector.name.is_none() {
+        return source_key.map(|key| vec![CommandEntity::Player(key)])
+            .ok_or_else(|| "No matching entity".into());
+    }
+    let origin = source_key.and_then(|key| world.players.get(&key).copied())
+        .unwrap_or((0.0, 64.0, 0.0));
+    // Only the Overworld runtime is addressable here; a non-Overworld executor
+    // sees its own dimension's players but not the shared Overworld mob map.
+    let over_world = source_key.map(|key| world.player_dimension(key))
+        .is_none_or(|dimension| dimension == crate::storage::DimensionKey::Overworld);
+    let mut candidates: Vec<crate::selectors::SelectorCandidate> = Vec::new();
+    for (&key, name) in &world.player_names {
+        if !world.inventories.contains_key(&key) { continue; }
+        candidates.push(crate::selectors::SelectorCandidate {
+            key,
+            name: name.clone(),
+            gamemode: world.player_vitals(key).map(|vitals| match vitals.game_mode {
+                crate::vitals::GameMode::Survival => crate::selectors::GamemodeFilter::Survival,
+                crate::vitals::GameMode::Creative => crate::selectors::GamemodeFilter::Creative,
+                crate::vitals::GameMode::Adventure => crate::selectors::GamemodeFilter::Adventure,
+                crate::vitals::GameMode::Spectator => crate::selectors::GamemodeFilter::Spectator,
+            }),
+            position: world.players.get(&key).copied().unwrap_or((0.0, 64.0, 0.0)),
+            rotation: world.player_rot.get(&key).map(|(yaw, pitch)| {
+                (f64::from(*yaw), f64::from(*pitch))
+            }).unwrap_or((0.0, 0.0)),
+            entity_type: "minecraft:player".into(),
+            tags: Vec::new(),
+            team: world.scoreboard.team_of(name).map(str::to_string),
+            level: world.player_vitals(key).map_or(0, |vitals| vitals.xp_level),
+        });
+    }
+    if over_world && selector.kind == crate::selectors::SelectorKind::AllEntities {
+        for (&entity_id, mob) in &world.mobs {
+            let path = crate::entity_types::ENTITY_TYPES.by_id(mob.entity_type as usize)
+                .map(|entity| format!("minecraft:{}", entity.path))
+                .unwrap_or_default();
+            candidates.push(crate::selectors::SelectorCandidate {
+                key: u64::from(entity_id),
+                name: String::new(),
+                gamemode: None,
+                position: mob.pos(),
+                rotation: (0.0, 0.0),
+                entity_type: path,
+                tags: Vec::new(),
+                team: None,
+                level: 0,
+            });
+        }
+    }
+    let resolved = crate::selectors::resolve(&selector, &candidates, origin);
+    if resolved.is_empty() { return Err("No matching entity".into()); }
+    Ok(resolved.into_iter().map(|key| {
+        // A candidate key is a player key when an online player owns it.
+        if world.inventories.contains_key(&key) {
+            CommandEntity::Player(key)
+        } else {
+            CommandEntity::Mob(key as u32)
+        }
+    }).collect())
 }
 
 fn give_command(state: &Arc<ServerState>, source: Option<[u8; 16]>, parts: &[&str]) -> String {
@@ -10556,6 +10644,69 @@ mod dispatch_player_command_tests {
         // A selector matching nobody reports the native failure.
         let empty = dispatch_command(&state, source, "gamemode creative @a[name=Nobody]").unwrap();
         assert!(empty.contains("No matching player"), "got {empty:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn at_e_sees_mobs_without_confusing_their_ids_for_player_keys() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            for (key, name, uuid, x) in [
+                (1, "Gamemaster", [0x11; 16], 0.0),
+                (2, "Alice", [0x22; 16], 2.0),
+            ] {
+                world.register_player_name(key, name);
+                world.player_uuids.insert(key, uuid);
+                world.set_player_pos(key, (x, 64.0, 0.0));
+                world.join_inventory(key);
+                world.join_vitals(key);
+                world.register_broadcast_listener(key);
+            }
+            // A zombie at (6,64,0) in the shared Overworld mob runtime.
+            let zombie = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap() as u32;
+            world.mobs.insert(5001, crate::mob_spawn::Mob {
+                id: 5001, entity_type: zombie, category: crate::entity_types::MobCategory::Monster,
+                x: 6.0, y: 64.0, z: 0.0, age: 0,
+            });
+        }
+        let source = CommandSource::Player { uuid: [0x11; 16], name: "Gamemaster" };
+        let source_uuid = Some([0x11; 16]);
+        {
+            let world = state.world.lock().unwrap();
+            // `@e` finds the two players and the zombie.
+            let all = resolve_command_entities(&world, source_uuid, "@e").unwrap();
+            assert_eq!(all.len(), 3, "players and the mob are all entities");
+            assert_eq!(all.iter().filter(|entry| matches!(entry, CommandEntity::Player(_))).count(), 2);
+            assert_eq!(all.iter().filter(|entry| matches!(entry, CommandEntity::Mob(_))).count(), 1);
+            // The mob id is reported in the mob space, not as a player key.
+            assert!(all.contains(&CommandEntity::Mob(5001)));
+            // `type=zombie` narrows to the mob only.
+            let zombies = resolve_command_entities(&world, source_uuid, "@e[type=zombie]").unwrap();
+            assert_eq!(zombies, vec![CommandEntity::Mob(5001)]);
+            // `@a` still only matches players.
+            let players = resolve_command_entities(&world, source_uuid, "@a").unwrap();
+            assert_eq!(players.len(), 2);
+            assert!(players.iter().all(|entry| matches!(entry, CommandEntity::Player(_))));
+            // `distance` is measured from the executor.
+            let near = resolve_command_entities(&world, source_uuid, "@e[distance=..3]").unwrap();
+            assert_eq!(near.len(), 2, "the source and Alice, not the zombie at 6");
+        }
+        // The player-only resolver refuses `@e` instead of returning mob ids as
+        // player keys, which would mutate real players on an id collision.
+        {
+            let world = state.world.lock().unwrap();
+            let error = resolve_command_players(&world, source_uuid, "@e").unwrap_err();
+            assert!(error.contains("Use an entity-targeting command"), "got {error:?}");
+        }
+        // `@e` through a player command must not silently change a player.
+        let response = dispatch_command(&state, source, "gamemode creative @e").unwrap();
+        assert!(response.contains("Use an entity-targeting command"), "got {response:?}");
+        {
+            let world = state.world.lock().unwrap();
+            assert_eq!(world.player_vitals(2).unwrap().game_mode, crate::vitals::GameMode::Survival,
+                "no player was mutated by the rejected @e");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
