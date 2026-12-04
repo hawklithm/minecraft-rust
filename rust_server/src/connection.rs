@@ -2929,6 +2929,8 @@ async fn configuration_stage(
                 // the all-zero survival abilities the client otherwise assumes.
                 let abilities = crate::vitals::encode_player_abilities(&initial_vitals);
                 let _ = conn.write_packet_plain(crate::game_packets_data::CB_PLAYER_ABILITIES, &abilities).await;
+                let commands = session_command_tree(state.player_operator_level(&player_uuid));
+                conn.write_packet_plain(crate::game_packets_data::CB_COMMANDS, &commands).await?;
                 let default_spawn_packet =
                     crate::game_login::encode_set_default_spawn_position(&shared_spawn);
                 let _ = conn
@@ -8869,6 +8871,13 @@ fn player_command_allowed(operator_level: Option<u8>, command: &str) -> bool {
         || operator_level.unwrap_or(0) >= required as u8
 }
 
+fn session_command_tree(operator_level: Option<u8>) -> Vec<u8> {
+    let names: Vec<_> = crate::commands::COMMANDS.iter()
+        .filter(|command| player_command_allowed(operator_level, command.name))
+        .map(|command| command.name).collect();
+    crate::game_packets_extra::encode_session_commands(&names)
+}
+
 /// CB 44 `initialize_border` 的负载：来自世界真实的边界状态。
 ///
 /// 原版 `ClientboundInitializeBorderPacket(WorldBorder)` 的字段语义是
@@ -12948,6 +12957,17 @@ mod r07_chunk_generation_tests {
         assert_eq!(super::trigger_command(&mut world, "Alice", &["vote", "set", "17"]), "Trigger vote = 17");
         assert_eq!(world.scoreboard.score_locked("Alice", "vote"), Some(true));
         drop(world); std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_tree_respects_player_command_permissions() {
+        let plain = super::session_command_tree(None);
+        let operator = super::session_command_tree(Some(2));
+        let has = |bytes: &[u8], text: &[u8]| bytes.windows(text.len()).any(|part| part == text);
+        assert!(has(&plain, b"trigger"));
+        assert!(!has(&plain, b"scoreboard"));
+        assert!(has(&operator, b"scoreboard"));
+        assert!(!has(&operator, b"whitelist"));
     }
 
     #[test]

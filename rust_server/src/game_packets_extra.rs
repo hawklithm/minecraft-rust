@@ -638,6 +638,32 @@ pub fn encode_commands_tree(commands: &[(&str, u8)]) -> Vec<u8> {
     out
 }
 
+/// Minimal session command graph: allowed roots and a greedy argument tail.
+/// The server remains authoritative for argument validation and permissions.
+pub fn encode_session_commands(commands: &[&str]) -> Vec<u8> {
+    let count = commands.len();
+    let mut out = Vec::new();
+    p::write_varint(&mut out, (1 + count * 2) as u32);
+    out.push(0);
+    p::write_varint(&mut out, count as u32);
+    for index in 0..count { p::write_varint(&mut out, (index + 1) as u32); }
+    for (index, name) in commands.iter().enumerate() {
+        out.push(1 | NODE_FLAG_EXECUTABLE);
+        p::write_varint(&mut out, 1);
+        p::write_varint(&mut out, (count + index + 1) as u32);
+        p::write_string(&mut out, name);
+    }
+    for _ in commands {
+        out.push(2 | NODE_FLAG_EXECUTABLE);
+        p::write_varint(&mut out, 0);
+        p::write_string(&mut out, "arguments");
+        p::write_varint(&mut out, 5); // ArgumentTypeInfos: brigadier:string
+        p::write_varint(&mut out, 2); // StringType.GREEDY_PHRASE
+    }
+    p::write_varint(&mut out, 0);
+    out
+}
+
 /// CB 40 `game_rule_values` (from `ClientboundGameRuleValuesPacket`):
 /// `[varint count] + {Identifier key, utf value}×count` — the key is the plain
 /// GAME_RULE registry identifier, the value its serialized string form.
@@ -2673,6 +2699,30 @@ mod tests {
         assert_eq!(c.byte(), 0); // not obtained
         assert_eq!(c.byte(), 1); // showAdvancements
         assert_eq!(c.off, out.len());
+    }
+
+    #[test]
+    fn session_commands_include_parseable_greedy_argument_nodes() {
+        let out = encode_session_commands(&["trigger", "scoreboard"]);
+        let mut c = Cursor { buf: &out, off: 0 };
+        assert_eq!(c.varint(), 5);
+        assert_eq!(c.byte(), 0); assert_eq!(c.varint(), 2);
+        assert_eq!((c.varint(), c.varint()), (1, 2));
+        for (name, child) in [("trigger", 3), ("scoreboard", 4)] {
+            assert_eq!(c.byte(), 1 | NODE_FLAG_EXECUTABLE);
+            assert_eq!(c.varint(), 1); assert_eq!(c.varint(), child);
+            let len = c.varint() as usize;
+            assert_eq!(&out[c.off..c.off + len], name.as_bytes()); c.off += len;
+        }
+        for _ in 0..2 {
+            assert_eq!(c.byte(), 2 | NODE_FLAG_EXECUTABLE);
+            assert_eq!(c.varint(), 0);
+            let len = c.varint() as usize;
+            assert_eq!(&out[c.off..c.off + len], b"arguments"); c.off += len;
+            assert_eq!(c.varint(), 5, "brigadier:string registry ID");
+            assert_eq!(c.varint(), 2, "greedy phrase argument");
+        }
+        assert_eq!(c.varint(), 0); assert_eq!(c.off, out.len());
     }
 
     #[test]
