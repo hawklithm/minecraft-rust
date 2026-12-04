@@ -2475,6 +2475,31 @@ impl WorldStorage {
         crate::brewing::brewing_from_nbt_with_context(&root, context)
     }
 
+    pub fn save_primed_tnt(&self, entities: &[crate::primed_tnt::PrimedTnt]) -> Result<(), String> {
+        if entities.iter().any(|entity| !entity.validate()) {
+            return Err("refusing to save invalid primed TNT".into());
+        }
+        let data = serde_json::to_vec(entities).map_err(|error| format!("encode primed TNT: {error}"))?;
+        install_component_file(&self.root().join("primed_tnt.json"), &data,
+            Some(&self.root().join("primed_tnt.json_old")))
+    }
+
+    pub fn load_primed_tnt(root: &Path) -> Result<Vec<crate::primed_tnt::PrimedTnt>, String> {
+        let path = root.join("primed_tnt.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        if bytes.len() > 16 * 1024 * 1024 { return Err("primed TNT sidecar is too large".into()); }
+        let entities: Vec<crate::primed_tnt::PrimedTnt> = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("parse {}: {error}", path.display()))?;
+        if entities.len() > 100_000 || entities.iter().any(|entity| !entity.validate()) {
+            return Err("invalid primed TNT sidecar".into());
+        }
+        Ok(entities)
+    }
+
     /// Persist the live experience-orb slice using vanilla entity field names.
     /// R22d will move these entities into the world entity region files.
     pub fn save_experience_orbs(
@@ -2586,6 +2611,18 @@ impl WorldStorage {
 mod tests {
     use super::*;
     use crate::worldgen::{generate_chunk, WorldSection, AIR, HEIGHT, MIN_Y};
+
+    #[test]
+    fn invalid_primed_tnt_sidecar_is_rejected_without_overwrite() {
+        let dir = temp_dir("invalid_primed_tnt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("primed_tnt.json");
+        let corrupt = b"[{\"pos\":[0,64,0],\"velocity\":[0,0,0],\"fuse\":-2}]";
+        std::fs::write(&path, corrupt).unwrap();
+        assert!(WorldStorage::load_primed_tnt(&dir).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+        remove_test_dir_safely(&dir);
+    }
 
     fn bytes_from_hex(hex: &str) -> Vec<u8> {
         assert_eq!(hex.len() % 2, 0);

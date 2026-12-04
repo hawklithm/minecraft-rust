@@ -6337,6 +6337,11 @@ fn queue_entity_tracking(
             pairing_packets,
         });
     }
+    for tnt in world.primed_tnt.values() {
+        let kind = crate::entity_types::ENTITY_TYPES.id_of("tnt").expect("built-in TNT") as u32;
+        tracked.push(TrackedAdd { id: tnt.id, origin: tnt.pos, range: entity_range(kind),
+            add: tnt.add_packet(), pairing_packets: vec![(CB_SET_ENTITY_DATA, tnt.fuse_packet())] });
+    }
     // 矿车。
     for cart in world.minecarts.values() {
         let mut buf = Vec::new();
@@ -6846,6 +6851,25 @@ mod creeper_explosion_delivery_tests {
         assert_eq!(packets.iter().find(|entry| entry.only == Some(1)).unwrap().payload[32], 1);
         assert_eq!(packets.iter().find(|entry| entry.only == Some(2)).unwrap().payload[32], 0);
         assert!(packets.iter().all(|entry| entry.only != Some(3)));
+    }
+
+    #[test]
+    fn late_viewer_receives_primed_tnt_and_current_fuse() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        let pos = (8, 100, 8);
+        let tnt = crate::block_interaction::block_registry().id_of("tnt").unwrap() as u32;
+        world.set_block(pos, tnt);
+        assert!(world.prime_tnt(pos, None, 23, false));
+        let entity = world.primed_tnt.values().next().unwrap().clone();
+        world.register_broadcast_listener(10);
+        world.set_player_pos(10, (8.0, 100.0, 8.0));
+        world.set_player_chunk_view(10, (0, 0));
+        super::queue_entity_tracking(&mut world, 10);
+        let packets = world.take_broadcast(10);
+        assert!(packets.iter().any(|(id, body)| *id == super::CB_ADD_ENTITY && *body == entity.add_packet()));
+        assert!(packets.iter().any(|(id, body)| *id == super::CB_SET_ENTITY_DATA && *body == entity.fuse_packet()));
+        super::queue_entity_tracking(&mut world, 10);
+        assert!(world.take_broadcast(10).iter().all(|(id, _)| *id != super::CB_ADD_ENTITY));
     }
 }
 

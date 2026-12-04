@@ -1234,6 +1234,8 @@ pub struct BlockWorld {
     pub dropped_items: std::collections::BTreeMap<u32, crate::inventory::DroppedItem>,
     /// R04.2d1: live `ExperienceOrb` entities (vanilla `ExperienceOrb`), id -> orb.
     pub xp_orbs: std::collections::BTreeMap<u32, crate::xp_orb::ExperienceOrb>,
+    pub(crate) primed_tnt: std::collections::BTreeMap<u32, crate::primed_tnt::PrimedTnt>,
+    pub(crate) primed_tnt_dirty: bool,
     /// Autosave gate for the XP-orb entity sidecar, including when the last orb
     /// was removed and an empty entity list must replace the previous save.
     pub(crate) xp_orbs_dirty: bool,
@@ -1506,6 +1508,31 @@ impl BlockWorld {
     pub fn min_y(&self) -> i32 { self.worldgen_plan.profile().min_y }
     pub fn max_y(&self) -> i32 { self.min_y() + HEIGHT }
 
+    pub(crate) fn prime_tnt(&mut self, pos: Pos, owner: Option<u32>, fuse: i32, play_sound: bool) -> bool {
+        if self.block(pos).map(block_name_of) != Some("tnt")
+            || matches!(self.game_rules.get("minecraft:tnt_explodes"),
+                Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return false; }
+        let angle = self.next_item_random() * std::f64::consts::TAU;
+        let id = self.take_entity_id();
+        let entity = crate::primed_tnt::PrimedTnt {
+            id, pos: (pos.0 as f64 + 0.5, pos.1 as f64, pos.2 as f64 + 0.5),
+            velocity: (-angle.sin() * 0.02, 0.2, -angle.cos() * 0.02), fuse, owner,
+        };
+        if !entity.validate() || !self.set_block(pos, crate::worldgen::AIR) { return false; }
+        self.broadcast_entity(crate::game_packets_data::CB_ADD_ENTITY, entity.add_packet(), entity.pos, 160.0);
+        self.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_DATA, entity.fuse_packet(), entity.pos, 160.0);
+        if play_sound {
+            if let Some(sound) = crate::sound_particle::sound_holder_wire_id("entity.tnt.primed") {
+                let seed = self.sound_seed_generator.next_long();
+                let packet = crate::game_packets_extra::encode_sound(sound, 4, entity.pos, 1.0, 1.0, seed);
+                self.broadcast_entity(crate::game_packets_data::CB_SOUND, packet, entity.pos, 16.0);
+            }
+        }
+        self.primed_tnt.insert(id, entity);
+        self.primed_tnt_dirty = true;
+        true
+    }
+
     pub fn new(seed: u64) -> Self {
         BlockWorld {
             seed,
@@ -1581,6 +1608,8 @@ impl BlockWorld {
             recipe_book_dirty: std::collections::BTreeSet::new(),
             dropped_items: std::collections::BTreeMap::new(),
             xp_orbs: std::collections::BTreeMap::new(),
+            primed_tnt: std::collections::BTreeMap::new(),
+            primed_tnt_dirty: false,
             xp_orbs_dirty: false,
             furnaces_dirty: false,
             brewing_stands: std::collections::BTreeMap::new(),
@@ -8146,6 +8175,10 @@ impl BlockWorld {
     /// Return an error before removal when stored contents or loot cannot be
     /// represented, so an explosion never silently discards that data.
     pub fn destroy_block_by_mob_explosion(&mut self, pos: Pos, radius: f32) -> Result<bool, String> {
+        self.destroy_block_by_explosion(pos, radius, false)
+    }
+
+    pub(crate) fn destroy_block_by_explosion(&mut self, pos: Pos, radius: f32, tnt: bool) -> Result<bool, String> {
         let Some(id) = self.block(pos) else { return Ok(false) };
         let name = block_name_of(id);
         if name == "air" { return Ok(false); }
@@ -8177,7 +8210,8 @@ impl BlockWorld {
             c.values.contains_key(&component_core::component_ids::CONTAINER_LOOT)) {
             return Err(format!("unresolved container loot at {pos:?}"));
         }
-        let decay = matches!(self.game_rules.get("minecraft:mob_explosion_drop_decay"),
+        let decay_rule = if tnt { "minecraft:tnt_explosion_drop_decay" } else { "minecraft:mob_explosion_drop_decay" };
+        let decay = matches!(self.game_rules.get(decay_rule),
             Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(true))));
         let drops = if block_drops {
             let state = self.state_at(pos);
@@ -8512,6 +8546,11 @@ impl BlockWorld {
         for saved in crate::storage::WorldStorage::load_experience_orbs(storage.root()) {
             let id = world.take_entity_id();
             world.xp_orbs.insert(id, saved.into_runtime(id));
+        }
+        for mut saved in crate::storage::WorldStorage::load_primed_tnt(storage.root())? {
+            let id = world.take_entity_id();
+            saved.id = id;
+            world.primed_tnt.insert(id, saved);
         }
         world.storage = Some(storage);
         Ok(world)
@@ -9020,6 +9059,7 @@ impl BlockWorld {
             .map(|(key, runtime)| (*key, runtime.clone()))
             .collect();
         let xp_orbs: Vec<_> = self.xp_orbs.values().copied().collect();
+        let primed_tnt: Vec<_> = self.primed_tnt.values().cloned().collect();
         let dropped_items: Vec<_> = self.dropped_items.values().cloned().collect();
         // The persisted settings carry the live size; a still-running lerp keeps
         // its remaining time so a reopen continues the same move. Computed before
@@ -9072,6 +9112,8 @@ impl BlockWorld {
         self.brewing_stands_dirty = false;
         storage.save_experience_orbs(&xp_orbs)?;
         self.xp_orbs_dirty = false;
+        storage.save_primed_tnt(&primed_tnt)?;
+        self.primed_tnt_dirty = false;
         storage.save_dropped_items(&dropped_items)?;
         // E135: `villagers.dat` — the vanilla `VillagerData` / `Xp` / `Offers`
         // compounds for every live villager (mobs are level-global here, so the
@@ -9287,6 +9329,7 @@ impl BlockWorld {
         if self.storage.is_none()
             || (self.dirty_chunks.is_empty()
                 && !self.xp_orbs_dirty
+                && !self.primed_tnt_dirty
                 && !self.furnaces_dirty
                 && !self.brewing_stands_dirty
                 && self.recipe_book_dirty.is_empty()
@@ -13214,6 +13257,23 @@ impl PlayerInteraction {
             .get(held)
             .map(|item| item.name.clone())
             .unwrap_or_default();
+        if hit.hand == 0 && matches!(held_item_name, "flint_and_steel" | "fire_charge")
+            && world.block(hit.pos).map(block_name_of) == Some("tnt") {
+            if self.player_key.and_then(|key| world.player_vitals(key)).is_some_and(|v|
+                matches!(v.game_mode, crate::vitals::GameMode::Adventure | crate::vitals::GameMode::Spectator)) {
+                return Vec::new();
+            }
+            let owner = self.player_key.and_then(|key| world.player_entity_ids.get(&key).copied());
+            if world.prime_tnt(hit.pos, owner, 80, true) {
+                if !self.creative {
+                    if let Some(key) = self.player_key {
+                        if held_item_name == "flint_and_steel" { world.hurt_held_tool(key, 1); }
+                        else { world.consume_selected_item(key); }
+                    }
+                }
+                return vec![Effect::BlockUpdate { pos: hit.pos, block_id: crate::worldgen::AIR }];
+            }
+        }
         if held_item_name.ends_with("flint_and_steel") {
             // 原生 `FlintAndSteelItem#useOn`：目标恒为被点击面的邻格，
             // 而不是 BlockItem 的「可替换则点击格」规则。
@@ -14815,6 +14875,79 @@ mod tests {
         let Some(Tag::Compound(properties)) = state.get(&"Properties".encode_utf16().collect::<Vec<u16>>()) else { panic!("state properties") };
         assert!(matches!(properties.get(&"honey_level".encode_utf16().collect::<Vec<u16>>()),
             Some(Tag::String(value)) if String::from_utf16(value).unwrap() == "4"));
+    }
+
+    #[test]
+    fn primed_tnt_item_interaction_survives_restart_and_explodes_after_remaining_fuse() {
+        let dir = std::env::temp_dir().join(format!("re_minecraft_tnt_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let pos = (8, 100, 8);
+        let key = 77;
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+            world.set_player_pos(key, (8.0, 100.0, 7.0));
+            world.join_vitals(key);
+            world.join_player_entity(key);
+            let flint = crate::items::item_registry().id_of("flint_and_steel").unwrap() as u32;
+            world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(flint, 1));
+            let tnt = block_registry().id_of("tnt").unwrap() as u32;
+            world.set_block(pos, tnt);
+            let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(key);
+            let effects = interaction.handle_use_item_on(&mut world, BlockHit { hand: 0, pos, direction: 1,
+                click: (0.5, 1.0, 0.5), inside: false, world_border_hit: false, sequence: 1 });
+            assert!(effects.iter().any(|effect| matches!(effect, Effect::BlockUpdate { pos: p, block_id } if *p == pos && *block_id == 0)));
+            assert_eq!(world.block(pos), Some(crate::worldgen::AIR));
+            assert_eq!(world.inventories[&key].held().damage(), 1);
+            assert_eq!(world.primed_tnt.values().next().unwrap().fuse, 80);
+            for _ in 0..20 { assert!(world.tick_ai().explosions.is_empty()); }
+            assert_eq!(world.primed_tnt.values().next().unwrap().fuse, 60);
+            world.save_world().expect("save primed TNT");
+        }
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            assert_eq!(world.primed_tnt.values().next().unwrap().fuse, 60);
+            world.get_or_generate(0, 0);
+            for _ in 0..59 { assert!(world.tick_ai().explosions.is_empty()); }
+            let outcome = world.tick_ai();
+            assert_eq!(outcome.explosions.len(), 1);
+            assert_eq!(outcome.explosions[0].radius, 4.0);
+            assert!(world.primed_tnt.is_empty());
+            world.save_world().expect("save TNT removal");
+        }
+        let restored = BlockWorld::with_storage(42, &dir);
+        assert!(restored.primed_tnt.is_empty(), "exploded TNT must not return after restart");
+        drop(restored);
+        let canonical_temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        assert_ne!(canonical_dir, canonical_temp);
+        assert!(canonical_dir.starts_with(canonical_temp));
+        std::fs::remove_dir_all(canonical_dir).unwrap();
+    }
+
+    #[test]
+    fn primed_tnt_fire_charge_consumption_and_disabled_rule() {
+        let mut world = BlockWorld::new(42);
+        let key = 77; let pos = (8, 100, 8);
+        world.set_player_pos(key, (8.0, 100.0, 7.0));
+        world.join_vitals(key); world.join_player_entity(key);
+        let charge = crate::items::item_registry().id_of("fire_charge").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(charge, 2));
+        let tnt = block_registry().id_of("tnt").unwrap() as u32;
+        world.set_block(pos, tnt);
+        let hit = BlockHit { hand: 0, pos, direction: 1, click: (0.5, 1.0, 0.5),
+            inside: false, world_border_hit: false, sequence: 1 };
+        let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(key);
+        world.apply_game_rule("tnt_explodes", Some("false")).unwrap();
+        assert!(interaction.handle_use_item_on(&mut world, hit).is_empty());
+        assert_eq!(world.block(pos), Some(tnt));
+        assert_eq!(world.inventories[&key].held().count, 2);
+        world.apply_game_rule("tnt_explodes", Some("true")).unwrap();
+        let before = world.inventories[&key].state_id();
+        assert!(!interaction.handle_use_item_on(&mut world, hit).is_empty());
+        assert_eq!(world.inventories[&key].held().count, 1);
+        assert!(world.inventories[&key].state_id() > before);
+        assert_eq!(world.primed_tnt.len(), 1);
     }
 
     #[test]

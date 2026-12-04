@@ -907,7 +907,52 @@ impl MobAi {
                 break;
             }
         }
+        self.tick_primed_tnt(world, &mut outcome);
         outcome
+    }
+
+    fn tick_primed_tnt(&mut self, world: &mut BlockWorld, outcome: &mut AiOutcome) {
+        let ids: Vec<_> = world.primed_tnt.keys().copied().collect();
+        for id in ids {
+            let Some(mut tnt) = world.primed_tnt.get(&id).cloned() else { continue };
+            let cell = (tnt.pos.0.floor() as i32, tnt.pos.1.floor() as i32, tnt.pos.2.floor() as i32);
+            if world.block(cell).is_none() { continue; }
+            tnt.velocity.1 -= 0.04;
+            let mut next = (tnt.pos.0 + tnt.velocity.0, tnt.pos.1 + tnt.velocity.1, tnt.pos.2 + tnt.velocity.2);
+            let next_cell = (next.0.floor() as i32, next.1.floor() as i32, next.2.floor() as i32);
+            let grounded = tnt.velocity.1 < 0.0 && is_blocking(world, next_cell);
+            if grounded {
+                next.1 = next.1.floor() + 1.0;
+                tnt.velocity.1 *= -0.5;
+                tnt.velocity.0 *= 0.7;
+                tnt.velocity.2 *= 0.7;
+            }
+            tnt.pos = next;
+            tnt.velocity = (tnt.velocity.0 * 0.98, tnt.velocity.1 * 0.98, tnt.velocity.2 * 0.98);
+            tnt.fuse -= 1;
+            world.primed_tnt_dirty = true;
+            if tnt.fuse > 0 {
+                world.primed_tnt.insert(id, tnt.clone());
+                outcome.teleports.push((id, tnt.pos, grounded));
+                continue;
+            }
+            world.primed_tnt.remove(&id);
+            outcome.removed.push(id);
+            if matches!(world.game_rules.get("minecraft:tnt_explodes"),
+                Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { continue; }
+            let center = (tnt.pos.0, tnt.pos.1 + 0.06125, tnt.pos.2);
+            let before = outcome.block_updates.len();
+            let impulses = explode_impl(world, center, 4.0, Some(id), tnt.owner, true, outcome, || self.next_float());
+            for (target, pos, impulse) in impulses.mobs {
+                let brain = self.brains.entry(target).or_insert_with(|| MobBrain::new(pos));
+                brain.kb_x += impulse.0; brain.vel_y += impulse.1; brain.kb_z += impulse.2;
+                world.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_MOTION,
+                    crate::damage::encode_set_entity_motion(target as i32, (brain.kb_x, brain.vel_y, brain.kb_z)), pos, 160.0);
+            }
+            outcome.explosions.push(ExplosionInfo { id, pos: center, radius: 4.0, powered: false,
+                block_count: (outcome.block_updates.len() - before) as i32,
+                player_knockback: impulses.players, interacts_with_blocks: true });
+        }
     }
 }
 
@@ -978,6 +1023,19 @@ fn explode_with_random(
     outcome: &mut AiOutcome,
     mut next_float: impl FnMut() -> f32,
 ) -> BlastImpulses {
+    explode_impl(world, center, radius, source_id, source_id, false, outcome, &mut next_float)
+}
+
+fn explode_impl(
+    world: &mut BlockWorld,
+    center: (f64, f64, f64),
+    radius: f32,
+    source_id: Option<u32>,
+    owner_id: Option<u32>,
+    tnt: bool,
+    outcome: &mut AiOutcome,
+    mut next_float: impl FnMut() -> f32,
+) -> BlastImpulses {
     let r = radius * EXPLOSION_SEARCH_SCALE;
     if r <= 0.0 { return BlastImpulses::default(); }
     // Measure exposure before modifying the terrain, so a wall can shield a
@@ -989,10 +1047,12 @@ fn explode_with_random(
     let source = crate::damage::DamageSource {
         position: Some(center), no_knockback: true,
         direct_entity: source_id.map(|id| id as i32),
-        cause_entity: source_id.map(|id| id as i32),
-        cause_kind: if source_id.is_some() { crate::damage::DamageEntityKind::NonPlayerLiving }
+        cause_entity: owner_id.map(|id| id as i32),
+        cause_kind: if owner_id.is_some_and(|id| world.player_entity_ids.values().any(|player| *player == id)) {
+            crate::damage::DamageEntityKind::Player
+        } else if owner_id.is_some() { crate::damage::DamageEntityKind::NonPlayerLiving }
             else { crate::damage::DamageEntityKind::None },
-        ..crate::damage::DamageSource::of_type(if source_id.is_some() { "player_explosion" } else { "explosion" })
+        ..crate::damage::DamageSource::of_type(if source_id.is_some() && owner_id.is_some() { "player_explosion" } else { "explosion" })
     };
     let mut impulses = BlastImpulses::default();
     for (key, pos, distance) in victims {
@@ -1035,7 +1095,7 @@ fn explode_with_random(
             }
         }
     }
-    if matches!(world.game_rules.get("minecraft:mob_griefing"),
+    if !tnt && matches!(world.game_rules.get("minecraft:mob_griefing"),
         Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return impulses; }
     // ServerExplosion.calculateExplodedPositions traces the surface of a
     // 16-cube, draining power at each 0.3-block step. Compute the complete
@@ -1069,7 +1129,18 @@ fn explode_with_random(
         }
     } } }
     for pos in targets {
-        if world.destroy_block_by_mob_explosion(pos, radius).unwrap_or(false) {
+        if world.block(pos).is_some_and(|id| crate::block_interaction::block_registry().name_of(id as usize) == Some("tnt")) {
+            let fuse = 10 + (next_float() * 20.0) as i32;
+            if world.prime_tnt(pos, owner_id, fuse, false) {
+                outcome.block_updates.push((pos, AIR));
+            } else if matches!(world.game_rules.get("minecraft:tnt_explodes"),
+                Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false))))
+                && world.set_block(pos, AIR) {
+                outcome.block_updates.push((pos, AIR));
+            }
+            continue;
+        }
+        if world.destroy_block_by_explosion(pos, radius, tnt).unwrap_or(false) {
             outcome.block_updates.push((pos, AIR));
         }
     }
@@ -1627,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn blast_drops_chest_and_contents_without_losing_components_or_priming_tnt() {
+    fn blast_drops_chest_contents_and_primes_nearby_tnt() {
         let mut w = flat_world();
         w.apply_game_rule("mob_explosion_drop_decay", Some("false")).unwrap();
         let chest = crate::block_interaction::block_registry().id_of("chest").unwrap() as u32;
@@ -1648,7 +1719,8 @@ mod tests {
         assert_eq!(w.dropped_items.values().filter(|item| item.stack == contents).count(), 1);
         let chest_item = crate::items::item_registry().id_of("chest").unwrap() as u32;
         assert!(w.dropped_items.values().any(|item| item.stack.item == Some(chest_item)));
-        assert_eq!(w.block((9, 62, 8)), Some(tnt), "unimplemented TNT callback leaves it intact");
+        assert_eq!(w.block((9, 62, 8)), Some(AIR));
+        assert!(w.primed_tnt.values().any(|entity| (10..30).contains(&entity.fuse)));
 
         let mut no_block_drops = flat_world();
         no_block_drops.apply_game_rule("block_drops", Some("false")).unwrap();
@@ -1658,6 +1730,43 @@ mod tests {
         assert_eq!(no_block_drops.dropped_items.len(), 1);
         assert_eq!(no_block_drops.dropped_items.values().next().unwrap().stack, contents,
             "container contents still eject when block loot is disabled");
+    }
+
+    #[test]
+    fn primed_tnt_ignites_tnt_chain_even_when_mob_griefing_is_disabled() {
+        let mut world = flat_world();
+        world.apply_game_rule("mob_griefing", Some("false")).unwrap();
+        let tnt = crate::block_interaction::block_registry().id_of("tnt").unwrap() as u32;
+        let first = (8, 64, 8);
+        let second = (9, 64, 8);
+        world.set_block(first, tnt);
+        world.set_block(second, tnt);
+        assert!(world.prime_tnt(first, None, 1, false));
+        let first_tick = world.tick_ai();
+        assert_eq!(first_tick.explosions.len(), 1);
+        assert_eq!(first_tick.explosions[0].radius, 4.0);
+        assert_eq!(world.block(second), Some(AIR));
+        let fuse = world.primed_tnt.values().next().expect("chain TNT").fuse;
+        assert!((10..30).contains(&fuse));
+        for _ in 1..fuse { assert!(world.tick_ai().explosions.is_empty()); }
+        assert_eq!(world.tick_ai().explosions.len(), 1);
+        assert!(world.primed_tnt.is_empty());
+    }
+
+    #[test]
+    fn tnt_explodes_rule_prevents_priming_and_later_detonation() {
+        let mut world = flat_world();
+        let tnt = crate::block_interaction::block_registry().id_of("tnt").unwrap() as u32;
+        let pos = (8, 64, 8);
+        world.set_block(pos, tnt);
+        world.apply_game_rule("tnt_explodes", Some("false")).unwrap();
+        assert!(!world.prime_tnt(pos, None, 1, false));
+        assert_eq!(world.block(pos), Some(tnt));
+        world.apply_game_rule("tnt_explodes", Some("true")).unwrap();
+        assert!(world.prime_tnt(pos, None, 1, false));
+        world.apply_game_rule("tnt_explodes", Some("false")).unwrap();
+        assert!(world.tick_ai().explosions.is_empty());
+        assert!(world.primed_tnt.is_empty());
     }
 
     #[test]

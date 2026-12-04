@@ -317,7 +317,9 @@ mod tests {
 
     impl Drop for TestWorld {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let (Ok(temp), Ok(dir)) = (std::fs::canonicalize(std::env::temp_dir()), std::fs::canonicalize(&self.0)) {
+                if dir != temp && dir.starts_with(temp) { let _ = std::fs::remove_dir_all(dir); }
+            }
         }
     }
 
@@ -525,6 +527,78 @@ mod tests {
         let mut storage = rust_server::WorldStorage::try_open_with_seed(&world.0, 42).unwrap();
         let player = storage.load_player_uuid_checked(&uuid).unwrap().expect("saved owner");
         assert_eq!(player.inventory.total_items(), 3);
+    }
+
+    #[test]
+    fn local_tnt_ignition_reaches_explosion_packet_on_owned_socket() {
+        let world = TestWorld::new();
+        let mut settings = config(&world);
+        settings.world_preset = rust_server::WorldPreset::Flat;
+        settings.allow_commands = true;
+        let mut server = IntegratedServerController::start(settings).unwrap();
+        wait_ready(&mut server);
+        let stream = server.take_host_stream().expect("owned socket");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (result, live) = crate::client::LiveClient::connect_local(stream, "TntOwner").await;
+            let mut live = live.expect("joined");
+            let spawn = if let Some(position) = result.player_position { position.pos } else {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        for event in live.poll_game_events(Duration::from_millis(100)).await {
+                            if let crate::client::GameEvent::PlayerPosition(position) = event { return position.pos; }
+                        }
+                    }
+                }).await.expect("spawn position")
+            };
+            let pos = (spawn.0.floor() as i32 + 1, spawn.1.floor() as i32, spawn.2.floor() as i32);
+            for (command, expected) in [
+                (format!("/setblock {} {} {} tnt", pos.0, pos.1, pos.2), "Changed the block"),
+                ("/give @s minecraft:flint_and_steel 1".to_string(), "Gave flint_and_steel"),
+            ] {
+                let (id, body) = crate::chat::encode_submission(&command, 0, 0).unwrap();
+                live.send_game_packet(id, &body).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        for event in live.poll_game_events(Duration::from_millis(100)).await {
+                            if let crate::client::GameEvent::Packet { id, payload } = event {
+                                if id == crate::packet_ids::CB_SYSTEM_CHAT && String::from_utf8_lossy(&payload).contains(expected) { return; }
+                            }
+                        }
+                    }
+                }).await.expect("command response");
+            }
+            let packed = ((pos.0 as i64 as u64 & 0x3ff_ffff) << 38)
+                | ((pos.2 as i64 as u64 & 0x3ff_ffff) << 12) | (pos.1 as i64 as u64 & 0xfff);
+            let mut hit = vec![0]; hit.extend_from_slice(&packed.to_be_bytes()); hit.push(1);
+            for value in [0.5f32, 1.0, 0.5] { hit.extend_from_slice(&value.to_be_bytes()); }
+            hit.extend_from_slice(&[0, 0, 1]);
+            live.send_game_packet(crate::packet_ids::SB_USE_ITEM_ON, &hit).await.unwrap();
+            let registry = live.registry_context();
+            let mut saw_tnt = false;
+            tokio::time::timeout(Duration::from_secs(45), async {
+                loop {
+                    for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::Packet { id, payload } = event {
+                            if id == crate::packet_ids::CB_ADD_ENTITY {
+                                if let Some(entity) = crate::world::decode_add_entity(&payload) {
+                                    let tnt = include_str!("../../rust_server/src/entity_types_data.rs")
+                                        .lines().filter(|line| line.trim_start().starts_with("(\""))
+                                        .position(|line| line.trim_start().starts_with("(\"tnt\","));
+                                    saw_tnt |= tnt == Some(entity.kind as usize);
+                                }
+                            }
+                            if id == crate::packet_ids::CB_EXPLODE {
+                                assert!(crate::audio::decode_explosion(&payload, registry.as_ref()).is_some());
+                                return;
+                            }
+                        }
+                    }
+                }
+            }).await.expect("TNT explosion packet");
+            assert!(saw_tnt, "primed TNT entity must reach the client before detonation");
+        });
+        wait_stopped(&mut server).expect("save isolated world");
     }
 
     #[test]
