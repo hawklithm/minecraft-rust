@@ -927,8 +927,8 @@ fn is_blocking(world: &BlockWorld, pos: Pos) -> bool {
     matches!(world.block(pos), Some(b) if is_solid(b))
 }
 
-/// Creeper blast with resistance-aware rays. Entity collision shapes, mob
-/// knockback and block drops remain incomplete.
+/// Creeper blast with resistance-aware rays and modeled block loot. Entity
+/// collision shapes, knockback and special block callbacks remain incomplete.
 pub fn explode(
     world: &mut BlockWorld,
     center: (f64, f64, f64),
@@ -1026,7 +1026,9 @@ fn explode_with_random(
         }
     } } }
     for pos in targets {
-        if world.set_block(pos, AIR) { outcome.block_updates.push((pos, AIR)); }
+        if world.destroy_block_by_mob_explosion(pos, radius).unwrap_or(false) {
+            outcome.block_updates.push((pos, AIR));
+        }
     }
 }
 
@@ -1541,6 +1543,60 @@ mod tests {
             &mut AiOutcome::default(), || 0.5);
         assert_eq!(w.block((10, 64, 8)), Some(dirt), "water also absorbs ray energy");
         assert_eq!(w.block((9, 64, 8)), Some(water));
+    }
+
+    #[test]
+    fn blast_drops_chest_and_contents_without_losing_components_or_priming_tnt() {
+        let mut w = flat_world();
+        w.apply_game_rule("mob_explosion_drop_decay", Some("false")).unwrap();
+        let chest = crate::block_interaction::block_registry().id_of("chest").unwrap() as u32;
+        let tnt = crate::block_interaction::block_registry().id_of("tnt").unwrap() as u32;
+        let dirt = crate::items::item_registry().id_of("dirt").unwrap() as u32;
+        let pos = (8, 62, 8);
+        w.set_block(pos, chest);
+        w.set_block((9, 62, 8), tnt);
+        let mut contents = crate::inventory::Stack::of(dirt, 3);
+        contents.set_custom_name(crate::inventory::ItemName::from_anvil_request("Saved stack").unwrap());
+        w.block_entities.containers.get_mut(&pos).unwrap().slots[0] = contents.clone();
+        let mut out = AiOutcome::default();
+        explode_with_random(&mut w, (8.5, 62.5, 8.5), 3.0, None, &mut out, || 0.5);
+        assert_eq!(w.block(pos), Some(AIR));
+        assert!(out.block_updates.contains(&(pos, AIR)));
+        assert!(!w.block_entities.containers.contains_key(&pos));
+        assert!(!w.get_or_generate(0, 0).block_entities.iter().any(|be| (be.x, be.y, be.z) == pos));
+        assert_eq!(w.dropped_items.values().filter(|item| item.stack == contents).count(), 1);
+        let chest_item = crate::items::item_registry().id_of("chest").unwrap() as u32;
+        assert!(w.dropped_items.values().any(|item| item.stack.item == Some(chest_item)));
+        assert_eq!(w.block((9, 62, 8)), Some(tnt), "unimplemented TNT callback leaves it intact");
+
+        let mut no_block_drops = flat_world();
+        no_block_drops.apply_game_rule("block_drops", Some("false")).unwrap();
+        no_block_drops.set_block(pos, chest);
+        no_block_drops.block_entities.containers.get_mut(&pos).unwrap().slots[0] = contents.clone();
+        assert!(no_block_drops.destroy_block_by_mob_explosion(pos, 3.0).unwrap());
+        assert_eq!(no_block_drops.dropped_items.len(), 1);
+        assert_eq!(no_block_drops.dropped_items.values().next().unwrap().stack, contents,
+            "container contents still eject when block loot is disabled");
+    }
+
+    #[test]
+    fn mob_explosion_drop_decay_rule_reaches_block_loot() {
+        let mut w = flat_world();
+        let dirt = crate::block_interaction::block_registry().id_of("dirt").unwrap() as u32;
+        let pos = (8, 62, 8);
+        w.apply_game_rule("mob_explosion_drop_decay", Some("false")).unwrap();
+        for _ in 0..12 {
+            w.set_block(pos, dirt);
+            assert!(w.destroy_block_by_mob_explosion(pos, 3.0).unwrap());
+        }
+        assert_eq!(w.dropped_items.len(), 12);
+        w.dropped_items.clear();
+        w.apply_game_rule("mob_explosion_drop_decay", Some("true")).unwrap();
+        for _ in 0..30 {
+            w.set_block(pos, dirt);
+            assert!(w.destroy_block_by_mob_explosion(pos, 3.0).unwrap());
+        }
+        assert!((1..30).contains(&w.dropped_items.len()), "radius decay applies per drop");
     }
 
     #[test]

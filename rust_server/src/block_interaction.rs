@@ -8139,7 +8139,71 @@ impl BlockWorld {
         let above = block_probe(self, (pos.0, pos.1 + 1, pos.2));
         let below = block_probe(self, (pos.0, pos.1 - 1, pos.2));
         let rng = self.block_loot_random(name);
-        block_drops_with_neighbors_checked(name, state_id, above, below, block_entity, rng)
+        block_drops_with_neighbors_checked(name, state_id, above, below, block_entity, None, false, rng)
+    }
+
+    /// Apply a creeper's normal block explosion callback for modeled blocks.
+    /// Return an error before removal when stored contents or loot cannot be
+    /// represented, so an explosion never silently discards that data.
+    pub fn destroy_block_by_mob_explosion(&mut self, pos: Pos, radius: f32) -> Result<bool, String> {
+        let Some(id) = self.block(pos) else { return Ok(false) };
+        let name = block_name_of(id);
+        if name == "air" { return Ok(false); }
+        // These have custom onExplosionHit / wasExploded behavior, including
+        // priming TNT. Leave them intact until their runtime callbacks exist.
+        if name == "tnt" { return Ok(false); }
+        let components = self.loot_block_entity_components(pos)?;
+        let has_be = components.is_some();
+        let is_container = matches!(name, "chest" | "trapped_chest" | "barrel" | "hopper");
+        let is_shulker = name == "shulker_box" || name.ends_with("_shulker_box");
+        let is_furnace = matches!(name, "furnace" | "blast_furnace" | "smoker");
+        let is_brewing = name == "brewing_stand";
+        if has_be && !(is_container || is_shulker || is_furnace || is_brewing) {
+            return Err(format!("unmodeled explosion block entity at {pos:?}"));
+        }
+        let block_drops = !matches!(self.game_rules.get("minecraft:block_drops"),
+            Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false))));
+        if has_be && is_furnace && !self.furnaces.keys().any(|key| key.pos == pos) {
+            return Err(format!("unloaded furnace at {pos:?}"));
+        }
+        if has_be && is_brewing && !self.brewing_stands.keys().any(|key| key.pos == pos) {
+            return Err(format!("unloaded brewing stand at {pos:?}"));
+        }
+        let contents = if is_container {
+            Some(self.block_entities.contents(pos).ok_or_else(|| format!("unloaded container at {pos:?}"))?.to_vec())
+        } else { None };
+        // Unopened generated loot tables are not materialized by this path.
+        if is_container && components.as_ref().is_some_and(|c|
+            c.values.contains_key(&component_core::component_ids::CONTAINER_LOOT)) {
+            return Err(format!("unresolved container loot at {pos:?}"));
+        }
+        let decay = matches!(self.game_rules.get("minecraft:mob_explosion_drop_decay"),
+            Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(true))));
+        let drops = if block_drops {
+            let state = self.state_at(pos);
+            let above = block_probe(self, (pos.0, pos.1 + 1, pos.2));
+            let below = block_probe(self, (pos.0, pos.1 - 1, pos.2));
+            let rng = self.block_loot_random(name);
+            block_drops_with_neighbors_checked(name, state, above, below, components,
+                decay.then_some(radius), true, rng)?
+        } else { Vec::new() };
+        if !self.set_block(pos, crate::worldgen::AIR) { return Ok(false); }
+        self.remove_block_entity(pos);
+        // Container removal ejects stored stacks independently of the rule
+        // controlling Block.popResource's block-loot drops.
+        if let Some(contents) = contents {
+            for stack in contents.into_iter().filter(|stack| !stack.is_empty()) {
+                self.pop_resource(pos, stack);
+            }
+        }
+        if block_drops {
+            for drop in drops {
+                if let Some(item_id) = item_id_of(drop.item) {
+                    self.pop_resource(pos, crate::inventory::Stack::with_patch(item_id as u32, drop.count, drop.components));
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn fluid_replacement_target_is_supported(&self, pos: Pos, block_id: u32) -> bool {
@@ -12724,6 +12788,8 @@ fn block_drops_with_neighbors_checked(
     above: Option<crate::loot_tables::BlockProbe>,
     below: Option<crate::loot_tables::BlockProbe>,
     block_entity: Option<crate::loot_tables::BlockEntityComponents>,
+    explosion_radius: Option<f32>,
+    has_this_entity: bool,
     rng: &mut dyn crate::loot_tables::LootRandom,
 ) -> Result<Vec<BlockDrop>, String> {
     let json = crate::loot_tables_data::table_for(block_name)
@@ -12740,10 +12806,10 @@ fn block_drops_with_neighbors_checked(
         tool_name: None,
         can_shear: false,
         can_harvest: true,
-        explosion_radius: None,
+        explosion_radius,
         block_name: Some(block_name),
         block_properties: properties,
-        has_this_entity: false,
+        has_this_entity,
         above,
         below,
         block_entity,
