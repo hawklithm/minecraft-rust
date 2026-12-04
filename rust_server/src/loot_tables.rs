@@ -72,9 +72,11 @@ pub trait LootRandom {
     fn next_float(&mut self) -> f32;
     fn next_int_bounded(&mut self, bound: i32) -> i32;
     fn next_double(&mut self) -> f64;
+    fn next_boolean(&mut self) -> bool { self.next_int_bounded(2) != 0 }
 }
 
 impl LootRandom for crate::core::Xoroshiro128PlusPlus {
+    fn next_boolean(&mut self) -> bool { self.next_bool() }
     fn next_float(&mut self) -> f32 {
         crate::core::Xoroshiro128PlusPlus::next_float(self)
     }
@@ -89,6 +91,7 @@ impl LootRandom for crate::core::Xoroshiro128PlusPlus {
 }
 
 impl LootRandom for crate::core::LegacyRandom {
+    fn next_boolean(&mut self) -> bool { self.next_bool() }
     fn next_float(&mut self) -> f32 {
         crate::core::LegacyRandom::next_float(self)
     }
@@ -900,12 +903,20 @@ pub struct LootEvaluation {
 }
 
 pub fn evaluate_with_random_status(json: &str, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized)) -> LootEvaluation {
+    evaluate_table_with_random_status(json, ctx, rng, "minecraft:block")
+}
+
+pub fn evaluate_chest_with_random_status(json: &str, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized)) -> LootEvaluation {
+    evaluate_table_with_random_status(json, ctx, rng, "minecraft:chest")
+}
+
+fn evaluate_table_with_random_status(json: &str, ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), kind: &str) -> LootEvaluation {
     let table: Table = match serde_json::from_str(json) {
         Ok(table) => table,
         Err(_) => return LootEvaluation::default(),
     };
     let mut state = EvalState::new();
-    if table.kind != "minecraft:block" || !table.extra.is_empty() {
+    if table.kind != kind || !table.extra.is_empty() {
         state.unsupported();
     }
     let mut items = Vec::new();
@@ -940,6 +951,60 @@ pub fn evaluate_with_random_status(json: &str, ctx: &LootContext, rng: &mut (imp
         component_patches.push(item.components);
     }
     LootEvaluation { drops, component_patches, complete: state.complete }
+}
+
+/// Seeded chest loot uses Minecraft's LegacyRandomSource, whose bounded
+/// sampling differs from the historical legacy helper used elsewhere here.
+pub struct SeededChestRandom(pub crate::core::LegacyRandom);
+impl LootRandom for SeededChestRandom {
+    fn next_float(&mut self) -> f32 { self.0.next_float() }
+    fn next_int_bounded(&mut self, bound: i32) -> i32 { self.0.next_int_bounded_vanilla(bound) }
+    fn next_double(&mut self) -> f64 { self.0.next_double() }
+    fn next_boolean(&mut self) -> bool { self.0.next_bool() }
+}
+
+/// Evaluate a chest table and apply Native LootTable.fill slot shuffling and
+/// stack splitting to a copy, leaving the caller's inventory intact on error.
+pub fn fill_chest_with_random(
+    json: &str, ctx: &LootContext, rng: &mut dyn LootRandom, slots: &[crate::inventory::Stack],
+) -> Result<Vec<crate::inventory::Stack>, String> {
+    let evaluation = evaluate_chest_with_random_status(json, ctx, rng);
+    if !evaluation.complete || evaluation.drops.len() != evaluation.component_patches.len() {
+        return Err("unsupported chest loot table".into());
+    }
+    let mut items = Vec::new();
+    for ((name, count), patch) in evaluation.drops.into_iter().zip(evaluation.component_patches) {
+        if count == 0 { continue; }
+        let id = crate::items::item_registry().id_of(&name).ok_or_else(|| format!("unknown chest loot item {name}"))?;
+        items.push(crate::inventory::Stack::with_patch(id as u32, count, patch));
+    }
+    let mut available: Vec<usize> = slots.iter().enumerate().filter_map(|(i, item)| item.is_empty().then_some(i)).collect();
+    for i in (1..available.len()).rev() {
+        let j = rng.next_int_bounded((i + 1) as i32) as usize;
+        available.swap(i, j);
+    }
+    let mut result = Vec::new();
+    let mut split = Vec::new();
+    for item in items { if item.count > 1 { split.push(item); } else { result.push(item); } }
+    while available.len().saturating_sub(result.len() + split.len()) > 0 && !split.is_empty() {
+        let i = if split.len() == 1 { 0 } else { rng.next_int_bounded(split.len() as i32) as usize };
+        let mut item = split.remove(i);
+        let half = item.count / 2;
+        let count = if half == 1 { 1 } else { 1 + rng.next_int_bounded(half as i32) as u32 };
+        let copy = item.with_count(count);
+        item.count -= count;
+        if item.count > 1 && rng.next_boolean() { split.push(item); } else { result.push(item); }
+        if copy.count > 1 && rng.next_boolean() { split.push(copy); } else { result.push(copy); }
+    }
+    result.extend(split);
+    for i in (1..result.len()).rev() {
+        let j = rng.next_int_bounded((i + 1) as i32) as usize;
+        result.swap(i, j);
+    }
+    if result.len() > available.len() { return Err("chest loot exceeds free slots".into()); }
+    let mut output = slots.to_vec();
+    for item in result { output[available.pop().unwrap()] = item; }
+    Ok(output)
 }
 
 pub fn table_random_sequence(json: &str) -> Option<String> {

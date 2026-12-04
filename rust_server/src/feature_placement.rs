@@ -837,12 +837,12 @@ fn process_igloo_data_marker(
         return;
     }
     if let Some(entity) = entities.iter_mut().find(|e| (e.x, e.y, e.z) == chest_pos) {
-        entity.data.put_string("LootTable", "minecraft:chests/igloo");
+        entity.data.put_string("LootTable", "minecraft:chests/igloo_chest");
         entity.data.put_long("LootTableSeed", 0);
     } else {
         let mut data = Compound::new();
         data.put_string("id", "minecraft:chest");
-        data.put_string("LootTable", "minecraft:chests/igloo");
+        data.put_string("LootTable", "minecraft:chests/igloo_chest");
         data.put_long("LootTableSeed", 0);
         entities.push(BlockEntity {
             x: chest_pos.0,
@@ -1419,7 +1419,7 @@ mod tests {
         assert_eq!(get_block(&sections, 5, 71, 5), AIR);
         assert_eq!(get_block(&sections, 5, 70, 5), chest);
         assert_eq!(entities.len(), 1);
-        assert_eq!(entities[0].data.get_string("LootTable"), Some("minecraft:chests/igloo"));
+        assert_eq!(entities[0].data.get_string("LootTable"), Some("minecraft:chests/igloo_chest"));
         assert_eq!(entities[0].data.get("LootTableSeed"), Some(&Tag::Long(0)));
     }
 

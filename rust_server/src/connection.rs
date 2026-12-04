@@ -3695,6 +3695,11 @@ async fn configuration_stage(
                                 let bare = name.strip_prefix("minecraft:").unwrap_or(&name).to_string();
                                 crate::containers::MenuKind::of_block(&bare)
                             });
+                        if kind.is_some() && world.materialize_container_loot(hit.pos).is_err() {
+                            // Do not open an apparently empty menu over an
+                            // unresolved generated loot table.
+                            continue;
+                        }
                         let opened = kind.map(|kind| (world.open_container(player_key, hit.pos, kind), kind));
                         (opened, mode, clicked_before, target, target_before, selected_before, hands_before)
                     };

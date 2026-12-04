@@ -8081,6 +8081,41 @@ impl BlockWorld {
         }
     }
 
+    /// Materialize a supported generated container's loot exactly once before
+    /// opening or replacing it. Unknown tables remain untouched on disk.
+    pub fn materialize_container_loot(&mut self, pos: Pos) -> Result<(), String> {
+        let Some(entity) = self.chunks.get(&(pos.0 >> 4, pos.2 >> 4))
+            .and_then(|chunk| chunk.block_entities.iter().find(|entity| (entity.x,entity.y,entity.z) == pos)) else { return Ok(()) };
+        let Some(raw_table) = entity.data.get("LootTable") else { return Ok(()) };
+        let crate::nbt::Tag::String(table) = raw_table else { return Err("invalid container loot table name".into()) };
+        let table = table.clone();
+        let seed = match entity.data.get("LootTableSeed") {
+            None => 0,
+            Some(crate::nbt::Tag::Long(value)) => *value,
+            _ => return Err("invalid container loot table seed".into()),
+        };
+        let json = match table.as_str() {
+            // The legacy alias was emitted by older versions of this project.
+            "minecraft:chests/igloo_chest" | "minecraft:chests/igloo" =>
+                include_str!("../data/igloo_chest_loot_26_3.json"),
+            _ => return Err(format!("unsupported container loot table {table}")),
+        };
+        let slots = self.block_entities.contents(pos).ok_or("container loot runtime is not loaded")?.to_vec();
+        let mut seeded = crate::loot_tables::SeededChestRandom(crate::core::LegacyRandom::new(seed));
+        let world_seed = self.seed as i64;
+        let random: &mut dyn crate::loot_tables::LootRandom = if seed == 0 {
+            self.random_sequences.get("minecraft:chests/igloo_chest", world_seed)
+        } else { &mut seeded };
+        let filled = crate::loot_tables::fill_chest_with_random(json, &crate::loot_tables::LootContext::default(), random, &slots)?;
+        if !self.block_entities.set_slots(pos, &filled) { return Err("container disappeared during loot materialization".into()); }
+        let entity = self.chunks.get_mut(&(pos.0 >> 4, pos.2 >> 4)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x,entity.y,entity.z) == pos).unwrap();
+        entity.data.remove("LootTable");
+        entity.data.remove("LootTableSeed");
+        self.dirty_chunks.insert((pos.0 >> 4, pos.2 >> 4));
+        Ok(())
+    }
+
     fn loot_block_entity_components(&self, pos: Pos) -> Result<Option<crate::loot_tables::BlockEntityComponents>, String> {
         let (x, y, z) = pos;
         let Some(be) = self.chunks.get(&(x >> 4, z >> 4))
@@ -8217,6 +8252,7 @@ impl BlockWorld {
     /// Preflight portal replacement before consuming the final eye. Container
     /// contents and loot must be representable before any interior cell changes.
     fn prepare_end_portal_block_entity(&mut self, pos: Pos) -> Result<Option<(Vec<crate::inventory::Stack>, Vec<BlockDrop>)>, String> {
+        self.materialize_container_loot(pos)?;
         let Some(components) = self.loot_block_entity_components(pos)? else { return Ok(None) };
         let name = self.block(pos).map(block_name_of).ok_or("portal interior is not loaded")?;
         let container = matches!(name, "chest" | "trapped_chest" | "barrel" | "hopper");
@@ -8265,6 +8301,7 @@ impl BlockWorld {
         // These have custom onExplosionHit / wasExploded behavior, including
         // priming TNT. Leave them intact until their runtime callbacks exist.
         if name == "tnt" { return Ok(false); }
+        self.materialize_container_loot(pos)?;
         let components = self.loot_block_entity_components(pos)?;
         let has_be = components.is_some();
         let is_container = matches!(name, "chest" | "trapped_chest" | "barrel" | "hopper");
@@ -11217,6 +11254,7 @@ impl BlockWorld {
         };
         let old_container = old_id != id && matches!(block_name_of(old_id), "chest" | "trapped_chest" | "barrel" | "hopper");
         if old_container {
+            if self.materialize_container_loot(pos).is_err() { return false; }
             let components = match self.loot_block_entity_components(pos) {
                 Ok(components) => components,
                 Err(error) => { self.component_storage_error = Some(error); return false; }
@@ -15534,6 +15572,55 @@ mod tests {
         let dir = std::fs::canonicalize(&root).unwrap();
         assert_ne!(dir, temp); assert!(dir.starts_with(&temp));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn generated_igloo_chest_materializes_once_and_survives_reopen() {
+        let root = std::env::temp_dir().join(format!("re_minecraft_igloo_loot_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let pos = (8,100,8);
+        let mut world = BlockWorld::with_storage(42, &root);
+        world.set_block(pos, crate::worldgen::block_id("chest").unwrap());
+        let entity = world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x,entity.y,entity.z) == pos).unwrap();
+        entity.data.put_string("LootTable", "minecraft:chests/igloo_chest");
+        entity.data.put_long("LootTableSeed", 12345);
+        world.materialize_container_loot(pos).unwrap();
+        let slots = world.block_entities.slots_of(pos).unwrap();
+        let apple = crate::items::item_registry().id_of("golden_apple").unwrap() as u32;
+        assert_eq!(slots.iter().filter(|item| item.item == Some(apple)).map(|item| item.count).sum::<u32>(), 1);
+        world.materialize_container_loot(pos).unwrap();
+        assert_eq!(world.block_entities.slots_of(pos).unwrap(), slots);
+        world.save_world().unwrap();
+        drop(world);
+        let mut cold = BlockWorld::with_storage(42, &root);
+        cold.get_or_generate(0,0);
+        assert_eq!(cold.block_entities.slots_of(pos).unwrap(), slots);
+        assert!(cold.chunks[&(0,0)].block_entities.iter().find(|entity|
+            (entity.x,entity.y,entity.z) == pos).unwrap().data.get("LootTable").is_none());
+        assert!(cold.set_block(pos, crate::worldgen::AIR));
+        assert_eq!(cold.dropped_items.values().filter(|item| item.stack.item == Some(apple))
+            .map(|item| item.stack.count).sum::<u32>(), 1);
+        drop(cold);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn zero_seed_and_legacy_igloo_name_use_the_world_loot_sequence() {
+        let mut world = BlockWorld::new(42);
+        let pos = (8,100,8);
+        world.set_block(pos, crate::worldgen::block_id("chest").unwrap());
+        let entity = world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x,entity.y,entity.z) == pos).unwrap();
+        entity.data.put_string("LootTable", "minecraft:chests/igloo");
+        world.materialize_container_loot(pos).unwrap();
+        let apple = crate::items::item_registry().id_of("golden_apple").unwrap() as u32;
+        assert_eq!(world.block_entities.contents(pos).unwrap().iter().filter(|item| item.item == Some(apple))
+            .map(|item| item.count).sum::<u32>(), 1);
+        assert!(world.random_sequences.is_dirty());
     }
 
     #[test]
