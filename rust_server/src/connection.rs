@@ -5291,13 +5291,18 @@ fn player_dimension_configuration_preflight(dimension: crate::storage::Dimension
 /// tick without waiting for cold generation, and completes pending batches even
 /// when the player's chunk centre has not changed.
 struct ChunkGenerationTask {
+    dimension: crate::storage::DimensionKey,
     handle: tokio::task::JoinHandle<Vec<(i32, i32, crate::worldgen::WorldChunk)>>,
     cold: std::collections::BTreeSet<(i32, i32)>,
 }
 impl ChunkGenerationTask {
     fn new(cold: impl IntoIterator<Item = (i32, i32)>,
         handle: tokio::task::JoinHandle<Vec<(i32, i32, crate::worldgen::WorldChunk)>>) -> Self {
-        Self { handle, cold: cold.into_iter().collect() }
+        Self::for_dimension(crate::storage::DimensionKey::Overworld, cold, handle)
+    }
+    fn for_dimension(dimension: crate::storage::DimensionKey, cold: impl IntoIterator<Item = (i32,i32)>,
+        handle: tokio::task::JoinHandle<Vec<(i32,i32,crate::worldgen::WorldChunk)>>) -> Self {
+        Self { dimension, handle, cold: cold.into_iter().collect() }
     }
     fn is_finished(&self) -> bool { self.handle.is_finished() }
 }
@@ -5318,6 +5323,36 @@ impl Drop for ChunkGenerationTask {
 // Bound CPU work across ALL connections, including a task whose owner leaves.
 static VIEW_GENERATION_WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+fn spawn_dimension_chunk_generation(dimension: crate::storage::DimensionKey,
+    jobs: Vec<crate::world_set::DimensionChunkGenerationJob>) -> Result<ChunkGenerationTask,String> {
+    if jobs.iter().any(|job| job.dimension() != dimension) { return Err("mixed dimension chunk-generation batch".into()); }
+    let coordinates=jobs.iter().map(|job| job.coords()).collect::<Vec<_>>();
+    Ok(ChunkGenerationTask::for_dimension(dimension,coordinates,tokio::spawn(async move {
+        let mut tasks=tokio::task::JoinSet::new();
+        for job in jobs {
+            tasks.spawn(async move {
+                let perf=crate::aquifer::perf_trace_enabled();
+                let permit_wait_started=perf.then(std::time::Instant::now);
+                let permit=VIEW_GENERATION_WORKERS.acquire().await.expect("view generation semaphore closed");
+                let permit_wait_us=permit_wait_started.map_or(0,|started| started.elapsed().as_micros());
+                tokio::task::spawn_blocking(move || {
+                    let _permit=permit;
+                    let (x,z)=job.coords();
+                    let started=perf.then(std::time::Instant::now);
+                    let chunk=job.generate();
+                    let marker_count=if perf { chunk.generated_fluid_postprocess.len() } else { 0 };
+                    if let Some(started)=started { crate::aquifer::perf_trace("chunk_worker_generation",
+                        &format!("permit_wait_us={permit_wait_us} generation_us={} marker_count={marker_count}", started.elapsed().as_micros())); }
+                    (x,z,chunk)
+                }).await.expect("chunk generation task panicked")
+            });
+        }
+        let mut generated=Vec::new();
+        while let Some(result)=tasks.join_next().await { generated.push(result.expect("view generation task panicked")); }
+        generated.sort_by_key(|(x,z,_)|(*x,*z)); generated
+    })))
+}
+
 async fn sync_chunk_view(
     conn: &mut GameConnection,
     state: &Arc<ServerState>,
@@ -5327,6 +5362,7 @@ async fn sync_chunk_view(
     center: &mut Option<(i32, i32)>,
     generation: &mut Option<ChunkGenerationTask>,
 ) -> Result<(), std::io::Error> {
+    if generation.as_ref().is_some_and(|job| job.dimension != dimension) { *generation = None; }
     if dimension != crate::storage::DimensionKey::Overworld {
         return Err(std::io::Error::other("dimension-specific player tracking and generation are not ready"));
     }
@@ -5346,7 +5382,7 @@ async fn sync_chunk_view(
         let lock_wait_us = wait_started.map_or(0, |started| started.elapsed().as_micros());
         let hold_started = perf.then(std::time::Instant::now);
         for (cx, cz, chunk) in generated {
-            world.insert_generated_chunk_if_missing(cx, cz, chunk);
+            world.publish_dimension_chunk(dimension, cx, cz, chunk).map_err(std::io::Error::other)?;
         }
         let lock_hold_us = hold_started.map_or(0, |started| started.elapsed().as_micros());
         drop(world);
@@ -5395,7 +5431,7 @@ async fn sync_chunk_view(
         let mut cold = Vec::new();
         for &(cx, cz) in &add {
             if let Some(job) = world
-                .try_chunk_generation_job_if_missing(cx, cz)
+                .request_dimension_chunk(dimension, cx, cz)
                 .map_err(std::io::Error::other)?
             {
                 cold.push(job);
@@ -5412,48 +5448,14 @@ async fn sync_chunk_view(
         cold
     };
     if let Some(job) = generation.as_ref() {
-        if cold.iter().any(|cold| job.cold.contains(&(cold.x, cold.z))) {
+        if cold.iter().any(|cold| job.cold.contains(&cold.coords())) {
             return Ok(()); // Useful overlap: never restart the same queue each tick.
         }
         *generation = None; // Wholly obsolete, including a fully cached return view.
     }
     if add.is_empty() && !center_changed && remove.is_empty() { return Ok(()); }
     if !cold.is_empty() {
-        let coordinates = cold.iter().map(|job| (job.x, job.z)).collect::<Vec<_>>();
-        *generation = Some(ChunkGenerationTask::new(coordinates, tokio::spawn(async move {
-            let mut tasks = tokio::task::JoinSet::new();
-            for job in cold {
-                tasks.spawn(async move {
-                    let perf = crate::aquifer::perf_trace_enabled();
-                    let permit_wait_started = perf.then(std::time::Instant::now);
-                    let permit = VIEW_GENERATION_WORKERS.acquire().await
-                        .expect("view generation semaphore closed");
-                    let permit_wait_us = permit_wait_started.map_or(0, |started| started.elapsed().as_micros());
-                    tokio::task::spawn_blocking(move || {
-                        // Hold the permit until the CPU work really ends even
-                        // if the surrounding async task is cancelled.
-                        let _permit = permit;
-                        let (x, z) = (job.x, job.z);
-                        let generation_started = perf.then(std::time::Instant::now);
-                        let chunk = job.generate();
-                        let marker_count = if perf { chunk.generated_fluid_postprocess.len() } else { 0 };
-                        if let Some(started) = generation_started {
-                            crate::aquifer::perf_trace(
-                                "chunk_worker_generation",
-                                &format!("permit_wait_us={permit_wait_us} generation_us={} marker_count={marker_count}", started.elapsed().as_micros()),
-                            );
-                        }
-                        (x, z, chunk)
-                    }).await.expect("chunk generation task panicked")
-                });
-            }
-            let mut generated = Vec::new();
-            while let Some(result) = tasks.join_next().await {
-                generated.push(result.expect("view generation task panicked"));
-            }
-            generated.sort_by_key(|(cx, cz, _)| (*cx, *cz));
-            generated
-        })));
+        *generation = Some(spawn_dimension_chunk_generation(dimension, cold).map_err(std::io::Error::other)?);
         return Ok(());
     }
     e153_trace(
@@ -14359,6 +14361,51 @@ mod r07_chunk_generation_tests {
         assert!(send_chunk_batch(&mut conn,&state,crate::storage::DimensionKey::TheNether).await.is_err());
         let mut byte=[0u8;1];
         assert_eq!(client.try_read(&mut byte).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn dimension_owned_workers_generate_and_publish_without_cross_world_overwrite() {
+        use crate::storage::DimensionKey;
+        let root=std::env::temp_dir().join(format!("re_minecraft_dimension_jobs_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut worlds=crate::world_set::WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        let nether=worlds.request_dimension_chunk(DimensionKey::TheNether,0,0).unwrap().unwrap();
+        let end=worlds.request_dimension_chunk(DimensionKey::TheEnd,0,0).unwrap().unwrap();
+        assert!(spawn_dimension_chunk_generation(DimensionKey::TheEnd,vec![nether.clone(),end.clone()]).is_err());
+        let nether_worker=spawn_dimension_chunk_generation(DimensionKey::TheNether,vec![nether]).unwrap();
+        let end_worker=spawn_dimension_chunk_generation(DimensionKey::TheEnd,vec![end]).unwrap();
+        assert_eq!(nether_worker.dimension,DimensionKey::TheNether);
+        assert_eq!(end_worker.dimension,DimensionKey::TheEnd);
+        let (nether_result,end_result)=tokio::join!(nether_worker,end_worker);
+        let (_,_,nether)=nether_result.unwrap().pop().unwrap();
+        let (_,_,end)=end_result.unwrap().pop().unwrap();
+        assert!(worlds.publish_dimension_chunk(DimensionKey::TheEnd,1,0,end.clone()).is_err());
+        let mut invalid=end.clone(); invalid.sections.pop();
+        assert!(worlds.publish_dimension_chunk(DimensionKey::TheEnd,0,0,invalid).is_err());
+        assert!(worlds.publish_dimension_chunk(DimensionKey::TheNether,0,0,nether).unwrap());
+        assert!(worlds.publish_dimension_chunk(DimensionKey::TheEnd,0,0,end.clone()).unwrap());
+        let marker=crate::worldgen::block_id("diamond_block").unwrap();
+        worlds.set_end_block((1,100,1),marker).unwrap();
+        assert!(!worlds.publish_dimension_chunk(DimensionKey::TheEnd,0,0,end).unwrap());
+        assert_eq!(worlds.end_block((1,100,1)),Some(marker));
+        assert_ne!(worlds.nether_block((1,100,1)),Some(marker));
+        assert!(worlds.request_dimension_chunk(DimensionKey::TheNether,0,0).unwrap().is_none());
+        assert!(worlds.request_dimension_chunk(DimensionKey::TheEnd,0,0).unwrap().is_none());
+        drop(worlds);
+        let temp=std::fs::canonicalize(std::env::temp_dir()).unwrap(); let path=std::fs::canonicalize(&root).unwrap();
+        assert_ne!(path,temp); assert!(path.starts_with(temp)); std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dimension_change_cancels_stale_view_generation_before_guard() {
+        let (_client, mut conn)=socket_pair().await; let state=isolated_state();
+        let mut generation=Some(ChunkGenerationTask::new([(0,0)],tokio::spawn(async {
+            std::future::pending::<Vec<(i32,i32,crate::worldgen::WorldChunk)>>().await
+        })));
+        let mut sent=std::collections::BTreeSet::new(); let mut center=None;
+        assert!(sync_chunk_view(&mut conn,&state,1,crate::storage::DimensionKey::TheEnd,
+            &mut sent,&mut center,&mut generation).await.is_err());
+        assert!(generation.is_none()); assert!(sent.is_empty()); assert!(center.is_none());
     }
 
     #[tokio::test]

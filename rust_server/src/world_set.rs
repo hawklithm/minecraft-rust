@@ -82,6 +82,22 @@ impl EndChunkGenerationJob {
     pub fn generate(self) -> WorldChunk { crate::worldgen::generate_end_chunk(self.chunk_x, self.chunk_z, self.seed) }
 }
 
+/// A generation job always retains its dimension until publication.
+#[derive(Debug, Clone)]
+pub enum DimensionChunkGenerationJob {
+    Overworld(crate::block_interaction::ChunkGenerationJob),
+    Nether(NetherChunkGenerationJob),
+    End(EndChunkGenerationJob),
+}
+impl DimensionChunkGenerationJob {
+    pub fn dimension(&self) -> DimensionKey { match self { Self::Overworld(_) => DimensionKey::Overworld,
+        Self::Nether(_) => DimensionKey::TheNether, Self::End(_) => DimensionKey::TheEnd } }
+    pub fn coords(&self) -> (i32,i32) { match self { Self::Overworld(job) => (job.x,job.z),
+        Self::Nether(job) => (job.chunk_x,job.chunk_z), Self::End(job) => (job.chunk_x,job.chunk_z) } }
+    pub fn generate(self) -> WorldChunk { match self { Self::Overworld(job) => job.generate(),
+        Self::Nether(job) => job.generate(), Self::End(job) => job.generate() } }
+}
+
 struct EndRuntime {
     storage: NativeDimensionRegionStorage,
     seed: u64,
@@ -573,6 +589,43 @@ impl WorldSet {
             DimensionKey::Overworld => Err(
                 "Native Overworld chunk writes are unavailable: refusing fallback to legacy root region/".into(),
             ),
+        }
+    }
+
+    /// Prepare a dimension-owned CPU job without holding the world lock during generation.
+    pub fn request_dimension_chunk(&mut self, dimension: DimensionKey, x: i32, z: i32)
+        -> Result<Option<DimensionChunkGenerationJob>, String> {
+        Ok(match dimension {
+            DimensionKey::Overworld => self.legacy_overworld.try_chunk_generation_job_if_missing(x,z)?.map(DimensionChunkGenerationJob::Overworld),
+            DimensionKey::TheNether => match self.request_nether_chunk(x,z)? {
+                NetherChunkRequest::Ready => None, NetherChunkRequest::Generate(job) => Some(DimensionChunkGenerationJob::Nether(job)),
+            },
+            DimensionKey::TheEnd => match self.request_end_chunk(x,z)? {
+                EndChunkRequest::Ready => None, EndChunkRequest::Generate(job) => Some(DimensionChunkGenerationJob::End(job)),
+            },
+        })
+    }
+
+    /// Publish only to the dimension that produced the job, preserving any
+    /// chunk already edited or loaded while generation was in flight.
+    pub fn publish_dimension_chunk(&mut self, dimension: DimensionKey, x: i32, z: i32, chunk: WorldChunk) -> Result<bool,String> {
+        if (chunk.x,chunk.z) != (x,z) || chunk.seed != self.legacy_overworld.seed {
+            return Err(format!("generated {} chunk identity mismatch ({x},{z})", dimension.as_resource_location()));
+        }
+        let profile=match dimension { DimensionKey::Overworld => self.legacy_overworld.worldgen_plan.profile(),
+            DimensionKey::TheNether => crate::terrain::DimensionProfile::THE_NETHER,
+            DimensionKey::TheEnd => crate::terrain::DimensionProfile::THE_END };
+        if chunk.sections.len() != profile.sections() as usize || chunk.sections.iter().enumerate().any(|(i,section)|
+            section.y as i32 * 16 != profile.min_y + i as i32 * 16) {
+            return Err(format!("generated {} chunk geometry mismatch",dimension.as_resource_location()));
+        }
+        match dimension {
+            DimensionKey::Overworld => {
+                if self.legacy_overworld.chunks.contains_key(&(x,z)) { return Ok(false); }
+                self.legacy_overworld.insert_generated_chunk_if_missing(x,z,chunk); Ok(true)
+            },
+            DimensionKey::TheNether => self.publish_nether_chunk_if_missing(chunk),
+            DimensionKey::TheEnd => self.publish_end_chunk_if_missing(chunk),
         }
     }
 
