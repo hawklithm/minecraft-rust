@@ -576,7 +576,7 @@ impl MobAi {
                             if brain.fuse >= CREEPER_MAX_SWELL {
                                 let radius = CREEPER_EXPLOSION_RADIUS;
                                 let info = ExplosionInfo { id, pos: old_pos, radius, powered: false };
-                                explode(world, old_pos, radius, &mut outcome);
+                                explode_with_random(world, old_pos, radius, &mut outcome, || self.next_float());
                                 world.mobs.remove(&id);
                                 self.brains.remove(&id);
                                 outcome.removed.push(id);
@@ -927,13 +927,24 @@ fn is_blocking(world: &BlockWorld, pos: Pos) -> bool {
     matches!(world.block(pos), Some(b) if is_solid(b))
 }
 
-/// Creeper blast: player damage and an approximate block-destruction sphere.
-/// Native ray energy, collision shapes, mob damage, knockback and drops remain.
+/// Creeper blast with resistance-aware rays. Entity collision shapes, mob
+/// damage, knockback and block drops remain incomplete.
 pub fn explode(
     world: &mut BlockWorld,
     center: (f64, f64, f64),
     radius: f32,
     outcome: &mut AiOutcome,
+) {
+    let mut random = MobAi::new(world.seed ^ world.clock.game_time as u64);
+    explode_with_random(world, center, radius, outcome, || random.next_float());
+}
+
+fn explode_with_random(
+    world: &mut BlockWorld,
+    center: (f64, f64, f64),
+    radius: f32,
+    outcome: &mut AiOutcome,
+    mut next_float: impl FnMut() -> f32,
 ) {
     let r = radius * EXPLOSION_SEARCH_SCALE;
     if r <= 0.0 { return; }
@@ -953,32 +964,39 @@ pub fn explode(
     }
     if matches!(world.game_rules.get("minecraft:mob_griefing"),
         Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return; }
-    let (cx, cy, cz) = (center.0.floor() as i32, center.1.floor() as i32, center.2.floor() as i32);
-    let reach = r.ceil() as i32;
-    for dx in -reach..=reach {
-        for dy in -reach..=reach {
-            for dz in -reach..=reach {
-                let d = ((dx * dx + dy * dy + dz * dz) as f64).sqrt();
-                if d > r as f64 {
-                    continue;
-                }
-                let pos = (cx + dx, cy + dy, cz + dz);
-                if let Some(b) = world.block(pos) {
-                    if b == AIR || !is_solid(b) {
-                        continue;
-                    }
-                    // Even a fresh native ray cannot remove a block whose first
-                    // resistance deduction exhausts its maximum possible energy.
-                    if crate::block_interaction::block_registry().by_id(b as usize)
-                        .is_some_and(|block| (block.explosion_resistance + 0.3) * 0.3 >= radius * 1.3) {
-                        continue;
-                    }
-                    if world.set_block_raw(pos, AIR) {
-                        outcome.block_updates.push((pos, AIR));
-                    }
-                }
+    // ServerExplosion.calculateExplodedPositions traces the surface of a
+    // 16-cube, draining power at each 0.3-block step. Compute the complete
+    // set before mutating the world: one ray must not expose a later ray.
+    let mut targets = std::collections::BTreeSet::new();
+    for x in 0..16 { for y in 0..16 { for z in 0..16 {
+        if x != 0 && x != 15 && y != 0 && y != 15 && z != 0 && z != 15 { continue; }
+        let direction = ((x as f32 / 15.0 * 2.0 - 1.0) as f64,
+            (y as f32 / 15.0 * 2.0 - 1.0) as f64,
+            (z as f32 / 15.0 * 2.0 - 1.0) as f64);
+        let length = (direction.0 * direction.0 + direction.1 * direction.1 + direction.2 * direction.2).sqrt();
+        let step = (direction.0 / length * 0.30000001192092896,
+            direction.1 / length * 0.30000001192092896, direction.2 / length * 0.30000001192092896);
+        let mut power = radius * (0.7 + next_float() * 0.6);
+        let mut point = center;
+        while power > 0.0 {
+            let pos = (point.0.floor() as i32, point.1.floor() as i32, point.2.floor() as i32);
+            // Avoid generating chunks during an explosion. An unloaded edge
+            // stops the ray until chunk management supplies that terrain.
+            let Some(block) = world.block(pos) else { break };
+            let fluid = world.fluid_occupancy_state(pos).is_some();
+            if block != AIR || fluid {
+                let resistance = crate::block_interaction::block_registry().by_id(block as usize)
+                    .map_or(0.0, |block| block.explosion_resistance)
+                    .max(if fluid { 100.0 } else { 0.0 });
+                power -= (resistance + 0.3) * 0.3;
             }
+            if power > 0.0 && block != AIR { targets.insert(pos); }
+            point = (point.0 + step.0, point.1 + step.1, point.2 + step.2);
+            power -= 0.22500001;
         }
+    } } }
+    for pos in targets {
+        if world.set_block(pos, AIR) { outcome.block_updates.push((pos, AIR)); }
     }
 }
 
@@ -1412,19 +1430,19 @@ mod tests {
     fn creeper_blast_respects_griefing_rule_and_unbreakable_resistance() {
         let mut w = flat_world();
         let bedrock = crate::block_interaction::block_registry().id_of("bedrock").unwrap() as u32;
-        let stone = crate::block_interaction::block_registry().id_of("stone").unwrap() as u32;
+        let dirt = crate::block_interaction::block_registry().id_of("dirt").unwrap() as u32;
         let bedrock_pos = (9, 62, 8);
-        let stone_pos = (10, 62, 8);
+        let dirt_pos = (8, 62, 9);
         w.set_block_raw(bedrock_pos, bedrock);
-        w.set_block_raw(stone_pos, stone);
+        w.set_block_raw(dirt_pos, dirt);
         w.apply_game_rule("mob_griefing", Some("false")).unwrap();
         explode(&mut w, (8.0, 62.0, 8.0), 3.0, &mut AiOutcome::default());
-        assert_eq!(w.block(stone_pos), Some(stone));
+        assert_eq!(w.block(dirt_pos), Some(dirt));
         assert!(w.vitals[&1].health < 20.0, "griefing does not suppress entity damage");
         w.apply_game_rule("mob_griefing", Some("true")).unwrap();
         explode(&mut w, (8.0, 62.0, 8.0), 3.0, &mut AiOutcome::default());
         assert_eq!(w.block(bedrock_pos), Some(bedrock));
-        assert_eq!(w.block(stone_pos), Some(AIR));
+        assert_eq!(w.block(dirt_pos), Some(AIR));
     }
 
     #[test]
@@ -1440,6 +1458,30 @@ mod tests {
         w.set_player_pos(1, player);
         explode(&mut w, center, 3.0, &mut AiOutcome::default());
         assert_eq!(w.vitals[&1].health, 19.0);
+    }
+
+    #[test]
+    fn blast_rays_are_stopped_by_bedrock_and_water() {
+        let mut w = flat_world();
+        for x in 2..=14 { for y in 58..=70 { for z in 2..=14 {
+            w.set_block_raw((x, y, z), AIR);
+        } } }
+        let bedrock = crate::block_interaction::block_registry().id_of("bedrock").unwrap() as u32;
+        let dirt = crate::block_interaction::block_registry().id_of("dirt").unwrap() as u32;
+        for y in 58..=70 { for z in 2..=14 { w.set_block_raw((9, y, z), bedrock); } }
+        w.set_block_raw((10, 64, 8), dirt);
+        w.set_block_raw((8, 64, 9), dirt);
+        explode_with_random(&mut w, (8.5, 64.5, 8.5), 3.0,
+            &mut AiOutcome::default(), || 0.5);
+        assert_eq!(w.block((10, 64, 8)), Some(dirt), "bedrock shields the far side");
+        assert_eq!(w.block((8, 64, 9)), Some(AIR), "exposed dirt is destroyed");
+
+        let water = crate::worldgen::WATER;
+        for y in 58..=70 { for z in 2..=14 { w.set_block_raw((9, y, z), water); } }
+        explode_with_random(&mut w, (8.5, 64.5, 8.5), 3.0,
+            &mut AiOutcome::default(), || 0.5);
+        assert_eq!(w.block((10, 64, 8)), Some(dirt), "water also absorbs ray energy");
+        assert_eq!(w.block((9, 64, 8)), Some(water));
     }
 
     #[test]
