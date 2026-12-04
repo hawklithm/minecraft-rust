@@ -8102,13 +8102,20 @@ impl BlockWorld {
         let mut seeded = crate::loot_tables::SeededChestRandom(crate::core::LegacyRandom::new(seed));
         let world_seed = self.seed as i64;
         let sequence = crate::loot_tables::table_random_sequence(json);
+        // Unsupported functions must not advance a shared stream and let a
+        // later retry silently reroll the unopened container.
+        let mut sequences = self.random_sequences.clone();
+        let mut level_random = self.loot_rng.clone();
         let random: &mut dyn crate::loot_tables::LootRandom = if seed != 0 {
             &mut seeded
         } else if let Some(sequence) = sequence.as_deref() {
-            self.random_sequences.get(sequence, world_seed)
-        } else { &mut self.loot_rng };
+            sequences.get(sequence, world_seed)
+        } else { &mut level_random };
         let filled = crate::loot_tables::fill_chest_with_random(json, &crate::loot_tables::LootContext::default(), random, &slots)?;
         if !self.block_entities.set_slots(pos, &filled) { return Err("container disappeared during loot materialization".into()); }
+        if seed == 0 {
+            if sequence.is_some() { self.random_sequences = sequences; } else { self.loot_rng = level_random; }
+        }
         let entity = self.chunks.get_mut(&(pos.0 >> 4, pos.2 >> 4)).unwrap().block_entities.iter_mut()
             .find(|entity| (entity.x,entity.y,entity.z) == pos).unwrap();
         entity.data.remove("LootTable");
@@ -15641,6 +15648,67 @@ mod tests {
         assert!(slots.iter().filter_map(|stack| stack.item).all(|id| valid.contains(&id)));
         assert!(world.chunks[&(0,0)].block_entities.iter().find(|entity|
             (entity.x,entity.y,entity.z) == pos).unwrap().data.get("LootTable").is_none());
+    }
+
+    #[test]
+    fn trial_supply_chest_preserves_generated_durability_after_reopen() {
+        let json = crate::loot_tables::builtin_chest_table("minecraft:chests/trial_chambers/supply").unwrap();
+        let seed = (1..=300).find(|&seed| {
+            let mut random = crate::loot_tables::SeededChestRandom(crate::core::LegacyRandom::new(seed));
+            let result = crate::loot_tables::evaluate_chest_with_random_status(json, &crate::loot_tables::LootContext::default(), &mut random);
+            result.complete && result.drops.iter().zip(&result.component_patches).any(|((name, count), patch)| {
+                if name != "stone_pickaxe" { return false; }
+                let id = crate::items::item_registry().id_of(name).unwrap() as u32;
+                crate::inventory::Stack::with_patch(id, *count, patch.clone()).damage() > 0
+            })
+        }).expect("pinned supply table yields a supported damaged pickaxe");
+        let root = std::env::temp_dir().join(format!("re_minecraft_trial_loot_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let pos = (8,100,8);
+        let mut world = BlockWorld::with_storage(42, &root);
+        world.set_block(pos, crate::worldgen::block_id("chest").unwrap());
+        let entity = world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x,entity.y,entity.z) == pos).unwrap();
+        entity.data.put_string("LootTable", "minecraft:chests/trial_chambers/supply");
+        entity.data.put_long("LootTableSeed", seed);
+        world.materialize_container_loot(pos).unwrap();
+        let expected = world.block_entities.slots_of(pos).unwrap();
+        let pickaxe = crate::items::item_registry().id_of("stone_pickaxe").unwrap() as u32;
+        assert!(expected.iter().any(|item| item.item == Some(pickaxe) && item.damage() > 0));
+        world.save_world().unwrap();
+        drop(world);
+        let mut cold = BlockWorld::with_storage(42, &root);
+        cold.get_or_generate(0,0);
+        assert_eq!(cold.block_entities.slots_of(pos).unwrap(), expected);
+        drop(cold);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn unsupported_chest_loot_does_not_advance_or_reroll_shared_sequence() {
+        let table = "minecraft:chests/ancient_city_ice_box";
+        let json = crate::loot_tables::builtin_chest_table(table).unwrap();
+        let slots = vec![crate::inventory::Stack::EMPTY; 27];
+        let seed = (1..=100).find(|&seed| {
+            let mut sequences = crate::random_sequences::RandomSequences::default();
+            let random = sequences.get(table, seed);
+            crate::loot_tables::fill_chest_with_random(json, &crate::loot_tables::LootContext::default(), random, &slots).is_err()
+        }).expect("fixture must select an unsupported loot function");
+        let mut world = BlockWorld::new(seed as u64);
+        let pos = (8,100,8);
+        world.set_block(pos, crate::worldgen::block_id("chest").unwrap());
+        world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x,entity.y,entity.z) == pos).unwrap().data.put_string("LootTable", table);
+        for _ in 0..2 {
+            assert!(world.materialize_container_loot(pos).is_err());
+            assert!(!world.random_sequences.map.contains_key(table));
+            assert_eq!(world.block_entities.slots_of(pos).unwrap(), slots);
+        }
+        assert!(world.chunks[&(0,0)].block_entities.iter().find(|entity|
+            (entity.x,entity.y,entity.z) == pos).unwrap().data.get("LootTable").is_some());
     }
 
     #[test]

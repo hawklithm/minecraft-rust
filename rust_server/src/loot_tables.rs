@@ -543,6 +543,8 @@ struct TypedFunction {
     #[serde(rename = "type")] kind: String,
     #[serde(default)] condition: Option<Condition>,
     #[serde(default)] count: Option<NumProvider>,
+    #[serde(default)] damage: Option<JsonValue>,
+    #[serde(default)] id: Option<String>,
     #[serde(default)] functions: Vec<Function>,
     #[serde(default)] enchantment: Option<String>,
     #[serde(default)] formula: Option<String>,
@@ -600,6 +602,22 @@ impl PendingItem {
     }
 }
 
+fn loot_float(value: &JsonValue, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) -> Option<f32> {
+    if let Some(number) = value.as_f64().map(|value| value as f32).filter(|value| value.is_finite()) {
+        return Some(number);
+    }
+    let Some(object) = value.as_object() else { state.unsupported(); return None };
+    match object.get("type").and_then(JsonValue::as_str).map(bare_name) {
+        Some("uniform") if object.len() == 3 => {
+            let min = loot_float(object.get("min")?, rng, state)?;
+            let max = loot_float(object.get("max")?, rng, state)?;
+            Some(if min >= max { min } else { rng.next_float() * (max - min) + min })
+        }
+        Some("constant") if object.len() == 2 => loot_float(object.get("value")?, rng, state),
+        _ => { state.unsupported(); None }
+    }
+}
+
 impl Function {
     fn apply_all(functions: &[Function], items: &mut [RawItem], ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) {
         for function in functions {
@@ -614,7 +632,7 @@ impl Function {
             Self::apply_all(functions, std::slice::from_mut(item), ctx, rng, state);
             return;
         }
-        let Function::Typed(TypedFunction { kind, condition, functions, source, include, exclude, block, properties, extra, .. }) = self else {
+        let Function::Typed(TypedFunction { kind, condition, functions, source, include, exclude, block, properties, damage, add, id, extra, .. }) = self else {
             unreachable!()
         };
         if !extra.is_empty() {
@@ -626,6 +644,29 @@ impl Function {
             if !supported || !matched { return; }
         }
         match kind.rsplit(':').next().unwrap_or(kind) {
+            "set_potion" => {
+                let Some(potion) = id.as_deref().and_then(crate::brewing::potion_id) else { state.unsupported(); return };
+                let Some(item_id) = crate::items::item_registry().id_of(&item.name) else { state.unsupported(); return };
+                let stack = crate::inventory::Stack::with_patch(item_id as u32, item.count.max(0) as u32, item.components.clone());
+                let mut contents = crate::brewing::potion_contents(&stack).unwrap_or(component_core::PotionContents {
+                    potion: None, color: None, effects: Vec::new(), name: None,
+                });
+                contents.potion = Some(potion);
+                item.components.set(component_core::component_ids::POTION_CONTENTS, component_core::Value::Potion(contents));
+            }
+            "set_damage" => {
+                let Some(id) = crate::items::item_registry().id_of(&item.name) else { state.unsupported(); return };
+                let stack = crate::inventory::Stack::with_patch(id as u32, item.count.max(0) as u32, item.components.clone());
+                if !stack.is_damageable() { return; }
+                let Some(value) = damage.as_ref().and_then(|value| loot_float(value, rng, state)) else {
+                    state.unsupported(); return;
+                };
+                let maximum = stack.max_damage();
+                if maximum == 0 { state.unsupported(); return; }
+                let base = if add.unwrap_or(false) { 1.0 - stack.damage() as f32 / maximum as f32 } else { 0.0 };
+                let damage = ((1.0 - (value + base).clamp(0.0, 1.0)) * maximum as f32).floor() as i32;
+                item.components.set(component_core::component_ids::DAMAGE, component_core::Value::Int(damage));
+            }
             "copy_components" => {
                 if source.as_deref() != Some("block_entity") || (!include.is_empty() && !exclude.is_empty()) {
                     state.unsupported();
@@ -1085,6 +1126,64 @@ mod tests {
         let mut item = ScriptedRandom { ints: VecDeque::from([4]), ..Default::default() };
         assert_eq!(evaluate_chest_with_random_status(json, &LootContext::default(), &mut item).drops,
             vec![("diamond".to_string(), 1)]);
+    }
+
+    #[test]
+    fn chest_set_damage_uses_float_provider_and_item_durability() {
+        let json = r#"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_sword","modifier":{"type":"minecraft:set_damage","damage":{"type":"minecraft:uniform","min":0.1,"max":0.5}}}]}]}"#;
+        let mut rng = ScriptedRandom { floats: VecDeque::from([0.5]), ..Default::default() };
+        let result = evaluate_chest_with_random_status(json, &LootContext::default(), &mut rng);
+        assert!(result.complete);
+        let id = crate::items::item_registry().id_of("iron_sword").unwrap() as u32;
+        let item = crate::inventory::Stack::with_patch(id, 1, result.component_patches[0].clone());
+        assert_eq!(item.damage(), ((1.0f32 - (0.5f32 * (0.5 - 0.1) + 0.1)) * item.max_damage() as f32).floor() as u32);
+        assert_eq!(rng.float_calls, 1);
+        let undamageable = json.replace("iron_sword", "stone");
+        let mut rng = ScriptedRandom::default();
+        let result = evaluate_chest_with_random_status(&undamageable, &LootContext::default(), &mut rng);
+        assert!(result.complete);
+        assert_eq!(rng.float_calls, 0);
+        let additive = r#"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_sword","modifier":[{"type":"minecraft:set_damage","damage":0.5},{"type":"minecraft:set_damage","damage":0.25,"add":true}]}]}]}"#;
+        let result = evaluate_chest_with_random_status(additive, &LootContext::default(), &mut ScriptedRandom::default());
+        assert!(result.complete);
+        let item = crate::inventory::Stack::with_patch(id, 1, result.component_patches[0].clone());
+        let first_damage = (item.max_damage() as f32 * 0.5).floor();
+        let remaining = 1.0 - first_damage / item.max_damage() as f32;
+        assert_eq!(item.damage(), ((1.0 - (0.25 + remaining).clamp(0.0, 1.0)) * item.max_damage() as f32).floor() as u32);
+    }
+
+    #[test]
+    fn chest_set_potion_preserves_count_and_rejects_unknown_potions() {
+        let json = r#"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:tipped_arrow","modifier":[{"type":"minecraft:set_count","count":4},{"type":"minecraft:set_potion","id":"minecraft:poison"}]}]}]}"#;
+        let result = evaluate_chest_with_random_status(json, &LootContext::default(), &mut ScriptedRandom::default());
+        assert!(result.complete);
+        assert_eq!(result.drops, vec![("tipped_arrow".to_string(), 4)]);
+        let id = crate::items::item_registry().id_of("tipped_arrow").unwrap() as u32;
+        let item = crate::inventory::Stack::with_patch(id, 4, result.component_patches[0].clone());
+        assert_eq!(crate::brewing::potion_contents(&item).unwrap().potion, crate::brewing::potion_id("poison"));
+        let unknown = json.replace("minecraft:poison", "minecraft:not_a_potion");
+        assert!(!evaluate_chest_with_random_status(&unknown, &LootContext::default(), &mut ScriptedRandom::default()).complete);
+    }
+
+    #[test]
+    fn trial_supply_table_can_produce_damaged_tools_and_potion_arrows() {
+        let json = builtin_chest_table("minecraft:chests/trial_chambers/supply").unwrap();
+        let mut saw_damaged = false;
+        let mut saw_potion = false;
+        for seed in 1..=200 {
+            let mut rng = SeededChestRandom(crate::core::LegacyRandom::new(seed));
+            let result = evaluate_chest_with_random_status(json, &LootContext::default(), &mut rng);
+            if !result.complete { continue; }
+            for ((name, count), patch) in result.drops.into_iter().zip(result.component_patches) {
+                let Some(id) = crate::items::item_registry().id_of(&name) else { continue };
+                let item = crate::inventory::Stack::with_patch(id as u32, count, patch);
+                if name == "stone_pickaxe" && item.damage() > 0 { saw_damaged = true; }
+                if name == "tipped_arrow" && crate::brewing::potion_contents(&item)
+                    .is_some_and(|contents| contents.potion.is_some()) { saw_potion = true; }
+            }
+            if saw_damaged && saw_potion { break; }
+        }
+        assert!(saw_damaged && saw_potion, "actual pinned table must yield both modeled variants");
     }
 
     #[test]
