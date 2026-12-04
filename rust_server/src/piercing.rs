@@ -62,9 +62,21 @@ fn block_clip(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> Option<f64>
     first
 }
 
+/// CollisionGetter.clipIncludingBorder clamps the block hit (or miss endpoint)
+/// only when the ray starts inside the world border and ends outside it.
+fn clip_including_border(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> [f64; 3] {
+    let mut hit = interpolate(start, end, block_clip(world, start, end).unwrap_or(1.0));
+    if world.border_contains(start[0], start[2]) && !world.border_contains(hit[0], hit[2]) {
+        let (x, z) = world.border_clamp(hit[0], hit[2]);
+        hit[0] = x;
+        hit[2] = z;
+    }
+    hit
+}
+
 /// `ProjectileUtil.getHitEntitiesAlong`: attack starts at the minimum range,
 /// clips to the first block, and can hit multiple living entities on the ray.
-/// World-border clipping, dynamic shapes and nonliving entity
+/// Dynamic shapes and nonliving entity
 /// interactions are not yet fully represented by the server's world model.
 pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
     let Some(&(x, y, z)) = world.players.get(&attacker) else { return Vec::new() };
@@ -87,9 +99,9 @@ pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
     if max > 64.0 { return Vec::new(); }
     let from = std::array::from_fn(|i| eye[i] + look[i] * min);
     let end = std::array::from_fn(|i| eye[i] + look[i] * max);
-    let block_t = block_clip(world, eye, end).unwrap_or(1.0);
-    if max * block_t < min { return Vec::new(); }
-    let to = interpolate(eye, end, block_t);
+    let to = clip_including_border(world, eye, end);
+    let distance_sq = |point: [f64; 3]| (0..3).map(|i| (point[i] - eye[i]).powi(2)).sum::<f64>();
+    if distance_sq(to) < distance_sq(from) { return Vec::new(); }
     let mut targets = Vec::new();
     let mut add = |target, bounds: crate::core::Aabb| {
         let min = [bounds.min_x, bounds.min_y, bounds.min_z];
@@ -102,8 +114,8 @@ pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
             let t = entry(from, to, inflated_min, inflated_max)?;
             let outside = interpolate(from, to, t);
             let center = std::array::from_fn(|i| (min[i] + max[i]) * 0.5);
-            let surface = entry(outside, center, min, max)?;
-            (block_clip(world, outside, center).unwrap_or(1.0) >= surface).then_some(t)
+            let clipped = clip_including_border(world, outside, center);
+            entry(outside, clipped, min, max).map(|_| t)
         });
         if let Some(t) = hit { targets.push((t, target)); }
     };
@@ -147,5 +159,37 @@ mod tests {
         assert!(living_targets(&world, attacker).is_empty());
         world.player_known_movement.insert(attacker, (0.0, 0.0, 1000.0));
         assert!(living_targets(&world, attacker).is_empty(), "unvalidated movement cannot trigger unbounded scans");
+    }
+
+    #[test]
+    fn piercing_clip_uses_native_world_border_clamp() {
+        let mut world = BlockWorld::new(9);
+        world.get_or_generate(0, 0);
+        for x in 6..=14 { for y in 99..=103 { for z in 6..=15 {
+            world.set_block((x, y, z), crate::worldgen::AIR);
+        } } }
+        let (attacker, victim) = (21, 22);
+        for (key, z) in [(attacker, 8.0), (victim, 12.0)] {
+            world.set_player_pos(key, (8.0, 100.0, z));
+            world.join_vitals(key);
+            world.join_inventory(key);
+            world.join_player_entity(key);
+        }
+        let spear = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+        world.inventories.get_mut(&attacker).unwrap().set_slot(0, crate::inventory::Stack::of(spear, 1));
+        world.border.center_x = 8.0;
+        world.border.center_z = 8.0;
+        world.border_extent = crate::world_border_saved_data::BorderExtent::static_size(7.0);
+        assert!(living_targets(&world, attacker).is_empty(), "victim beyond border is not hit");
+        world.set_player_pos(victim, (8.0, 100.0, 10.7));
+        assert_eq!(living_targets(&world, attacker), vec![Target::Player(victim)]);
+        let start = [8.0, 101.62, 8.0];
+        let end = [12.0, 101.62, 14.0];
+        let clipped = clip_including_border(&world, start, end);
+        assert!((clipped[0] - (11.5 - 1e-5)).abs() < 1e-9);
+        assert!((clipped[2] - (11.5 - 1e-5)).abs() < 1e-9);
+        // Starting outside the border does not trigger the border clamp.
+        let outside = [12.0, 101.62, 12.0];
+        assert_eq!(clip_including_border(&world, outside, [13.0, 101.62, 13.0]), [13.0, 101.62, 13.0]);
     }
 }
