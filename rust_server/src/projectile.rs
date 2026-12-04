@@ -113,6 +113,32 @@ impl Arrow {
     }
 }
 
+/// Minimal live thrown pearl state; owner is the stable player runtime key.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ThrownPearl {
+    #[serde(skip)] pub id: u32,
+    pub owner: u64,
+    pub pos: (f64, f64, f64),
+    pub velocity: (f64, f64, f64),
+    #[serde(skip)] pub spawn_tick_pending: bool,
+}
+impl ThrownPearl {
+    pub fn validate(&self) -> bool {
+        [self.pos.0,self.pos.1,self.pos.2,self.velocity.0,self.velocity.1,self.velocity.2].iter().all(|v| v.is_finite())
+            && self.pos.0.abs() <= 30_000_000.0 && self.pos.2.abs() <= 30_000_000.0
+            && self.pos.1.abs() <= 20_000_000.0 && self.velocity.0.abs() <= 100.0
+            && self.velocity.1.abs() <= 100.0 && self.velocity.2.abs() <= 100.0
+    }
+    pub fn add_packet(&self, owner_id: Option<u32>) -> Vec<u8> {
+        let mut uuid = [0u8;16]; uuid[..4].copy_from_slice(&self.id.to_be_bytes()); uuid[4]=0x50; uuid[15]=1;
+        let kind=crate::entity_types::ENTITY_TYPES.id_of("ender_pearl").expect("ender pearl type") as u32;
+        let mut out=Vec::new();
+        crate::entity_packets::AddEntityPacket { id:self.id, uuid, entity_type_id:kind,
+            x:self.pos.0,y:self.pos.1,z:self.pos.2,movement:self.velocity,
+            x_rot:0,y_rot:0,y_head_rot:0,data:owner_id.unwrap_or(0) }.encode(&mut out); out
+    }
+}
+
 /// 命中一个生物。
 #[derive(Debug, Clone)]
 pub struct ArrowHit {
@@ -131,6 +157,8 @@ pub struct ArrowHit {
 pub struct ProjectileOutcome {
     /// 本 tick 新生成的箭（连接层发 CB 2 `add_entity`）。
     pub spawned: Vec<Arrow>,
+    pub(crate) spawned_pearls: Vec<ThrownPearl>,
+    pub(crate) pearl_moves: Vec<(u32,(f64,f64,f64))>,
     /// 位移：`(id, dx, dy, dz)`，相对 `last_sent` 的增量。
     pub moves: Vec<(u32, f64, f64, f64)>,
     pub removed: Vec<u32>,
@@ -179,6 +207,8 @@ fn arrow_intersects_walking_player_pickup_query(
 impl ProjectileOutcome {
     pub fn merge(&mut self, other: ProjectileOutcome) {
         self.spawned.extend(other.spawned);
+        self.spawned_pearls.extend(other.spawned_pearls);
+        self.pearl_moves.extend(other.pearl_moves);
         self.moves.extend(other.moves);
         self.removed.extend(other.removed);
         self.hits.extend(other.hits);
@@ -188,6 +218,8 @@ impl ProjectileOutcome {
 
     pub fn is_empty(&self) -> bool {
         self.spawned.is_empty()
+            && self.spawned_pearls.is_empty()
+            && self.pearl_moves.is_empty()
             && self.moves.is_empty()
             && self.removed.is_empty()
             && self.hits.is_empty()
@@ -399,6 +431,15 @@ fn arrow_can_hit_player_from_state(world: &BlockWorld, arrow: &Arrow, target: u6
 }
 
 impl BlockWorld {
+    pub(crate) fn spawn_ender_pearl(&mut self, owner: u64, pos: (f64,f64,f64), velocity: (f64,f64,f64)) -> bool {
+        let id = self.take_entity_id();
+        let pearl = ThrownPearl { id, owner, pos, velocity, spawn_tick_pending: true };
+        if !pearl.validate() { return false; }
+        self.ender_pearls.insert(id, pearl);
+        self.ender_pearls_dirty = true;
+        true
+    }
+
     /// `Projectile#shoot` + `AbstractArrow(level, owner, x, eyeY - 0.1, z)`：
     /// 从 `origin` 以 `velocity`（格/tick）发射一支箭，返回实体 id。
     pub fn shoot_arrow(
@@ -776,6 +817,65 @@ impl BlockWorld {
             }
             a.sync_ticks = a.sync_ticks.wrapping_add(1);
             self.projectiles.insert(id, a);
+        }
+        let pearl_ids: Vec<_> = self.ender_pearls.keys().copied().collect();
+        for id in pearl_ids {
+            let Some(mut pearl) = self.ender_pearls.get(&id).cloned() else { continue };
+            let vanish = self.player_vitals(pearl.owner).is_some_and(|v| v.is_dead())
+                && !matches!(self.game_rules.get("minecraft:ender_pearls_vanish_on_death"),
+                    Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false))));
+            if vanish { self.ender_pearls.remove(&id); self.ender_pearls_dirty=true; out.removed.push(id); continue; }
+            if pearl.spawn_tick_pending {
+                pearl.spawn_tick_pending = false;
+                out.spawned_pearls.push(pearl.clone());
+                self.ender_pearls.insert(id, pearl);
+                continue;
+            }
+            let from = pearl.pos;
+            let end = (from.0+pearl.velocity.0, from.1+pearl.velocity.1, from.2+pearl.velocity.2);
+            if end.1 < self.min_y() as f64 - 64.0 || end.0.abs() > 30_000_000.0 || end.2.abs() > 30_000_000.0 {
+                self.ender_pearls.remove(&id); self.ender_pearls_dirty=true; out.removed.push(id); continue;
+            }
+            let chunk=(end.0.floor() as i32 >> 4, end.2.floor() as i32 >> 4);
+            if self.try_get_or_generate(chunk.0, chunk.1).is_err() { continue; }
+            let speed=(pearl.velocity.0.powi(2)+pearl.velocity.1.powi(2)+pearl.velocity.2.powi(2)).sqrt();
+            let block=first_block_hit_t(self, from, end, ((speed/SWEEP_STEP).ceil() as u32).max(1));
+            let mut nearest: Option<(f64, Option<u32>)> = block.map(|t| (t,None));
+            for mob in self.mobs.keys() {
+                if let Some(t)=mob_hit_t(self,*mob,from,end) {
+                    if nearest.is_none_or(|(old,_)|t<old) { nearest=Some((t,None)); }
+                }
+            }
+            for &key in self.player_entity_ids.keys() {
+                if key == pearl.owner || !self.arrow_can_hit_player(Some(pearl.owner), key) { continue; }
+                if let Some(t)=player_hit_t(self,key,from,end) {
+                    if nearest.is_none_or(|(old,_)|t<old) { nearest=Some((t,None)); }
+                }
+            }
+            for crystal in self.end_crystals.values() {
+                let b=crystal.bounds();
+                if let Some(t)=segment_aabb_t(from,end,(b.min_x-0.3,b.min_y-0.3,b.min_z-0.3),(b.max_x+0.3,b.max_y+0.3,b.max_z+0.3)) {
+                    if nearest.is_none_or(|(old,_)|t<old) { nearest=Some((t,Some(crystal.id))); }
+                }
+            }
+            if let Some((_, crystal))=nearest {
+                if let Some(crystal)=crystal {
+                    let owner=self.player_entity_ids.get(&pearl.owner).copied();
+                    if let Some(explosion)=self.detonate_end_crystal(crystal,owner) { out.crystal_explosions.push(explosion); }
+                }
+                if self.player_vitals(pearl.owner).is_some_and(|v| !v.is_dead())
+                    && self.queue_command_teleport(pearl.owner, from, false, false, None) {
+                    let source=crate::damage::DamageSource::of_type("ender_pearl");
+                    self.hurt_player(pearl.owner,5.0,&source);
+                }
+                self.ender_pearls.remove(&id); self.ender_pearls_dirty=true; out.removed.push(id);
+            } else {
+                pearl.pos=end;
+                let drag=if is_water_at(self,from) { 0.8 } else { 0.99 };
+                pearl.velocity=(pearl.velocity.0*drag, pearl.velocity.1*drag-0.03, pearl.velocity.2*drag);
+                self.ender_pearls_dirty=true; out.pearl_moves.push((id,end));
+                self.ender_pearls.insert(id,pearl);
+            }
         }
         // Spectral arrow hits apply their glow in the simulation tick, not in
         // the packet serializer. Applying it here also guarantees the effect

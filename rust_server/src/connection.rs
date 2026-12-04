@@ -6376,6 +6376,11 @@ fn queue_entity_tracking(
         tracked.push(TrackedAdd { id: tnt.id, origin: tnt.pos, range: entity_range(kind),
             add: tnt.add_packet(), pairing_packets: vec![(CB_SET_ENTITY_DATA, tnt.fuse_packet())] });
     }
+    for pearl in world.ender_pearls.values() {
+        let kind = crate::entity_types::ENTITY_TYPES.id_of("ender_pearl").expect("ender pearl") as u32;
+        tracked.push(TrackedAdd { id: pearl.id, origin: pearl.pos, range: entity_range(kind),
+            add: pearl.add_packet(world.player_entity_ids.get(&pearl.owner).copied()), pairing_packets: Vec::new() });
+    }
     for crystal in world.end_crystals.values() {
         let kind = crate::entity_types::ENTITY_TYPES.id_of("end_crystal").expect("built-in end crystal") as u32;
         tracked.push(TrackedAdd { id: crystal.id, origin: crystal.pos, range: entity_range(kind),
@@ -6970,6 +6975,15 @@ fn queue_projectile_outcome(
     outcome: &crate::projectile::ProjectileOutcome,
 ) {
     for explosion in &outcome.crystal_explosions { queue_ai_outcome(world, explosion); }
+    for pearl in &outcome.spawned_pearls {
+        world.broadcast_entity(CB_ADD_ENTITY, pearl.add_packet(world.player_entity_ids.get(&pearl.owner).copied()), pearl.pos, 160.0);
+    }
+    for (id, pos) in &outcome.pearl_moves {
+        let position=Vec3::new(pos.0,pos.1,pos.2); let delta=Vec3::new(0.0,0.0,0.0);
+        world.broadcast_entity(CB_TELEPORT_ENTITY,
+            crate::entity_sync::encode_teleport_entity(*id,&position,&delta,0.0,0.0,0,false), *pos,160.0);
+    }
+
     for a in &outcome.spawned {
         let (vx, vy, vz) = a.velocity();
         let horiz = (vx * vx + vz * vz).sqrt();
@@ -8453,6 +8467,41 @@ mod bow_connection_entry_tests {
         payload.push(0); // direction
         p::write_varint(&mut payload, sequence);
         payload
+    }
+
+    #[test]
+    fn ender_pearl_use_packet_throws_hits_and_teleports_owner() {
+        let key=0xB161;
+        let mut world=crate::block_interaction::BlockWorld::new(42);
+        world.get_or_generate(0,0);
+        for z in 7..=13 { world.set_block((8,101,z),crate::worldgen::AIR); world.set_block((8,102,z),crate::worldgen::AIR); }
+        world.set_block((8,101,12),crate::worldgen::STONE);
+        world.join_vitals(key); world.join_player_entity(key); world.set_player_pos(key,(8.5,100.0,8.5));
+        world.register_broadcast_listener(key); world.set_player_chunk_view(key,(0,0));
+        let pearl=crate::items::item_registry().id_of("ender_pearl").unwrap() as u32;
+        world.join_inventory(key).set_slot(0,crate::inventory::Stack::of(pearl,2));
+        let mut interaction=crate::block_interaction::PlayerInteraction::new(); interaction.player_key=Some(key);
+        assert!(dispatch_use_item_payload(&mut world,&mut interaction,key,&use_item(0,1,0.0,0.0)));
+        assert_eq!(world.inventories[&key].held().count,1);
+        assert!(world.item_on_cooldown(key,&world.inventories[&key].held()));
+        assert!(!dispatch_use_item_payload(&mut world,&mut interaction,key,&use_item(0,2,0.0,0.0)));
+        assert_eq!(world.ender_pearls.len(),1);
+        let spawn=world.tick_projectiles(); queue_projectile_outcome(&mut world,&spawn);
+        assert!(world.take_broadcast(key).iter().any(|(id,_)| *id==CB_ADD_ENTITY));
+        for _ in 0..10 { let outcome=world.tick_projectiles(); queue_projectile_outcome(&mut world,&outcome); if world.ender_pearls.is_empty() { break; } }
+        assert!(world.ender_pearls.is_empty());
+        let intents=world.take_player_teleport_intents(key);
+        assert_eq!(intents.len(),1);
+        assert!(intents[0].target.2>8.5 && intents[0].target.2<12.0);
+        assert_eq!(world.players[&key],intents[0].target);
+        let target=intents[0].target;
+        let mut movement=crate::session::MovementSessionState::new();
+        let mut sim=Some(crate::simulation::SimPlayer::new(crate::core::Vec3::new(8.5,100.0,8.5)));
+        let packets=player_teleport_intent_packets(intents,(0.0,0.0),&mut movement,&mut sim);
+        assert_eq!(packets[0].0,CB_PLAYER_POSITION);
+        assert_eq!(movement.pending_teleport().unwrap().target,target);
+        assert!((world.player_vitals(key).unwrap().health-15.0).abs()<1e-5);
+        assert!(world.take_broadcast(key).iter().any(|(id,_)| *id==CB_REMOVE_ENTITIES));
     }
 
     #[test]

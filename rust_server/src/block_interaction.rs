@@ -1243,6 +1243,8 @@ pub struct BlockWorld {
     pub(crate) primed_tnt_dirty: bool,
     pub(crate) end_crystals: std::collections::BTreeMap<u32, crate::end_crystal::EndCrystal>,
     pub(crate) end_crystals_dirty: bool,
+    pub(crate) ender_pearls: std::collections::BTreeMap<u32, crate::projectile::ThrownPearl>,
+    pub(crate) ender_pearls_dirty: bool,
     /// Autosave gate for the XP-orb entity sidecar, including when the last orb
     /// was removed and an empty entity list must replace the previous save.
     pub(crate) xp_orbs_dirty: bool,
@@ -1663,6 +1665,8 @@ impl BlockWorld {
             primed_tnt_dirty: false,
             end_crystals: std::collections::BTreeMap::new(),
             end_crystals_dirty: false,
+            ender_pearls: std::collections::BTreeMap::new(),
+            ender_pearls_dirty: false,
             xp_orbs_dirty: false,
             furnaces_dirty: false,
             brewing_stands: std::collections::BTreeMap::new(),
@@ -5922,6 +5926,29 @@ impl BlockWorld {
         if self.item_on_cooldown(key, &held) {
             return false;
         }
+        if held.item == item_id_of("ender_pearl").map(|id| id as u32) {
+            if self.player_vitals(key).is_some_and(|v| v.is_dead() || v.game_mode == crate::vitals::GameMode::Spectator) { return false; }
+            let Some(&(x,y,z))=self.players.get(&key) else { return false };
+            let (yaw,pitch)=self.player_rot.get(&key).copied().unwrap_or((0.0,0.0));
+            let yaw=(yaw as f64).to_radians(); let pitch=(pitch as f64).to_radians();
+            let noise=|state: &mut u64| { *state ^= *state << 13; *state ^= *state >> 7; *state ^= *state << 17; (*state >> 11) as f64 / ((1u64 << 53) as f64) };
+            let mut rng=self.item_rng.max(1);
+            let velocity=((-yaw.sin()*pitch.cos()+(noise(&mut rng)-noise(&mut rng))*0.0172275)*1.5,
+                (-pitch.sin()+(noise(&mut rng)-noise(&mut rng))*0.0172275)*1.5,
+                (yaw.cos()*pitch.cos()+(noise(&mut rng)-noise(&mut rng))*0.0172275)*1.5);
+            self.item_rng=rng;
+            if !self.spawn_ender_pearl(key,(x,y+PLAYER_EYE_HEIGHT-0.1,z),velocity) { return false; }
+            self.award_item_used(key,&held);
+            if let Some(sound)=crate::sound_particle::sound_holder_wire_id("entity.ender_pearl.throw") {
+                let pitch=0.4 / (self.next_item_random() as f32 * 0.4 + 0.8);
+                let seed=self.sound_seed_generator.next_long();
+                let packet=crate::game_packets_extra::encode_sound(sound, 7, (x,y,z), 0.5, pitch, seed);
+                self.broadcast_entity(crate::game_packets_data::CB_SOUND, packet, (x,y,z),16.0);
+            }
+            self.apply_use_cooldown(key,&held);
+            if !self.player_has_infinite_materials(key) { self.join_inventory(key).remove_one(slot); }
+            return true;
+        }
         let is_bow = held.item == item_id_of("bow").map(|id| id as u32);
         if is_bow {
             let creative = self.player_has_infinite_materials(key);
@@ -8717,6 +8744,10 @@ impl BlockWorld {
             saved.id = id;
             world.primed_tnt.insert(id, saved);
         }
+        for mut pearl in crate::storage::WorldStorage::load_ender_pearls(storage.root())? {
+            pearl.id = world.take_entity_id();
+            world.ender_pearls.insert(pearl.id, pearl);
+        }
         for mut crystal in crate::storage::WorldStorage::load_end_crystals(storage.root())? {
             crystal.id = world.take_entity_id();
             world.end_crystals.insert(crystal.id, crystal);
@@ -9433,6 +9464,7 @@ impl BlockWorld {
         let xp_orbs: Vec<_> = self.xp_orbs.values().copied().collect();
         let primed_tnt: Vec<_> = self.primed_tnt.values().cloned().collect();
         let end_crystals: Vec<_> = self.end_crystals.values().cloned().collect();
+        let ender_pearls: Vec<_> = self.ender_pearls.values().cloned().collect();
         let dropped_items: Vec<_> = self.dropped_items.values().cloned().collect();
         // The persisted settings carry the live size; a still-running lerp keeps
         // its remaining time so a reopen continues the same move. Computed before
@@ -9485,6 +9517,8 @@ impl BlockWorld {
         self.brewing_stands_dirty = false;
         storage.save_experience_orbs(&xp_orbs)?;
         self.xp_orbs_dirty = false;
+        storage.save_ender_pearls(&ender_pearls)?;
+        self.ender_pearls_dirty = false;
         storage.save_end_crystals(&end_crystals)?;
         self.end_crystals_dirty = false;
         storage.save_primed_tnt(&primed_tnt)?;
@@ -9705,6 +9739,7 @@ impl BlockWorld {
         if self.storage.is_none()
             || (self.dirty_chunks.is_empty()
                 && !self.xp_orbs_dirty
+                && !self.ender_pearls_dirty
                 && !self.end_crystals_dirty
                 && !self.primed_tnt_dirty
                 && !self.furnaces_dirty
@@ -16004,6 +16039,31 @@ mod tests {
             click: (0.5,1.0,0.5), inside: false, world_border_hit: false, sequence: 2 });
         assert!(world.inventories[&key].held().is_empty());
         assert_eq!(world.block((8,100,8)), crate::worldgen::block_id("end_portal"));
+    }
+
+    #[test]
+    fn thrown_ender_pearl_survives_world_restart_and_despawns_on_owner_death() {
+        let root=std::env::temp_dir().join(format!("re_minecraft_pearl_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        {
+            let mut world=BlockWorld::with_storage(42,&root);
+            assert!(world.spawn_ender_pearl(77,(8.5,101.0,8.5),(0.0,0.1,1.5)));
+            world.save_world().unwrap();
+        }
+        let mut world=BlockWorld::with_storage(42,&root);
+        assert_eq!(world.ender_pearls.len(),1);
+        let saved=world.ender_pearls.values().next().unwrap();
+        assert_eq!(saved.owner,77); assert_eq!(saved.velocity,(0.0,0.1,1.5));
+        world.join_vitals(77).health=0.0;
+        world.tick_projectiles();
+        assert!(world.ender_pearls.is_empty());
+        world.save_world().unwrap(); drop(world);
+        let world=BlockWorld::with_storage(42,&root);
+        assert!(world.ender_pearls.is_empty()); drop(world);
+        let temp=std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved=std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved,temp); assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]
