@@ -173,7 +173,7 @@ pub fn decode_command_suggestion(buf: &[u8]) -> Option<CommandSuggestionRequest>
 /// Build the `(start, length, suggestions)` triple for a typed command.
 ///
 /// Vanilla asks for completions of the **last whitespace-separated token**;
-/// `start`/`length` are byte offsets into the original command string.
+/// `start`/`length` are UTF-16 code-unit offsets, matching Brigadier.
 /// Root command names come from the real 26.3 registry (`commands_data.rs`,
 /// 87 roots), so this is evidence-driven rather than a hardcoded list.
 pub fn suggestions_for(command: &str) -> (usize, usize, Vec<String>) {
@@ -194,7 +194,7 @@ pub fn suggestions_for(command: &str) -> (usize, usize, Vec<String>) {
         .map(str::to_string)
         .collect();
     names.sort();
-    (token_start, bare.len(), names)
+    (command[..token_start].encode_utf16().count(), bare.encode_utf16().count(), names)
 }
 
 /// Encode CB 15 `command_suggestions` with no tooltips.

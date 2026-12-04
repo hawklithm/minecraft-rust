@@ -5006,8 +5006,11 @@ async fn configuration_stage(
             // vanilla client typing `/ti` gets `time`/`title` back.
             Ok(Ok(Some((SB_COMMAND_SUGGESTION, payload)))) if game_entered => {
                 if let Some(req) = crate::client_info::decode_command_suggestion(&payload) {
-                    let (start, length, names) =
-                        crate::client_info::suggestions_for(&req.command);
+                    let level = state.player_operator_level(&player_uuid);
+                    let (start, length, names) = {
+                        let world = state.world.lock().unwrap_or_else(|error| error.into_inner());
+                        player_command_suggestions(&world, player_name, level, &req.command)
+                    };
                     let answer = crate::client_info::encode_command_suggestions(
                         req.id, start, length, &names,
                     );
@@ -8890,6 +8893,36 @@ fn session_command_tree(operator_level: Option<u8>) -> Vec<u8> {
         .filter(|command| player_command_allowed(operator_level, command.name))
         .map(|command| command.name).collect();
     crate::game_packets_extra::encode_session_commands(&names)
+}
+
+fn player_command_suggestions(
+    world: &crate::block_interaction::BlockWorld, player: &str, level: Option<u8>, command: &str,
+) -> (usize, usize, Vec<String>) {
+    let start = command.char_indices().rev().find(|(_, ch)| ch.is_whitespace())
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
+    let mut token_start = start;
+    let mut prefix = &command[start..];
+    if start == 0 && prefix.starts_with('/') { token_start += 1; prefix = &prefix[1..]; }
+    let preceding = command[..start].trim_start_matches('/').split_whitespace().collect::<Vec<_>>();
+    let mut candidates: Vec<String> = match preceding.as_slice() {
+        [] => crate::commands::COMMANDS.iter().filter(|item| player_command_allowed(level, item.name))
+            .map(|item| item.name.to_owned()).collect(),
+        ["trigger"] => world.scoreboard.objectives.iter()
+            .filter(|(name, criterion)| criterion.as_str() == "trigger" && world.scoreboard.score_locked(player, name) == Some(false))
+            .map(|(name, _)| name.clone()).collect(),
+        ["trigger", _] => vec!["add".into(), "set".into()],
+        ["scoreboard"] if player_command_allowed(level, "scoreboard") => vec!["objectives".into(), "players".into()],
+        ["scoreboard", "objectives"] if player_command_allowed(level, "scoreboard") => ["add", "list", "remove", "setdisplay"].iter().map(|s| (*s).into()).collect(),
+        ["scoreboard", "players"] if player_command_allowed(level, "scoreboard") => ["set", "add", "remove", "get", "reset", "enable", "operation"].iter().map(|s| (*s).into()).collect(),
+        ["scoreboard", "objectives", "remove"] if player_command_allowed(level, "scoreboard") => world.scoreboard.objectives.keys().cloned().collect(),
+        ["scoreboard", "players", "get" | "set" | "add" | "remove" | "reset" | "enable", _] if player_command_allowed(level, "scoreboard") => world.scoreboard.objectives.keys().cloned().collect(),
+        ["team"] if player_command_allowed(level, "team") => ["add", "remove", "join", "leave", "modify"].iter().map(|s| (*s).into()).collect(),
+        ["team", "join" | "remove" | "modify"] if player_command_allowed(level, "team") => world.scoreboard.teams.keys().cloned().collect(),
+        _ => Vec::new(),
+    };
+    candidates.retain(|candidate| candidate.starts_with(prefix));
+    candidates.sort(); candidates.dedup(); candidates.truncate(64);
+    (command[..token_start].encode_utf16().count(), prefix.encode_utf16().count(), candidates)
 }
 
 /// CB 44 `initialize_border` 的负载：来自世界真实的边界状态。
@@ -13008,6 +13041,28 @@ mod r07_chunk_generation_tests {
         assert_eq!(state.player_operator_level(&uuid), None);
         assert_eq!(std::fs::read(dir.join("ops.json")).unwrap(), b"not json");
         drop(state); std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn contextual_command_suggestions_respect_permissions_trigger_state_and_utf16() {
+        let mut world = crate::block_interaction::BlockWorld::new(9);
+        world.scoreboard.add_objective("vote", "trigger").unwrap();
+        world.scoreboard.add_objective("other", "trigger").unwrap();
+        world.scoreboard.add_objective("points", "dummy").unwrap();
+        world.scoreboard.set_score("Alice", "vote", 0);
+        world.scoreboard.set_score_locked("Alice", "vote", false);
+        let (_, _, names) = super::player_command_suggestions(&world, "Alice", None, "/trigger v");
+        assert_eq!(names, vec!["vote"]);
+        assert!(super::player_command_suggestions(&world, "Bob", None, "/trigger v").2.is_empty());
+        assert!(super::player_command_suggestions(&world, "Alice", None, "/scoreboard players ").2.is_empty());
+        assert!(super::player_command_suggestions(&world, "Alice", None, "/sc").2.is_empty());
+        assert!(super::player_command_suggestions(&world, "Alice", Some(2), "/sc").2.contains(&"scoreboard".into()));
+        let input = "/scoreboard players get 😀 po";
+        let (start, length, names) = super::player_command_suggestions(&world, "Alice", Some(2), input);
+        assert_eq!(start, "/scoreboard players get 😀 ".encode_utf16().count());
+        assert_eq!(length, 2); assert_eq!(names, vec!["points"]);
+        world.scoreboard.set_score_locked("Alice", "vote", true);
+        assert!(super::player_command_suggestions(&world, "Alice", None, "/trigger v").2.is_empty());
     }
 
     #[test]

@@ -654,11 +654,12 @@ pub fn encode_session_commands(commands: &[&str]) -> Vec<u8> {
         p::write_string(&mut out, name);
     }
     for _ in commands {
-        out.push(2 | NODE_FLAG_EXECUTABLE);
+        out.push(2 | NODE_FLAG_EXECUTABLE | 16);
         p::write_varint(&mut out, 0);
         p::write_string(&mut out, "arguments");
         p::write_varint(&mut out, 5); // ArgumentTypeInfos: brigadier:string
         p::write_varint(&mut out, 2); // StringType.GREEDY_PHRASE
+        p::write_string(&mut out, "minecraft:ask_server");
     }
     p::write_varint(&mut out, 0);
     out
@@ -2715,12 +2716,14 @@ mod tests {
             assert_eq!(&out[c.off..c.off + len], name.as_bytes()); c.off += len;
         }
         for _ in 0..2 {
-            assert_eq!(c.byte(), 2 | NODE_FLAG_EXECUTABLE);
+            assert_eq!(c.byte(), 2 | NODE_FLAG_EXECUTABLE | 16);
             assert_eq!(c.varint(), 0);
             let len = c.varint() as usize;
             assert_eq!(&out[c.off..c.off + len], b"arguments"); c.off += len;
             assert_eq!(c.varint(), 5, "brigadier:string registry ID");
             assert_eq!(c.varint(), 2, "greedy phrase argument");
+            let len = c.varint() as usize;
+            assert_eq!(&out[c.off..c.off + len], b"minecraft:ask_server"); c.off += len;
         }
         assert_eq!(c.varint(), 0); assert_eq!(c.off, out.len());
     }
