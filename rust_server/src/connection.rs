@@ -245,7 +245,19 @@ fn attack_other_player(
         cause_kind: crate::damage::DamageEntityKind::Player,
         ..crate::damage::DamageSource::of_type("player_attack")
     };
-    let outcome = world.hurt_player(victim, amount, &source)?;
+    let power = melee_knockback_power(world, attacker, pose.sprinting, strength);
+    let mut outcome = world.hurt_player(victim, amount, &source)?;
+    if power > 0.0 {
+        let yaw = world.player_rot.get(&attacker).map(|rotation| rotation.0).unwrap_or(0.0);
+        let armor: Vec<_> = (36..=39).map(|slot| world.inventories.get(&victim)
+            .map(|inventory| inventory.slot(slot)).unwrap_or_default()).collect();
+        let resistance = f64::from(crate::armor_data::total_armor(&armor).2);
+        let grounded = world.player_on_ground.get(&victim).copied().unwrap_or(true);
+        let velocity = attack_knockback(outcome.knockback.unwrap_or((0.0, 0.0, 0.0)), yaw, resistance, grounded, power);
+        if outcome.took_full_damage { outcome.knockback = Some(velocity); }
+        else if resistance < 1.0 { world.send_to(victim, CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(victim_entity as i32, velocity)); }
+        world.set_player_sprinting(attacker, false);
+    }
     finish_melee_hit(world, attacker, outcome.health_lost);
     publish_player_melee_hit(world, victim, victim_entity, victim_pos, &source, &outcome);
     Some(outcome)
@@ -333,6 +345,26 @@ fn weapon_knockback(world: &crate::block_interaction::BlockWorld, stack: &crate:
         (Some(id), Some(component_core::Value::Enchantments(levels))) => f64::from(levels.get(&id).copied().unwrap_or(0)) / 2.0,
         _ => 0.0,
     }
+}
+
+fn melee_knockback_power(world: &crate::block_interaction::BlockWorld, attacker: u64, sprinting: bool, strength: f32) -> f64 {
+    let enchantment = world.inventories.get(&attacker)
+        .map(|inventory| weapon_knockback(world, &inventory.held())).unwrap_or(0.0);
+    enchantment + if sprinting && strength > crate::attack_admission::FULL_STRENGTH_THRESHOLD { 0.5 } else { 0.0 }
+}
+
+fn apply_mob_melee_knockback(world: &mut crate::block_interaction::BlockWorld, attacker: u64, id: u32,
+    hit: &mut crate::block_interaction::MobHit, power: f64, attacker_gets_direct_motion: bool) {
+    if power <= 0.0 { return; }
+    let yaw = world.player_rot.get(&attacker).map(|rotation| rotation.0).unwrap_or(0.0);
+    let brain = world.mob_ai.brains.entry(id).or_insert_with(|| crate::mob_ai::MobBrain::new(hit.pos));
+    let prior_y = hit.outcome.knockback.map_or(brain.vel_y, |velocity| velocity.1);
+    let velocity = attack_knockback((brain.kb_x, prior_y, brain.kb_z), yaw, 0.0, brain.on_ground, power);
+    (brain.kb_x, brain.vel_y, brain.kb_z) = velocity;
+    hit.outcome.knockback = Some(velocity);
+    world.broadcast_entity_except(CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(id as i32, velocity),
+        hit.pos, 160.0, if hit.outcome.took_full_damage && attacker_gets_direct_motion { Some(attacker) } else { None });
+    world.set_player_sprinting(attacker, false);
 }
 
 /// Serverbound STAB: use the held component and the world ray, never a
@@ -3698,10 +3730,12 @@ async fn configuration_stage(
                     };
                     if let Some(victim) = victim {
                         let on_ground = sim_player.as_ref().map_or(true, |player| player.on_ground);
-                        {
+                        let sprinting = {
                             let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
                             attack_other_player(&mut w, player_key, victim, player_entity_id, target, on_ground);
-                        }
+                            w.critical_attack_pose(player_key, true, on_ground).sprinting
+                        };
+                        if let Some(player) = sim_player.as_mut() { player.sprinting = sprinting; }
                         let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
                         let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
                         continue;
@@ -3816,9 +3850,14 @@ async fn configuration_stage(
                             .map(|kind| kind.track_deltas)
                             .unwrap_or(true);
                         if amount > 0.0 {
-                            let hit = w.hurt_mob(target, amount, &source);
-                            if let Some(hit) = &hit { finish_melee_hit(&mut w, player_key, hit.outcome.health_lost); }
-                            hit.map(|h| (h, crit, track_deltas))
+                            let power = melee_knockback_power(&w, player_key, pose.sprinting, strength);
+                            let mut hit = w.hurt_mob(target, amount, &source);
+                            if let Some(hit) = &mut hit {
+                                apply_mob_melee_knockback(&mut w, player_key, target, hit, power, track_deltas);
+                                finish_melee_hit(&mut w, player_key, hit.outcome.health_lost);
+                            }
+                            let sprinting = w.critical_attack_pose(player_key, true, on_ground).sprinting;
+                            hit.map(|h| (h, crit, track_deltas, sprinting))
                         } else {
                             None
                         }
@@ -3826,7 +3865,8 @@ async fn configuration_stage(
                     // 挥臂（CB 3 SWING_MAIN_HAND）
                     let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
                     let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
-                    if let Some((hit, crit, track_deltas)) = hit {
+                    if let Some((hit, crit, track_deltas, sprinting)) = hit {
+                        if let Some(player) = sim_player.as_mut() { player.sprinting = sprinting; }
                         let eid = target as i32;
                         if crit {
                             let payload = crate::block_interaction::encode_animate(eid as u32, 4);
@@ -5587,6 +5627,42 @@ mod piercing_sb_attack_gate_tests {
         world.player_on_ground.insert(victim, false);
         world.leave_player_entity(victim);
         assert!(!world.player_on_ground.contains_key(&victim));
+    }
+
+    #[test]
+    fn melee_enchantment_and_sprint_push_players_and_mobs_after_damage() {
+        let mut world = BlockWorld::new(9);
+        let (attacker, victim) = (21, 22);
+        for (key, z) in [(attacker, 8.0), (victim, 10.0)] {
+            world.set_player_pos(key, (8.0, 100.0, z));
+            world.join_vitals(key); world.join_inventory(key); world.join_player_entity(key);
+            world.register_broadcast_listener(key);
+        }
+        world.set_player_rot(attacker, 0.0, 0.0);
+        let sword = crate::items::item_registry().id_of("iron_sword").unwrap() as u32;
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(crate::enchantments::ENCHANTMENTS.id_of("knockback").unwrap() as u32, 1);
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::ENCHANTMENTS, component_core::Value::Enchantments(levels));
+        world.inventories.get_mut(&attacker).unwrap().set_slot(0, Stack::with_patch(sword, 1, patch));
+        world.set_player_sprinting(attacker, true);
+        let attacker_id = world.player_entity_ids[&attacker];
+        let victim_id = world.player_entity_ids[&victim];
+        let hit = super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true).unwrap();
+        assert!((hit.knockback.unwrap().2 - 1.2).abs() < 1e-6);
+        assert!(!world.critical_attack_pose(attacker, true, true).sprinting);
+        let kind = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap();
+        let category = crate::entity_types::ENTITY_TYPES.by_id(kind).unwrap().category;
+        world.mobs.insert(600, crate::mob_spawn::Mob { id: 600, entity_type: kind as u32, category,
+            x: 8.0, y: 100.0, z: 11.0, age: 0 });
+        let source = crate::damage::DamageSource { position: Some((8.0, 100.0, 8.0)),
+            ..crate::damage::DamageSource::of_type("player_attack") };
+        let power = super::melee_knockback_power(&world, attacker, false, 1.0);
+        let mut hit = world.hurt_mob(600, 1.0, &source).unwrap();
+        super::apply_mob_melee_knockback(&mut world, attacker, 600, &mut hit, power, true);
+        assert!((world.mob_ai.brains[&600].kb_z - 0.7).abs() < 1e-6);
+        assert_eq!(power, 0.5);
+        assert_eq!(super::melee_knockback_power(&world, attacker, true, 0.5), 0.5);
     }
 
     #[test]
