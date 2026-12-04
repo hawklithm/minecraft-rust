@@ -69,6 +69,16 @@ impl Default for SpawnMetadata {
     }
 }
 
+impl SpawnMetadata {
+    pub fn for_dimension(plan: &crate::worldgen_plan::WorldgenPlan, dimension: crate::storage::DimensionKey) -> Self {
+        match dimension {
+            crate::storage::DimensionKey::Overworld => Self { is_flat: plan.is_flat(), sea_level: plan.sea_level() },
+            crate::storage::DimensionKey::TheNether => Self { is_flat: false, sea_level: crate::terrain::DimensionProfile::THE_NETHER.sea_level },
+            crate::storage::DimensionKey::TheEnd => Self { is_flat: false, sea_level: crate::terrain::DimensionProfile::THE_END.sea_level },
+        }
+    }
+}
+
 /// `CommonPlayerSpawnInfo.STREAM_CODEC`（`CommonPlayerSpawnInfo.java:20-44`）：
 /// `[DimensionType holder][ResourceKey<DIMENSION>][long seed][GameType][Optional<GameType>]
 ///  [bool isDebug][bool isFlat][Optional<GlobalPos> lastDeathLocation][int portalCooldown][int seaLevel]`。
@@ -87,12 +97,17 @@ pub fn encode_common_player_spawn_info(
 pub fn encode_common_player_spawn_info_global(
     seed: i64, game_mode: u8, last_death: Option<(&str, (i32, i32, i32))>, metadata: SpawnMetadata,
 ) -> Vec<u8> {
+    encode_common_player_spawn_info_for_dimension(seed, game_mode, last_death, metadata,
+        crate::storage::DimensionKey::Overworld, 0)
+}
+
+fn encode_common_player_spawn_info_for_dimension(
+    seed: i64, game_mode: u8, last_death: Option<(&str,(i32,i32,i32))>, metadata: SpawnMetadata,
+    dimension: crate::storage::DimensionKey, dimension_type_id: u32,
+) -> Vec<u8> {
     let mut c = Vec::new();
-    // holderRegistry writes the raw DIMENSION_TYPE registry id; configured
-    // `work/registry_data/dimension_type.bin` has overworld at id 0.
-    p::write_varint(&mut c, 0);
-    // ResourceKey<DIMENSION> = "minecraft:overworld".
-    write_identifier(&mut c, "minecraft:overworld");
+    p::write_varint(&mut c, dimension_type_id);
+    write_identifier(&mut c, dimension.as_resource_location());
     write_i64(&mut c, seed);
     // GameType.STREAM_CODEC = varint ordinal.
     p::write_varint(&mut c, game_mode as u32);
@@ -119,6 +134,26 @@ pub fn encode_common_player_spawn_info_global(
     p::write_varint(&mut c, 0); // portalCooldown
     p::write_varint(&mut c, metadata.sea_level as u32);
     c
+}
+
+fn dimension_type_id(context: &component_core::registry_context::RegistryContext,
+    dimension: crate::storage::DimensionKey) -> Result<u32,String> {
+    let name=dimension.as_resource_location();
+    match context.entries("minecraft:dimension_type") {
+        Some(_) => context.id_by_registry("minecraft:dimension_type",name)
+            .ok_or_else(|| format!("dimension type {name} is missing from the connection registry")),
+        // The legacy test profile has no dimension packet and historically uses id 0.
+        None if dimension == crate::storage::DimensionKey::Overworld => Ok(0),
+        None => Err(format!("dimension type registry is missing for {name}")),
+    }
+}
+
+pub fn encode_respawn_for_dimension(seed:i64, game_mode:u8, last_death:Option<(&str,(i32,i32,i32))>,
+    data_to_keep:u8, metadata:SpawnMetadata, dimension:crate::storage::DimensionKey,
+    context:&component_core::registry_context::RegistryContext) -> Result<Vec<u8>,String> {
+    let id=dimension_type_id(context,dimension)?;
+    let mut out=encode_common_player_spawn_info_for_dimension(seed,game_mode,last_death,metadata,dimension,id);
+    out.push(data_to_keep); Ok(out)
 }
 
 /// CB 75 `respawn`：`[CommonPlayerSpawnInfo][byte dataToKeep]`。
@@ -161,19 +196,33 @@ pub fn encode_login_with_last_death(
     player_id: i32, seed: i64, game_mode: u8, hardcore: bool, metadata: SpawnMetadata,
     last_death: Option<(&str, (i32, i32, i32))>,
 ) -> Vec<u8> {
+    encode_login_packet(player_id,seed,game_mode,hardcore,metadata,last_death,
+        crate::storage::DimensionKey::Overworld,0)
+}
+
+pub fn encode_login_for_dimension(player_id:i32, seed:i64, game_mode:u8, hardcore:bool,
+    metadata:SpawnMetadata, last_death:Option<(&str,(i32,i32,i32))>, dimension:crate::storage::DimensionKey,
+    context:&component_core::registry_context::RegistryContext) -> Result<Vec<u8>,String> {
+    Ok(encode_login_packet(player_id,seed,game_mode,hardcore,metadata,last_death,dimension,dimension_type_id(context,dimension)?))
+}
+
+fn encode_login_packet(player_id:i32,seed:i64,game_mode:u8,hardcore:bool,metadata:SpawnMetadata,
+    last_death:Option<(&str,(i32,i32,i32))>,dimension:crate::storage::DimensionKey, dimension_type_id:u32) -> Vec<u8> {
     let mut b = Vec::new();
     write_i32(&mut b, player_id);
     write_bool(&mut b, hardcore);
-    // set<ResourceKey<DIMENSION>>: overworld only.
-    p::write_varint(&mut b, 1);
-    write_identifier(&mut b, "minecraft:overworld");
+    // The supported world set consists of all three vanilla dimensions.
+    p::write_varint(&mut b, 3);
+    for key in [crate::storage::DimensionKey::Overworld, crate::storage::DimensionKey::TheNether, crate::storage::DimensionKey::TheEnd] {
+        write_identifier(&mut b, key.as_resource_location());
+    }
     p::write_varint(&mut b, 20); // maxPlayers
     p::write_varint(&mut b, 5); // chunkRadius
     p::write_varint(&mut b, 10); // simulationDistance
     write_bool(&mut b, false); // reducedDebugInfo
     write_bool(&mut b, true); // showDeathScreen
     write_bool(&mut b, false); // doLimitedCrafting
-    b.extend_from_slice(&encode_common_player_spawn_info_global(seed, game_mode, last_death, metadata));
+    b.extend_from_slice(&encode_common_player_spawn_info_for_dimension(seed, game_mode, last_death, metadata, dimension, dimension_type_id));
     write_bool(&mut b, false); // onlineMode (offline server)
     write_bool(&mut b, false); // enforcesSecureChat
     b
@@ -194,6 +243,44 @@ pub fn encode_set_default_spawn_position(spawn: &crate::storage::SharedSpawn) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_and_respawn_use_connection_dimension_registry() {
+        use crate::storage::DimensionKey;
+        let mut registry = component_core::registry_context::RegistryContext::default();
+        let mut frame = Vec::new();
+        p::write_string(&mut frame, "minecraft:dimension_type");
+        p::write_varint(&mut frame, 3);
+        for name in ["minecraft:the_nether", "minecraft:overworld", "minecraft:the_end"] {
+            p::write_string(&mut frame, name);
+            frame.push(0);
+        }
+        registry.observe_registry_data(&frame).unwrap();
+        let metadata = SpawnMetadata::default();
+        for (dimension, id) in [(DimensionKey::Overworld, 1), (DimensionKey::TheNether, 0), (DimensionKey::TheEnd, 2)] {
+            let login = encode_login_for_dimension(4, 42, 0, false, metadata, None, dimension, &registry).unwrap();
+            let mut offset = 5;
+            assert_eq!(p::read_varint(&login, &mut offset), 3);
+            for name in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] {
+                assert_eq!(p::read_string(&login, &mut offset), name);
+            }
+            for _ in 0..3 { p::read_varint(&login, &mut offset); }
+            offset += 3;
+            assert_eq!(p::read_varint(&login, &mut offset), id);
+            assert_eq!(p::read_string(&login, &mut offset), dimension.as_resource_location());
+            let respawn = encode_respawn_for_dimension(42, 0, None, 0, metadata, dimension, &registry).unwrap();
+            let mut offset = 0;
+            assert_eq!(p::read_varint(&respawn, &mut offset), id);
+            assert_eq!(p::read_string(&respawn, &mut offset), dimension.as_resource_location());
+        }
+        let empty = component_core::registry_context::RegistryContext::default();
+        assert!(encode_login_for_dimension(4, 42, 0, false, metadata, None, DimensionKey::TheEnd, &empty).is_err());
+        assert_eq!(dimension_type_id(&empty, DimensionKey::Overworld).unwrap(), 0);
+        let native = crate::inventory::native_component_context();
+        assert_eq!(dimension_type_id(&native, DimensionKey::Overworld).unwrap(), 0);
+        assert_eq!(dimension_type_id(&native, DimensionKey::TheEnd).unwrap(), 2);
+        assert_eq!(dimension_type_id(&native, DimensionKey::TheNether).unwrap(), 3);
+    }
 
     #[test]
     fn login_and_respawn_encode_last_death_in_its_original_dimension() {
@@ -220,9 +307,10 @@ mod tests {
         off += 1;
         // levels set count
         let n = p::read_varint(&b, &mut off);
-        assert_eq!(n, 1);
-        let dim = p::read_string(&b, &mut off);
-        assert_eq!(dim, "minecraft:overworld");
+        assert_eq!(n, 3);
+        for dim in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] {
+            assert_eq!(p::read_string(&b, &mut off),dim);
+        }
         // maxPlayers / chunkRadius / simulationDistance
         assert_eq!(p::read_varint(&b, &mut off), 20);
         assert_eq!(p::read_varint(&b, &mut off), 5);
@@ -231,8 +319,10 @@ mod tests {
 
     fn login_game_mode(bytes: &[u8]) -> u32 {
         let mut off = 4 + 1;
-        assert_eq!(p::read_varint(bytes, &mut off), 1);
-        assert_eq!(p::read_string(bytes, &mut off), "minecraft:overworld");
+        assert_eq!(p::read_varint(bytes, &mut off), 3);
+        for dim in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] {
+            assert_eq!(p::read_string(bytes, &mut off),dim);
+        }
         for expected in [20, 5, 10] {
             assert_eq!(p::read_varint(bytes, &mut off), expected);
         }
@@ -276,8 +366,10 @@ mod tests {
         let mut off = 4;
         assert_eq!(login[off], 1);
         off += 1;
-        assert_eq!(p::read_varint(&login, &mut off), 1);
-        assert_eq!(p::read_string(&login, &mut off), "minecraft:overworld");
+        assert_eq!(p::read_varint(&login, &mut off), 3);
+        for dim in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] {
+            assert_eq!(p::read_string(&login, &mut off),dim);
+        }
         for expected in [20, 5, 10] {
             assert_eq!(p::read_varint(&login, &mut off), expected);
         }

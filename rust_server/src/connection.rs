@@ -2994,6 +2994,8 @@ async fn configuration_stage(
                     }
                 };
                 player_entity_id = Some(admitted_entity_id);
+                let session_dimension = state.player_session_dimension(lease).ok_or_else(||
+                    std::io::Error::other("player session lost dimension ownership before login"))?;
                 let login_spawn = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                     let mut shared_spawn = world.shared_spawn();
@@ -3016,10 +3018,7 @@ async fn configuration_stage(
                         let plan = world.worldgen_plan.clone();
                         let hardcore = world.storage.as_ref()
                             .map_or(false, |storage| storage.level.hardcore);
-                        let metadata = crate::game_login::SpawnMetadata {
-                            is_flat: plan.is_flat(),
-                            sea_level: plan.sea_level(),
-                        };
+                        let metadata = crate::game_login::SpawnMetadata::for_dimension(&plan, session_dimension);
                         Some((position, rotation, shared_spawn, world.seed as i64, hardcore, metadata))
                     } else {
                         None
@@ -3038,17 +3037,12 @@ async fn configuration_stage(
                 // player_info_update (CB 66).
                 let last_death = state.world.lock().unwrap_or_else(|e| e.into_inner())
                     .death_global_position(player_key);
-                let _ = conn.write_packet_plain(
-                    CB_LOGIN,
-                    &crate::game_login::encode_login_with_last_death(
-                        admitted_entity_id as i32,
-                        login_seed,
-                        initial_vitals.game_mode.id(),
-                        hardcore,
-                        spawn_metadata,
-                        last_death.as_ref().map(|(dimension, pos)| (dimension.as_str(), *pos)),
-                    ),
-                ).await;
+                let registry=&state.registry_snapshot.as_ref().map_err(|error|std::io::Error::other(error.clone()))?.context;
+                let login=crate::game_login::encode_login_for_dimension(
+                    admitted_entity_id as i32, login_seed, initial_vitals.game_mode.id(), hardcore, spawn_metadata,
+                    last_death.as_ref().map(|(dimension, pos)| (dimension.as_str(), *pos)), session_dimension, registry,
+                ).map_err(std::io::Error::other)?;
+                conn.write_packet_plain(CB_LOGIN, &login).await?;
                 // Vanilla sends PlayerAbilities unconditionally after login, including
                 // the all-zero survival abilities the client otherwise assumes.
                 let abilities = crate::vitals::encode_player_abilities(&initial_vitals);
@@ -4107,22 +4101,21 @@ async fn configuration_stage(
                         let seed = world.seed as i64;
                         let mode = world.player_vitals(player_key).map_or(0, |v| v.game_mode.id());
                         let last_death = world.death_global_position(player_key);
-                        let metadata = crate::game_login::SpawnMetadata {
-                            is_flat: world.worldgen_plan.is_flat(),
-                            sea_level: world.worldgen_plan.sea_level(),
-                        };
+                        let dimension=world.player_dimension(player_key);
+                        let metadata=crate::game_login::SpawnMetadata::for_dimension(&world.worldgen_plan,dimension);
                         let target = world.players.get(&player_key).copied();
                         let rotation = world.player_rot.get(&player_key).copied();
-                        restored.then_some((seed, mode, last_death, metadata, target, rotation))
+                        restored.then_some((seed, mode, last_death, metadata, target, rotation, dimension))
                     };
-                    if let Some((seed, mode, last_death, metadata, target, rotation)) = respawn {
-                        let payload = crate::game_login::encode_respawn_global(
-                            seed,
-                            mode,
-                            last_death.as_ref().map(|(dimension, pos)| (dimension.as_str(), *pos)),
-                            crate::death::KEEP_NOTHING,
-                            metadata,
-                        );
+                    if let Some((seed, mode, last_death, metadata, target, rotation, dimension)) = respawn {
+                        if state.player_session_dimension(lease) != Some(dimension) {
+                            return Err(std::io::Error::other("player runtime and session dimensions differ during respawn"));
+                        }
+                        let registry=&state.registry_snapshot.as_ref().map_err(|error|std::io::Error::other(error.clone()))?.context;
+                        let payload = crate::game_login::encode_respawn_for_dimension(
+                            seed, mode, last_death.as_ref().map(|(dimension, pos)| (dimension.as_str(), *pos)),
+                            crate::death::KEEP_NOTHING, metadata, dimension, registry,
+                        ).map_err(std::io::Error::other)?;
                         let _ = conn.write_packet_plain(CB_RESPAWN, &payload).await;
                         let shared_spawn = state.world.lock().unwrap_or_else(|e| e.into_inner()).shared_spawn();
                         let _ = conn.write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION,
