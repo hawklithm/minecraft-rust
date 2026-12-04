@@ -8879,8 +8879,9 @@ enum CommandSource<'a> {
 fn player_command_allowed(operator_level: Option<u8>, command: &str) -> bool {
     let Some(root) = command.split_whitespace().next() else { return true };
     let Some(required) = crate::commands::COMMANDS.required_level(root) else {
-        // shortcut: unclassified roots retain legacy behavior until their Native predicates are audited.
-        return true;
+        // Internal probe commands are not part of the player command tree.
+        // Only registered roots have an audited player permission requirement.
+        return false;
     };
     // `Player` is the census marker for no root LEVEL_* requirement. Exact
     // permission atoms/nested predicates remain outside this root-level slice.
@@ -9072,6 +9073,24 @@ fn is_stop_command(command: &str) -> bool {
 #[cfg(test)]
 mod dispatch_player_command_tests {
     use super::*;
+
+    #[test]
+    fn unregistered_probe_commands_are_not_available_to_players() {
+        for level in [None, Some(2), Some(4)] {
+            assert!(!player_command_allowed(level, "getstate 0 64 0"));
+            assert!(!player_command_allowed(level, "getblock 0 64 0"));
+            assert!(player_command_allowed(level, "trigger quest"));
+        }
+        assert!(!player_command_allowed(None, "setblock 0 64 0 stone"));
+        assert!(player_command_allowed(Some(2), "setblock 0 64 0 stone"));
+        let (state, dir) = state_with_ops();
+        for uuid in [[0x22; 16], [0x44; 16]] {
+            assert_eq!(dispatch_command(&state, CommandSource::Player { uuid, name: "Player" }, "getstate")
+                .as_deref(), Some("You do not have permission to use this command"));
+        }
+        assert!(run_command(&state, "getstate").starts_with("Usage:"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn state_with_ops() -> (Arc<ServerState>, std::path::PathBuf) {
         let state = super::r07_chunk_generation_tests::isolated_state();
