@@ -277,6 +277,36 @@ impl NetherRuntime {
             || !self.entities.is_empty()
     }
 
+    // Nether has no sky light. Rebuild block light over loaded neighbors so
+    // sources at chunk boundaries affect both sides and removed sources fade.
+    // The native light-on flag remains false after any change: unloaded
+    // neighbors have not been certified by this loaded-neighborhood solver.
+    fn relight(&mut self, center: (i32, i32), mark_dirty: bool) -> Result<(), String> {
+        let nearby: HashMap<_, _> = self.chunks.iter()
+            .filter(|((x, z), _)| (i64::from(*x) - i64::from(center.0)).abs() <= 2
+                && (i64::from(*z) - i64::from(center.1)).abs() <= 2)
+            .map(|(pos, chunk)| (*pos, chunk)).collect();
+        if nearby.len() == 1 && nearby.get(&center).is_some_and(|chunk| chunk.native_light_on) {
+            return Ok(());
+        }
+        let fields = crate::light_engine::solve_loaded_block_neighborhood_with_timing(
+            center, &nearby, &HashMap::new(), false).0.ok_or("Nether block-light neighborhood invalid")?;
+        for (pos, field) in fields {
+            let chunk = self.chunks.get_mut(&pos).ok_or("Nether light output chunk missing")?;
+            let changed = field.iter().enumerate().any(|(index, &value)| {
+                let section = &chunk.sections[index / 4096];
+                let local = index % 4096;
+                section.block_light.get((local & 15) as u8, (local >> 8) as u8, ((local >> 4) & 15) as u8) != value
+            });
+            if changed {
+                crate::light_engine::apply_to_sections(&mut chunk.sections, &field);
+                chunk.native_light_on = false;
+                if mark_dirty { self.dirty_chunks.insert(pos); }
+            }
+        }
+        Ok(())
+    }
+
     fn load_chunk(&mut self, cx: i32, cz: i32) -> Result<Option<(WorldChunk, bool)>, String> {
         if let Some(chunk) = self.chunks.get(&(cx, cz)) {
             return Ok(Some((chunk.clone(), self.external_chunks.contains(&(cx, cz)))));
@@ -290,9 +320,10 @@ impl NetherRuntime {
                 chunk.x, chunk.z, chunk.seed
             ));
         }
-        self.chunks.insert((cx, cz), chunk.clone());
+        self.chunks.insert((cx, cz), chunk);
         if external { self.external_chunks.insert((cx, cz)); }
-        Ok(Some((chunk, external)))
+        self.relight((cx, cz), false)?;
+        Ok(Some((self.chunks[&(cx, cz)].clone(), external)))
     }
 
     fn publish_if_missing(&mut self, chunk: WorldChunk) -> Result<bool, String> {
@@ -307,6 +338,7 @@ impl NetherRuntime {
         if self.chunks.contains_key(&key) { return Ok(false); }
         self.chunks.insert(key, chunk);
         self.dirty_chunks.insert(key);
+        self.relight(key, true)?;
         Ok(true)
     }
 
@@ -343,6 +375,7 @@ impl NetherRuntime {
         self.chunks.insert(key, chunk);
         self.external_chunks.remove(&key);
         self.dirty_chunks.insert(key);
+        self.relight(key, true)?;
         Ok(())
     }
 
@@ -370,13 +403,13 @@ impl NetherRuntime {
             return Err(format!("Nether block entity at {pos:?} has no implemented lifecycle; refusing block replacement"));
         }
         section.set_state(x, y, z, state)?;
-        // No Nether light engine updates these persisted arrays yet. Mark the
-        // old arrays stale before any later save or client-light use.
+        // This solver cannot certify light from neighbors that are not loaded.
         chunk.native_light_on = false;
         chunk.heightmaps = crate::worldgen::compute_heightmaps_for_min_y(
             &chunk.sections, self.profile.min_y, &HashMap::new(),
         );
         self.dirty_chunks.insert(key);
+        self.relight(key, true)?;
         Ok(true)
     }
 
@@ -1182,6 +1215,32 @@ mod tests {
         assert_eq!(std::fs::read(&nether_region).unwrap(), nether_before);
         assert!(reopened.legacy_overworld().chunk(0, 0).is_none(),
             "failed Nether load must not publish data into the legacy world");
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn nether_block_light_crosses_loaded_chunks_and_survives_reopen() {
+        let root = test_dir("nether_light_seam");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        worlds.publish_nether_chunk_if_missing(nether_chunk(0, 0, crate::worldgen::AIR)).unwrap();
+        worlds.publish_nether_chunk_if_missing(nether_chunk(1, 0, crate::worldgen::AIR)).unwrap();
+        let torch = crate::worldgen::block_id("torch").unwrap();
+        assert!(worlds.set_nether_block((15, 200, 8), torch).unwrap());
+        let left = worlds.load_chunk_checked(DimensionKey::TheNether, 0, 0).unwrap().unwrap();
+        let right = worlds.load_chunk_checked(DimensionKey::TheNether, 1, 0).unwrap().unwrap();
+        assert_eq!(left.sections[12].block_light.get(15, 8, 8), 14);
+        assert_eq!(right.sections[12].block_light.get(0, 8, 8), 13);
+        worlds.save_nether_runtime().unwrap();
+        drop(worlds);
+        let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        cold.load_chunk_checked(DimensionKey::TheNether, 0, 0).unwrap().unwrap();
+        let right = cold.load_chunk_checked(DimensionKey::TheNether, 1, 0).unwrap().unwrap();
+        assert_eq!(right.sections[12].block_light.get(0, 8, 8), 13);
+        assert!(cold.set_nether_block((15, 200, 8), crate::worldgen::AIR).unwrap());
+        let right = cold.load_chunk_checked(DimensionKey::TheNether, 1, 0).unwrap().unwrap();
+        assert_eq!(right.sections[12].block_light.get(0, 8, 8), 0);
+        cold.save_nether_runtime().unwrap();
+        drop(cold);
         remove_test_dir_safely(&root);
     }
 
