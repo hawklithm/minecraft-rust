@@ -151,6 +151,7 @@ pub struct Scoreboard {
     pub objective_displays: HashMap<String, String>,
     /// holder → objective → score
     pub scores: HashMap<String, HashMap<String, i32>>,
+    pub score_locks: HashMap<(String, String), bool>,
     pub teams: HashMap<String, Team>,
     /// display slot ordinal → objective name
     pub displays: HashMap<u8, String>,
@@ -171,16 +172,12 @@ impl Scoreboard {
     /// Scoreboard.addScore semantics: increment (tick-idempotency guard is a
     /// runtime concern, not modeled here).
     pub fn add_score(&mut self, holder: &str, objective: &str, delta: i32) -> Result<i32, String> {
-        self.scores
-            .entry(holder.to_string())
-            .or_default()
-            .entry(objective.to_string())
-            .and_modify(|v| *v += delta)
-            .or_insert(delta);
-        Ok(self.scores[holder][objective])
+        let value = self.score_of(holder, objective).unwrap_or(0).wrapping_add(delta);
+        Ok(self.set_score(holder, objective, value))
     }
 
     pub fn set_score(&mut self, holder: &str, objective: &str, value: i32) -> i32 {
+        self.score_locks.entry((holder.to_owned(), objective.to_owned())).or_insert(true);
         self.scores
             .entry(holder.to_string())
             .or_default()
@@ -192,6 +189,16 @@ impl Scoreboard {
         if let Some(m) = self.scores.get_mut(holder) {
             m.remove(objective);
         }
+        self.score_locks.remove(&(holder.to_owned(), objective.to_owned()));
+    }
+
+    pub fn score_locked(&self, holder: &str, objective: &str) -> Option<bool> {
+        self.score_of(holder, objective)?;
+        Some(self.score_locks.get(&(holder.to_owned(), objective.to_owned())).copied().unwrap_or(true))
+    }
+
+    pub fn set_score_locked(&mut self, holder: &str, objective: &str, locked: bool) {
+        self.score_locks.insert((holder.to_owned(), objective.to_owned()), locked);
     }
 
     pub fn score_of(&self, holder: &str, objective: &str) -> Option<i32> {
@@ -311,7 +318,9 @@ impl TeamSavedData {
                 let name = entry.get_string("Name").ok_or("score lacks Name")?;
                 let objective = entry.get_string("Objective").ok_or("score lacks Objective")?;
                 let value = match entry.get("Score") { None => 0, Some(Tag::Int(value)) => *value, _ => return Err("invalid Score".into()) };
+                let locked = match entry.get("Locked") { None => false, Some(Tag::Byte(value)) => *value != 0, _ => return Err("invalid score Locked".into()) };
                 if board.scores.entry(name.into()).or_default().insert(objective.into(), value).is_some() { return Err("duplicate score".into()); }
+                board.score_locks.insert((name.into(), objective.into()), locked);
             }
         }
         if let Some(tag) = data.get("DisplaySlots") {
@@ -417,10 +426,10 @@ impl TeamSavedData {
                 let existing = original_scores.iter().find_map(|tag| match tag {
                     Tag::Compound(entry) if entry.get_string("Name") == Some(holder.as_str()) && entry.get_string("Objective") == Some(name.as_str()) => Some(entry.clone()), _ => None,
                 });
-                let is_new = existing.is_none();
                 let mut entry = existing.unwrap_or_else(Compound::new);
                 entry.put_string("Name", holder).put_string("Objective", name).put_int("Score", board.scores[holder][name]);
-                if is_new { entry.put_bool("Locked", true); }
+                let locked = board.score_locks.get(&(holder.clone(), name.clone())).copied().unwrap_or(true);
+                entry.put_bool("Locked", locked);
                 scores.push(Tag::Compound(entry));
             }
         }

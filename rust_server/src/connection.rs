@@ -8986,6 +8986,11 @@ fn dispatch_command(
 
     match player {
         None => Some(run_command_unchecked(state, command)),
+        Some((_uuid, name)) if command.split_whitespace().next() == Some("trigger") => {
+            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let parts: Vec<_> = command.split_whitespace().skip(1).collect();
+            Some(trigger_command(&mut world, name, &parts))
+        }
         Some((_uuid, name)) if command.split_whitespace().next() == Some("say") => {
             let message = command.trim_start().strip_prefix("say").unwrap().trim();
             if message.is_empty() {
@@ -9559,6 +9564,25 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
     dispatch_command(state, CommandSource::Trusted, cmd).unwrap_or_default()
 }
 
+fn trigger_command(world: &mut crate::block_interaction::BlockWorld, player: &str, args: &[&str]) -> String {
+    let (objective, mode, amount) = match args {
+        [objective] => (*objective, "add", 1),
+        [objective, mode @ ("add" | "set"), value] => {
+            let Ok(amount) = value.parse::<i32>() else { return "Invalid trigger value".into() };
+            (*objective, *mode, amount)
+        }
+        _ => return "Usage: trigger <objective> [add|set <value>]".into(),
+    };
+    if world.scoreboard.objectives.get(objective).map(String::as_str) != Some("trigger") { return "Invalid trigger objective".into(); }
+    if world.scoreboard.score_locked(player, objective) != Some(false) { return "Trigger is not enabled".into(); }
+    let old = world.scoreboard.score_of(player, objective).unwrap_or(0);
+    let value = if mode == "set" { amount } else { old.wrapping_add(amount) };
+    world.scoreboard.set_score_locked(player, objective, true);
+    world.scoreboard.set_score(player, objective, value);
+    world.broadcast(crate::game_packets_data::CB_SET_SCORE, crate::game_packets_extra::encode_set_score(player, objective, value));
+    format!("Trigger {objective} = {value}")
+}
+
 fn scoreboard_command(world: &mut crate::block_interaction::BlockWorld, args: &[&str]) -> String {
     use crate::game_packets_data::{CB_RESET_SCORE, CB_SET_DISPLAY_OBJECTIVE, CB_SET_OBJECTIVE, CB_SET_SCORE};
     match args {
@@ -9573,6 +9597,7 @@ fn scoreboard_command(world: &mut crate::block_interaction::BlockWorld, args: &[
         ["objectives", "remove", name] => {
             if world.scoreboard.objectives.remove(*name).is_none() { return "Unknown objective".into(); }
             world.scoreboard.objective_displays.remove(*name);
+            world.scoreboard.score_locks.retain(|(_, objective), _| objective != name);
             for scores in world.scoreboard.scores.values_mut() { scores.remove(*name); }
             world.scoreboard.scores.retain(|_, scores| !scores.is_empty());
             let slots: Vec<u8> = world.scoreboard.displays.iter().filter_map(|(&slot, objective)| (objective == name).then_some(slot)).collect();
@@ -9608,6 +9633,14 @@ fn scoreboard_command(world: &mut crate::block_interaction::BlockWorld, args: &[
             world.scoreboard.set_score(holder, objective, result);
             world.broadcast(CB_SET_SCORE, crate::game_packets_extra::encode_set_score(holder, objective, result));
             format!("Score {holder} {objective} = {result}")
+        }
+        ["players", "enable", holder, objective] => {
+            if holder.starts_with('@') { return "Score selectors are not supported yet".into(); }
+            if world.scoreboard.objectives.get(*objective).map(String::as_str) != Some("trigger") { return "Invalid trigger objective".into(); }
+            if world.scoreboard.score_of(holder, objective).is_none() { world.scoreboard.set_score(holder, objective, 0); }
+            if world.scoreboard.score_locked(holder, objective) == Some(false) { return "Trigger already enabled".into(); }
+            world.scoreboard.set_score_locked(holder, objective, false);
+            format!("Enabled {objective} for {holder}")
         }
         ["players", "operation", target, target_objective, operation, source, source_objective] => {
             if target.starts_with('@') || source.starts_with('@') { return "Score selectors are not supported yet".into(); }
@@ -9653,7 +9686,10 @@ fn scoreboard_command(world: &mut crate::block_interaction::BlockWorld, args: &[
             if let Some(name) = objective {
                 if !world.scoreboard.objectives.contains_key(name) { return "Unknown objective".into(); }
                 world.scoreboard.reset_score(holder, name);
-            } else { world.scoreboard.scores.remove(*holder); }
+            } else {
+                world.scoreboard.scores.remove(*holder);
+                world.scoreboard.score_locks.retain(|(name, _), _| name != holder);
+            }
             world.team_saved_data.forget_scores(holder, objective);
             world.broadcast(CB_RESET_SCORE, crate::game_packets_extra::encode_reset_score(holder, objective));
             format!("Reset scores for {holder}")
@@ -11356,6 +11392,7 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
             format!("sound_entity {name} on entity {entity_id} (vol {volume}, pitch {pitch})")
         }
         // E110: `objectives add <name> <criterion> [display]` — CB 108 method 0.
+        "trigger" => "Trigger requires a player".into(),
         "scoreboard" => {
             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
             scoreboard_command(&mut world, &parts[1..])
@@ -12887,6 +12924,43 @@ mod r07_chunk_generation_tests {
     use super::*;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
+
+    #[test]
+    fn trigger_lock_state_and_value_survive_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!("mc_trigger_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let context = std::sync::Arc::new(component_core::registry_context::RegistryContext::default());
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context.clone()).unwrap();
+        assert_eq!(super::scoreboard_command(&mut world, &["objectives", "add", "vote", "trigger"]), "Added objective vote");
+        assert_eq!(super::trigger_command(&mut world, "Alice", &["vote"]), "Trigger is not enabled");
+        assert_eq!(super::scoreboard_command(&mut world, &["players", "enable", "Alice", "vote"]), "Enabled vote for Alice");
+        assert_eq!(world.scoreboard.score_locked("Alice", "vote"), Some(false));
+        world.save_world().unwrap(); drop(world);
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context.clone()).unwrap();
+        assert_eq!(world.scoreboard.score_locked("Alice", "vote"), Some(false));
+        assert_eq!(super::trigger_command(&mut world, "Alice", &["vote", "add", "-3"]), "Trigger vote = -3");
+        assert_eq!(super::trigger_command(&mut world, "Alice", &["vote"]), "Trigger is not enabled");
+        world.save_world().unwrap(); drop(world);
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context.clone()).unwrap();
+        assert_eq!(world.scoreboard.score_locked("Alice", "vote"), Some(true));
+        assert_eq!(world.scoreboard.score_of("Alice", "vote"), Some(-3));
+        assert_eq!(super::scoreboard_command(&mut world, &["players", "enable", "Alice", "vote"]), "Enabled vote for Alice");
+        assert_eq!(super::trigger_command(&mut world, "Alice", &["vote", "set", "17"]), "Trigger vote = 17");
+        assert_eq!(world.scoreboard.score_locked("Alice", "vote"), Some(true));
+        drop(world); std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trigger_dispatch_uses_the_actual_player_identity() {
+        let state = isolated_state();
+        assert_eq!(super::run_command(&state, "scoreboard objectives add vote trigger"), "Added objective vote");
+        assert_eq!(super::run_command(&state, "scoreboard players enable Alice vote"), "Enabled vote for Alice");
+        let alice = super::CommandSource::Player { uuid: [4; 16], name: "Alice" };
+        let bob = super::CommandSource::Player { uuid: [5; 16], name: "Bob" };
+        assert_eq!(super::dispatch_command(&state, bob, "trigger vote").as_deref(), Some("Trigger is not enabled"));
+        assert_eq!(super::dispatch_command(&state, alice, "trigger vote").as_deref(), Some("Trigger vote = 1"));
+        assert_eq!(super::run_command(&state, "trigger vote"), "Trigger requires a player");
+    }
 
     #[test]
     fn scoreboard_operations_follow_native_integer_rules_and_survive_reopen() {
