@@ -8214,6 +8214,31 @@ impl BlockWorld {
         block_drops_with_neighbors_checked(name, state_id, above, below, block_entity, None, false, rng)
     }
 
+    /// Preflight portal replacement before consuming the final eye. Container
+    /// contents and loot must be representable before any interior cell changes.
+    fn prepare_end_portal_container(&mut self, pos: Pos) -> Result<Option<(Vec<crate::inventory::Stack>, Vec<BlockDrop>)>, String> {
+        let Some(components) = self.loot_block_entity_components(pos)? else { return Ok(None) };
+        let name = self.block(pos).map(block_name_of).ok_or("portal interior is not loaded")?;
+        if !matches!(name, "chest" | "trapped_chest" | "barrel" | "hopper") {
+            return Err(format!("unsupported portal block entity at {pos:?}"));
+        }
+        if components.values.contains_key(&component_core::component_ids::CONTAINER_LOOT) {
+            return Err(format!("unresolved portal container loot at {pos:?}"));
+        }
+        let contents = self.block_entities.contents(pos)
+            .ok_or_else(|| format!("unloaded portal container at {pos:?}"))?.to_vec();
+        let block_drops = !matches!(self.game_rules.get("minecraft:block_drops"),
+            Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false))));
+        let drops = if block_drops {
+            let state = self.state_at(pos);
+            let above = block_probe(self, (pos.0, pos.1 + 1, pos.2));
+            let below = block_probe(self, (pos.0, pos.1 - 1, pos.2));
+            let rng = self.block_loot_random(name);
+            block_drops_with_neighbors_checked(name, state, above, below, Some(components), None, false, rng)?
+        } else { Vec::new() };
+        Ok(Some((contents, drops)))
+    }
+
     /// Apply a creeper's normal block explosion callback for modeled blocks.
     /// Return an error before removal when stored contents or loot cannot be
     /// represented, so an explosion never silently discards that data.
@@ -13668,14 +13693,15 @@ impl PlayerInteraction {
             if let Some(center) = center {
                 for dx in -1..=1 { for dz in -1..=1 {
                     let pos = (center.0 + dx, center.1, center.2 + dz);
-                    if world.block(pos).is_none() || world.loot_block_entity_components(pos).map_or(true, |entity| entity.is_some()) {
+                    let prepared = world.prepare_end_portal_container(pos);
+                    if world.block(pos).is_none() || prepared.is_err() {
                         // Keep the last eye available until block-entity
                         // destruction is supported, so this can be retried.
                         if let Some((_, eye)) = properties.iter_mut().find(|(name, _)| *name == "eye") { *eye = "false"; }
                         world.set_block_with_props(hit.pos, frame, &properties);
                         return Vec::new();
                     }
-                    interior.push(pos);
+                    interior.push((pos, prepared.unwrap()));
                 } }
             }
             if !self.creative { if let Some(key) = self.player_key { world.consume_hand_item(key, hit.hand); } }
@@ -13685,10 +13711,24 @@ impl PlayerInteraction {
             let Some(center) = center else { return Vec::new() };
             let Some(portal) = crate::worldgen::block_id("end_portal") else { return Vec::new() };
             let mut effects = Vec::new();
-            for pos in interior {
+            for (pos, container) in interior {
                 if world.block(pos) != Some(crate::worldgen::AIR) {
                     // Portal completion is environmental destruction, not player mining.
-                    effects.extend(PlayerInteraction::new().destroy_block(world, pos));
+                    if let Some((contents, drops)) = container {
+                        let state = world.state_at(pos);
+                        world.set_block(pos, crate::worldgen::AIR);
+                        world.remove_block_entity(pos);
+                        effects.push(Effect::BlockUpdate { pos, block_id: crate::worldgen::AIR });
+                        effects.push(Effect::LevelEvent { event: 2001, pos, data: state as i32 });
+                        for stack in contents.into_iter().filter(|stack| !stack.is_empty()) { world.pop_resource(pos, stack); }
+                        for drop in drops {
+                            if let Some(id) = item_id_of(drop.item) {
+                                world.pop_resource(pos, crate::inventory::Stack::with_patch(id as u32, drop.count, drop.components));
+                            }
+                        }
+                    } else {
+                        effects.extend(PlayerInteraction::new().destroy_block(world, pos));
+                    }
                 }
                 if world.set_block(pos, portal) { effects.push(Effect::BlockUpdate { pos, block_id: portal }); }
             }
@@ -15412,6 +15452,38 @@ mod tests {
     }
 
     #[test]
+    fn end_portal_replaces_loaded_chest_and_drops_contents() {
+        let mut world = BlockWorld::new(42);
+        let key = 621;
+        let last = (8,100,6);
+        let frame = crate::worldgen::block_id("end_portal_frame").unwrap();
+        for n in -1..=1 {
+            for (x,z,facing) in [(8+n,6,"south"),(8+n,10,"north"),(6,8+n,"east"),(10,8+n,"west")] {
+                world.set_block_with_props((x,100,z), frame,
+                    &[("eye", if (x,100,z)==last {"false"} else {"true"}),("facing",facing)]);
+            }
+        }
+        let chest_pos = (8,100,8);
+        world.set_block(chest_pos, crate::worldgen::block_id("chest").unwrap());
+        world.block_entities.ensure_container(chest_pos, crate::block_entities::ContainerKind::Chest);
+        let diamond = crate::items::item_registry().id_of("diamond").unwrap() as u32;
+        assert_eq!(world.block_entities.insert_item(chest_pos, diamond, 3), 3);
+        world.set_player_pos(key, (8.5,100.0,5.0));
+        world.join_vitals(key);
+        let eye = crate::items::item_registry().id_of("ender_eye").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(eye, 1));
+        let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(key);
+        interaction.handle_use_item_on(&mut world, BlockHit { hand: 0, pos: last, direction: DIR_UP,
+            click: (0.5,1.0,0.5), inside: false, world_border_hit: false, sequence: 1 });
+        assert_eq!(world.block(chest_pos), crate::worldgen::block_id("end_portal"));
+        assert!(world.inventories[&key].held().is_empty());
+        assert!(world.block_entities.contents(chest_pos).is_none());
+        assert!(world.dropped_items.values().any(|drop| drop.stack.item == Some(diamond) && drop.stack.count == 3));
+        let chest_item = crate::items::item_registry().id_of("chest").unwrap() as u32;
+        assert!(world.dropped_items.values().any(|drop| drop.stack.item == Some(chest_item)));
+    }
+
+    #[test]
     fn end_portal_completion_preserves_unhandled_interior_block_entities() {
         let mut world = BlockWorld::new(42);
         let key = 620;
@@ -15425,6 +15497,9 @@ mod tests {
         }
         let chest = crate::worldgen::block_id("chest").unwrap();
         world.set_block((8,100,8), chest);
+        world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x, entity.y, entity.z) == (8,100,8)).unwrap().data
+            .put_string("LootTable", "minecraft:chests/simple_dungeon");
         world.set_player_pos(key, (8.5,100.0,5.0));
         world.join_vitals(key);
         let eye = crate::items::item_registry().id_of("ender_eye").unwrap() as u32;
