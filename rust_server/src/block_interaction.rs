@@ -8282,9 +8282,9 @@ impl BlockWorld {
         if has_be && is_brewing && !self.brewing_stands.keys().any(|key| key.pos == pos) {
             return Err(format!("unloaded brewing stand at {pos:?}"));
         }
-        let contents = if is_container {
-            Some(self.block_entities.contents(pos).ok_or_else(|| format!("unloaded container at {pos:?}"))?.to_vec())
-        } else { None };
+        if is_container && self.block_entities.contents(pos).is_none() {
+            return Err(format!("unloaded container at {pos:?}"));
+        }
         // Unopened generated loot tables are not materialized by this path.
         if is_container && components.as_ref().is_some_and(|c|
             c.values.contains_key(&component_core::component_ids::CONTAINER_LOOT)) {
@@ -8303,13 +8303,7 @@ impl BlockWorld {
         } else { Vec::new() };
         if !self.set_block(pos, crate::worldgen::AIR) { return Ok(false); }
         self.remove_block_entity(pos);
-        // Container removal ejects stored stacks independently of the rule
-        // controlling Block.popResource's block-loot drops.
-        if let Some(contents) = contents {
-            for stack in contents.into_iter().filter(|stack| !stack.is_empty()) {
-                self.pop_resource(pos, stack);
-            }
-        }
+        // set_block_raw already ejected a replaced container's stored stacks.
         if block_drops {
             for drop in drops {
                 if let Some(item_id) = item_id_of(drop.item) {
@@ -11214,6 +11208,33 @@ impl BlockWorld {
             "hopper" => Some((crate::block_entities::ContainerKind::Hopper, "minecraft:hopper")),
             _ => None,
         };
+        let old_id = {
+            let chunk = match self.try_get_or_generate(cx, cz) {
+                Ok(chunk) => chunk,
+                Err(_) => return false,
+            };
+            chunk.block_at((x & 15) as usize, y, (z & 15) as usize)
+        };
+        let old_container = old_id != id && matches!(block_name_of(old_id), "chest" | "trapped_chest" | "barrel" | "hopper");
+        if old_container {
+            let components = match self.loot_block_entity_components(pos) {
+                Ok(components) => components,
+                Err(error) => { self.component_storage_error = Some(error); return false; }
+            };
+            if components.as_ref().is_some_and(|value| value.values.contains_key(&component_core::component_ids::CONTAINER_LOOT)) {
+                return false; // Loot-table materialization is not implemented here.
+            }
+            let Some(contents) = self.block_entities.contents(pos).map(|slots| slots.to_vec()) else {
+                return false; // Do not discard an unhydrated container.
+            };
+            self.remove_block_entity(pos);
+            // A runtime container may exist even when an old chunk omitted its
+            // block-entity record. Remove it explicitly before creating a new one.
+            self.block_entities.remove(pos);
+            for stack in contents.into_iter().filter(|stack| !stack.is_empty()) {
+                self.pop_resource(pos, stack);
+            }
+        }
         // Same-ID raw updates do not change optical properties or require a light solve.
         let previous_state = self.state_at(pos);
         // Preserve same-block Native/runtime state (for example a fluid level
@@ -13777,13 +13798,12 @@ impl PlayerInteraction {
             for (pos, container) in interior {
                 if world.block(pos) != Some(crate::worldgen::AIR) {
                     // Portal completion is environmental destruction, not player mining.
-                    if let Some((contents, drops)) = container {
+                    if let Some((_contents, drops)) = container {
                         let state = world.state_at(pos);
                         world.set_block(pos, crate::worldgen::AIR);
                         world.remove_block_entity(pos);
                         effects.push(Effect::BlockUpdate { pos, block_id: crate::worldgen::AIR });
                         effects.push(Effect::LevelEvent { event: 2001, pos, data: state as i32 });
-                        for stack in contents.into_iter().filter(|stack| !stack.is_empty()) { world.pop_resource(pos, stack); }
                         for drop in drops {
                             if let Some(id) = item_id_of(drop.item) {
                                 world.pop_resource(pos, crate::inventory::Stack::with_patch(id as u32, drop.count, drop.components));
@@ -13964,7 +13984,7 @@ impl PlayerInteraction {
                 return effects;
             }
         };
-        world.set_block(pos, crate::worldgen::AIR);
+        if !world.set_block(pos, crate::worldgen::AIR) { return effects; }
         effects.push(Effect::BlockUpdate { pos, block_id: crate::worldgen::AIR });
         effects.push(Effect::LevelEvent { event: 2001, pos, data: state_id as i32 });
         world.remove_block_entity(pos);
@@ -15517,6 +15537,63 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_container_drops_its_contents_once_and_creates_a_fresh_runtime() {
+        let root = std::env::temp_dir().join(format!("re_minecraft_container_replace_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let pos = (8,100,8);
+        let hopper = crate::worldgen::block_id("hopper").unwrap();
+        let chest = crate::worldgen::block_id("chest").unwrap();
+        let diamond = crate::items::item_registry().id_of("diamond").unwrap() as u32;
+        let mut stack = crate::inventory::Stack::of(diamond, 3);
+        stack.set_custom_name(crate::inventory::ItemName::from_anvil_request("kept payload").unwrap());
+        let mut world = BlockWorld::with_storage(42, &root);
+        assert!(world.set_block(pos, hopper));
+        assert!(world.block_entities.set_slots(pos, &[stack.clone()]));
+        assert!(world.set_block(pos, chest));
+        let slots = world.block_entities.contents(pos).unwrap();
+        assert_eq!(slots.len(), 27);
+        assert!(slots.iter().all(|slot| slot.is_empty()));
+        assert_eq!(world.dropped_items.values().filter(|item| item.stack == stack).count(), 1);
+        assert_eq!(world.chunks[&(0,0)].block_entities.iter().filter(|entity|
+            (entity.x,entity.y,entity.z) == pos && entity.id == "minecraft:chest").count(), 1);
+        world.save_world().unwrap();
+        drop(world);
+        let mut cold = BlockWorld::with_storage(42, &root);
+        cold.get_or_generate(0,0);
+        assert_eq!(cold.block(pos), Some(chest));
+        assert_eq!(cold.block_entities.contents(pos).unwrap().len(), 27);
+        assert_eq!(cold.dropped_items.values().filter(|item| item.stack == stack).count(), 1);
+        drop(cold);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn explosion_ejects_container_contents_once_and_unresolved_loot_is_preserved() {
+        let mut world = BlockWorld::new(42);
+        let pos = (8,100,8);
+        let chest = crate::worldgen::block_id("chest").unwrap();
+        let diamond = crate::items::item_registry().id_of("diamond").unwrap() as u32;
+        world.set_block(pos, chest);
+        assert_eq!(world.block_entities.insert_item(pos, diamond, 3), 3);
+        assert!(world.destroy_block_by_mob_explosion(pos, 3.0).unwrap());
+        assert_eq!(world.dropped_items.values().filter(|item| item.stack.item == Some(diamond))
+            .map(|item| item.stack.count).sum::<u32>(), 3);
+        world.set_block(pos, chest);
+        world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x,entity.y,entity.z) == pos).unwrap().data
+            .put_string("LootTable", "minecraft:chests/simple_dungeon");
+        assert!(!world.set_block(pos, crate::worldgen::STONE));
+        assert_eq!(world.block(pos), Some(chest));
+        assert!(world.destroy_block_by_mob_explosion(pos, 3.0).is_err());
+        assert_eq!(world.block(pos), Some(chest));
+        assert!(world.chunks[&(0,0)].block_entities.iter().any(|entity|
+            (entity.x,entity.y,entity.z) == pos && entity.data.get("LootTable").is_some()));
+    }
+
+    #[test]
     fn end_portal_replaces_loaded_containers_and_drops_contents() {
         let mut world = BlockWorld::new(42);
         let key = 621;
@@ -15598,8 +15675,9 @@ mod tests {
         assert_eq!(world.inventories[&key].held().count, 1);
         assert_eq!(crate::state_props::state_value(world.state_at(last), "eye"), Some("false"));
         assert_ne!(world.block((7,100,7)), crate::worldgen::block_id("end_portal"));
-        world.set_block((8,100,8), crate::worldgen::AIR);
-        world.remove_block_entity((8,100,8));
+        world.chunks.get_mut(&(0,0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x, entity.y, entity.z) == (8,100,8)).unwrap().data.remove("LootTable");
+        assert!(world.set_block((8,100,8), crate::worldgen::AIR));
         interaction.handle_use_item_on(&mut world, BlockHit { hand: 0, pos: last, direction: DIR_UP,
             click: (0.5,1.0,0.5), inside: false, world_border_hit: false, sequence: 2 });
         assert!(world.inventories[&key].held().is_empty());
