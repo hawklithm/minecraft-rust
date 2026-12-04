@@ -8709,6 +8709,39 @@ impl BlockWorld {
         // Retrying after publication avoids generating neighbors from a check.
         let deferred = std::mem::take(&mut self.deferred_portal_changes);
         for pos in deferred { self.notify_block_change(pos); }
+        self.queue_loaded_tnt_power_checks(cx, cz);
+    }
+
+    // Defer activation until the redstone tick, after chunk publication has
+    // completed. Recheck the adjoining loaded faces in either load order.
+    fn queue_loaded_tnt_power_checks(&mut self, cx: i32, cz: i32) {
+        let Some(tnt) = block_registry().id_of("tnt").map(|id| id as u32) else { return };
+        let mut positions = Vec::new();
+        for (dx, dz) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let (Some(x), Some(z)) = (cx.checked_add(dx), cz.checked_add(dz)) else { continue };
+            let (Some(base_x), Some(base_z)) = (x.checked_mul(16), z.checked_mul(16)) else { continue };
+            let Some(chunk) = self.chunks.get(&(x, z)) else { continue };
+            for section in &chunk.sections {
+                let indices: Box<dyn Iterator<Item = usize>> = if dx == 0 && dz == 0 {
+                    Box::new(0..section.blocks.len())
+                } else {
+                    Box::new((0..16).flat_map(move |y| (0..16).map(move |n| {
+                        let local_x = if dx < 0 { 15 } else if dx > 0 { 0 } else { n };
+                        let local_z = if dz < 0 { 15 } else if dz > 0 { 0 } else { n };
+                        (y << 8) | (local_z << 4) | local_x
+                    })))
+                };
+                for index in indices {
+                    if section.blocks.get(index) != Some(&tnt) { continue; }
+                    let local_x = index & 15;
+                    let local_z = (index >> 4) & 15;
+                    let (Some(world_x), Some(world_z)) =
+                        (base_x.checked_add(local_x as i32), base_z.checked_add(local_z as i32)) else { continue };
+                    positions.push((world_x, section.y as i32 * 16 + (index >> 8) as i32, world_z));
+                }
+            }
+        }
+        self.pending_tnt_power_checks.extend(positions);
     }
 
     /// Seed the random-tick runtime from exact Native palette states. Modeled
@@ -15064,6 +15097,47 @@ mod tests {
         assert_eq!(world.inventories[&key].held().count, 1);
         assert!(world.inventories[&key].state_id() > before);
         assert_eq!(world.primed_tnt.len(), 1);
+    }
+
+    #[test]
+    fn primed_tnt_rechecks_power_after_cold_chunk_load_in_both_orders() {
+        let tnt = block_registry().id_of("tnt").unwrap() as u32;
+        let redstone = block_registry().id_of("redstone_block").unwrap() as u32;
+        for (case, bomb, source, order) in [
+            (0, (8, 100, 8), (9, 100, 8), [(0, 0), (0, 0)]),
+            (1, (15, 100, 8), (16, 100, 8), [(0, 0), (1, 0)]),
+            (2, (15, 100, 8), (16, 100, 8), [(1, 0), (0, 0)]),
+        ] {
+            let dir = std::env::temp_dir().join(format!("re_minecraft_tnt_load_{}_{}_{}", std::process::id(), case,
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            {
+                let mut world = BlockWorld::with_storage(42, &dir);
+                world.set_block_raw(bomb, tnt);
+                world.set_block_raw(source, redstone);
+                world.save_world().unwrap();
+            }
+            {
+                let mut world = BlockWorld::with_storage(42, &dir);
+                world.get_or_generate(order[0].0, order[0].1);
+                let first = world.tick_redstone();
+                if case == 0 {
+                    assert!(first.block_updates.contains(&(bomb, crate::worldgen::AIR)));
+                } else {
+                    assert!(world.primed_tnt.is_empty(), "unloaded neighboring chunk must not be generated");
+                    world.get_or_generate(order[1].0, order[1].1);
+                    let second = world.tick_redstone();
+                    assert!(second.block_updates.contains(&(bomb, crate::worldgen::AIR)));
+                }
+                assert_eq!(world.primed_tnt.len(), 1);
+                assert_eq!(world.block(bomb), Some(crate::worldgen::AIR));
+                world.tick_redstone();
+                assert_eq!(world.primed_tnt.len(), 1, "loading must not prime twice");
+            }
+            let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+            let path = std::fs::canonicalize(&dir).unwrap();
+            assert!(path.starts_with(&temp) && path != temp);
+            std::fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]
