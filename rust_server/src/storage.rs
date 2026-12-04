@@ -2018,6 +2018,100 @@ impl WorldStorage {
     }
 
     // -----------------------------------------------------------------
+    // Maps: `data/maps/last_id` and `data/maps/map_<id>.dat`
+    // -----------------------------------------------------------------
+
+    /// `LevelResource.MAP_DIR` = `<world>/data/maps`.
+    pub fn maps_dir(&self) -> std::path::PathBuf {
+        self.root.join("data/maps")
+    }
+
+    /// The index path, matching the native `SavedDataType` id `maps/last_id`.
+    pub fn map_index_path(&self) -> std::path::PathBuf {
+        self.maps_dir().join("last_id")
+    }
+
+    /// `data/maps/map_<id>.dat` for one map id.
+    pub fn map_data_path(&self, id: u32) -> std::path::PathBuf {
+        self.maps_dir().join(format!("map_{id}.dat"))
+    }
+
+    /// Write every map in the registry plus the `MapIndex`. Individual maps are
+    /// written before the index so a partial write never loses the index.
+    pub fn save_maps(&mut self, registry: &crate::maps::MapRegistry) -> Result<(), String> {
+        use crate::maps::{MapData, MapIndex};
+        let dir = self.maps_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        for id in 0..=registry.last_map_id() {
+            let Some(data) = registry.get(id as u32) else { continue };
+            let root = data.to_nbt();
+            let raw = nbt::to_bytes_checked(&root, "").map_err(|e| format!("encode map {id}: {e:?}"))?;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut encoder, &raw)
+                .map_err(|e| format!("compress map {id}: {e}"))?;
+            let gz = encoder.finish().map_err(|e| format!("finish map {id}: {e}"))?;
+            std::fs::write(self.map_data_path(id as u32), gz)
+                .map_err(|e| format!("write map {id}: {e}"))?;
+        }
+        // A map file exists only when its id was ever allocated, so `last_id`
+        // records the highest allocated id even when the map was removed.
+        let index = MapIndex::from_last(registry.last_map_id());
+        let root = index.to_nbt();
+        let raw = nbt::to_bytes_checked(&root, "").map_err(|e| format!("encode map index: {e:?}"))?;
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw)
+            .map_err(|e| format!("compress map index: {e}"))?;
+        let gz = encoder.finish().map_err(|e| format!("finish map index: {e}"))?;
+        std::fs::write(self.map_index_path(), gz)
+            .map_err(|e| format!("write map index: {e}"))?;
+        Ok(())
+    }
+
+    /// Read the map index and every map file it references. A missing index (or
+    /// an empty registry) yields a fresh `MapIndex`, matching a new world.
+    pub fn load_maps(&mut self) -> Result<crate::maps::MapRegistry, String> {
+        use crate::maps::{MapData, MapIndex, MapRegistry};
+        let mut registry = MapRegistry::new();
+        let index_path = self.map_index_path();
+        let index = match crate::clock_saved_data::read_bounded(&index_path, "map_index")? {
+            Some(bytes) => {
+                let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+                let mut raw = Vec::new();
+                std::io::Read::read_to_end(&mut decoder, &mut raw)
+                    .map_err(|e| format!("decompress map index: {e}"))?;
+                let (name, root) = nbt::from_bytes(&raw)
+                    .map_err(|e| format!("decode map index NBT: {e:?}"))?;
+                if !name.is_empty() {
+                    return Err("map index NBT root name must be empty".into());
+                }
+                MapIndex::from_nbt(&root)?
+            }
+            None => MapIndex::new(),
+        };
+        for id in 0..=index.last_map_id() {
+            let path = self.map_data_path(id as u32);
+            let Some(bytes) = crate::clock_saved_data::read_bounded(&path, "map_data")? else {
+                continue;
+            };
+            let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut raw)
+                .map_err(|e| format!("decompress map {id}: {e}"))?;
+            let (name, root) = nbt::from_bytes(&raw)
+                .map_err(|e| format!("decode map {id} NBT: {e:?}"))?;
+            if !name.is_empty() {
+                return Err(format!("map {id} NBT root name must be empty"));
+            }
+            let data = MapData::from_nbt(&root)?;
+            registry.set(id as u32, data);
+        }
+        registry.set_index(index);
+        Ok(registry)
+    }
+
+    // -----------------------------------------------------------------
     // E72: PlayerDataStorage — UUID-keyed playerdata, plus isolated legacy name helpers.
     // -----------------------------------------------------------------
 

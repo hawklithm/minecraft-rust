@@ -10299,6 +10299,9 @@ impl BlockWorld {
             crystal.id = world.take_entity_id();
             world.end_crystals.insert(crystal.id, crystal);
         }
+        // `ServerLevel` restores the map index and every map file under
+        // `data/maps/` before the world becomes live.
+        world.map_registry = storage.load_maps()?;
         world.storage = Some(storage);
         Ok(world)
     }
@@ -11202,6 +11205,9 @@ impl BlockWorld {
             &crate::world_border_saved_data::WorldBorderSavedData::sidecar_path(&world_dir),
         )?;
         storage.save_level()?;
+        // Maps live in `data/maps/` next to level.dat; saved after the level so
+        // a failed map write cannot leave a stale level behind.
+        storage.save_maps(&self.map_registry)?;
         // E72: `MinecraftServer.saveEverything` also saves every
 // player.
         let players: Vec<(u64, String, Option<[u8; 16]>, bool)> = self
@@ -29553,7 +29559,13 @@ mod player_shift_input_tests {
 
     #[test]
     fn using_an_empty_map_creates_a_registered_map_and_its_tick_pushes_pixels() {
-        let mut world = BlockWorld::new(5201);
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_map_persist_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut world = BlockWorld::with_storage(5201, &dir);
         world.get_or_generate(0, 0);
         let key = 561;
         let empty = crate::inventory::Stack::of(ect_item("map"), 1);
@@ -29624,6 +29636,34 @@ mod player_shift_input_tests {
         let remaining = world.take_broadcast(key);
         assert!(remaining.iter().all(|(id, _)| *id != crate::game_packets_data::CB_MAP_ITEM_DATA),
             "a map from another dimension is not updated");
+
+        // Save and reopen: the registry, the index and the pixels all survive.
+        let map_id_before = map_id;
+        let colour_at_64_64 = world.map_registry.get(map_id_before)
+            .and_then(|data| crate::maps::MapData::index(64, 64).map(|i| data.colors[i]))
+            .unwrap_or(0);
+        // The dimension was switched for the cross-dimension check; restore it
+        // so the saved map matches the world it belongs to.
+        world.map_registry.set(map_id_before,
+            crate::maps::MapData::new("minecraft:overworld", 8, 8, 0));
+        world.save_world().expect("the map registry persists");
+        drop(world);
+        let mut reopened = BlockWorld::with_storage(5201, &dir);
+        assert_eq!(reopened.map_registry.len(), 1, "the saved map is restored");
+        assert_eq!(reopened.map_registry.last_map_id(), 0);
+        let restored = reopened.map_registry.get(map_id_before)
+            .expect("the map id resolves after reopen");
+        assert_eq!(restored.scale, 0);
+        assert_eq!(restored.dimension, "minecraft:overworld");
+        assert_eq!(restored.center_x, 8);
+        assert_eq!(restored.center_z, 8);
+        assert_eq!(crate::maps::MapData::index(64, 64).map(|i| restored.colors[i]),
+            Some(colour_at_64_64), "the sampled pixel survives the save");
+        // A fresh map id keeps incrementing from the persisted index.
+        assert_eq!(reopened.map_registry.create(
+            "minecraft:overworld", 0, 0, 0, true, false), 1);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

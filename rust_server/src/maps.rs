@@ -106,7 +106,7 @@ impl MapData {
         }
     }
 
-    fn index(x: i32, y: i32) -> Option<usize> {
+    pub(crate) fn index(x: i32, y: i32) -> Option<usize> {
         if !(0..MAP_SIZE).contains(&x) || !(0..MAP_SIZE).contains(&y) { return None; }
         Some((x + y * MAP_SIZE) as usize)
     }
@@ -152,6 +152,48 @@ impl MapData {
     /// `MapItemSavedData.locked`: a locked map keeps its pixels.
     pub fn lock(&mut self) {
         self.locked = true;
+    }
+
+    /// `MapItemSavedData.CODEC` field order: dimension, xCenter, zCenter,
+    /// scale, colors, trackingPosition, unlimitedTracking, locked. Banners and
+    /// frames are lists this server does not model and are not written.
+    pub fn to_nbt(&self) -> crate::nbt::Compound {
+        let mut out = crate::nbt::Compound::new();
+        out.put_string("dimension", &self.dimension);
+        out.put_int("xCenter", self.center_x);
+        out.put_int("zCenter", self.center_z);
+        out.put_byte("scale", self.scale as i8);
+        out.put_byte_array(
+            "colors", self.colors.iter().map(|c| *c as i8).collect());
+        out.put_bool("trackingPosition", self.tracking_position);
+        out.put_bool("unlimitedTracking", self.unlimited_tracking);
+        out.put_bool("locked", self.locked);
+        out
+    }
+
+    /// Inverse of `to_nbt`, with the native optional-field defaults:
+    /// scale 0, trackingPosition true, unlimitedTracking false, locked false.
+    pub fn from_nbt(root: &crate::nbt::Compound) -> Result<Self, String> {
+        let Some(dimension) = root.get_string("dimension") else {
+            return Err("map NBT has no dimension".into());
+        };
+        let colors = match root.get_byte_array("colors") {
+            Some(colors) if colors.len() == (MAP_SIZE * MAP_SIZE) as usize => {
+                colors.iter().map(|c| *c as u8).collect()
+            }
+            Some(_) => return Err(format!("map colour array has the wrong length")),
+            None => return Err("map NBT has no colours".into()),
+        };
+        Ok(Self {
+            dimension: dimension.to_string(),
+            center_x: root.get_int_or("xCenter", 0),
+            center_z: root.get_int_or("zCenter", 0),
+            scale: root.get_byte("scale").unwrap_or(0) as u8,
+            colors,
+            tracking_position: root.get_bool("trackingPosition").unwrap_or(true),
+            unlimited_tracking: root.get_bool("unlimitedTracking").unwrap_or(false),
+            locked: root.get_bool("locked").unwrap_or(false),
+        })
     }
 }
 
@@ -278,6 +320,18 @@ impl MapIndex {
         self.last_map_id = self.last_map_id.wrapping_add(1);
         self.last_map_id.max(0) as u32
     }
+
+    /// `MapIndex.CODEC`: the single optional `map` int field.
+    pub fn to_nbt(&self) -> crate::nbt::Compound {
+        let mut out = crate::nbt::Compound::new();
+        out.put_int("map", self.last_map_id);
+        out
+    }
+
+    /// Inverse of `to_nbt`; a missing field means the native default of -1.
+    pub fn from_nbt(root: &crate::nbt::Compound) -> Result<Self, String> {
+        Ok(Self::from_last(root.get_int_or("map", -1)))
+    }
 }
 
 /// The server-wide map registry: a `MapIndex` plus one `MapData` per id.
@@ -290,6 +344,10 @@ pub struct MapRegistry {
 impl MapRegistry {
     pub fn new() -> Self { Self::default() }
     pub fn last_map_id(&self) -> i32 { self.index.last_map_id() }
+
+    /// Restore the persisted `MapIndex` after loading from disk.
+    pub fn set_index(&mut self, index: MapIndex) { self.index = index; }
+
     pub fn get(&self, id: u32) -> Option<&MapData> { self.maps.get(&id) }
     pub fn get_mut(&mut self, id: u32) -> Option<&mut MapData> { self.maps.get_mut(&id) }
     pub fn len(&self) -> usize { self.maps.len() }
@@ -611,6 +669,54 @@ mod tests {
         let patch = update_map_data(&mut blank, colors, &flat, (0.5, 64.0, 0.5))
             .expect("even a blank map reports the touched rectangle");
         assert!(patch.width > 0);
+    }
+
+    #[test]
+    fn map_nbt_round_trips_with_the_native_defaults() {
+        let mut data = MapData::new("minecraft:the_nether", -32, 48, 3);
+        data.tracking_position = false;
+        data.unlimited_tracking = true;
+        data.lock();
+        data.update_color(3, 5, 42);
+        let root = data.to_nbt();
+        // The native field names are preserved.
+        assert_eq!(root.get_string("dimension"), Some("minecraft:the_nether"));
+        assert_eq!(root.get_int("xCenter"), Some(-32));
+        assert_eq!(root.get_int("zCenter"), Some(48));
+        assert_eq!(root.get_byte("scale"), Some(3));
+        assert_eq!(root.get_bool("trackingPosition"), Some(false));
+        assert_eq!(root.get_bool("unlimitedTracking"), Some(true));
+        assert_eq!(root.get_bool("locked"), Some(true));
+        assert_eq!(root.get_byte_array("colors").map(|c| c.len()),
+            Some((MAP_SIZE * MAP_SIZE) as usize));
+
+        let restored = MapData::from_nbt(&root).expect("the map decodes");
+        assert_eq!(restored, data);
+        // Missing optional fields fall back to the native defaults.
+        let mut partial = crate::nbt::Compound::new();
+        partial.put_string("dimension", "minecraft:overworld");
+        partial.put_int("xCenter", 0);
+        partial.put_int("zCenter", 0);
+        partial.put_byte_array(
+            "colors", vec![0i8; (MAP_SIZE * MAP_SIZE) as usize]);
+        let restored = MapData::from_nbt(&partial).expect("the map decodes");
+        assert_eq!(restored.scale, 0);
+        assert!(restored.tracking_position);
+        assert!(!restored.unlimited_tracking);
+        assert!(!restored.locked);
+        // A truncated colour array is refused rather than mis-read.
+        let mut bad = crate::nbt::Compound::new();
+        bad.put_string("dimension", "minecraft:overworld");
+        bad.put_byte_array("colors", vec![0i8; 4]);
+        assert!(MapData::from_nbt(&bad).is_err());
+
+        // The index round-trips and defaults to -1 when the field is absent.
+        let index = MapIndex::from_last(7);
+        let root = index.to_nbt();
+        assert_eq!(root.get_int("map"), Some(7));
+        assert_eq!(MapIndex::from_nbt(&root).unwrap().last_map_id(), 7);
+        let empty = crate::nbt::Compound::new();
+        assert_eq!(MapIndex::from_nbt(&empty).unwrap().last_map_id(), -1);
     }
 
     #[test]
