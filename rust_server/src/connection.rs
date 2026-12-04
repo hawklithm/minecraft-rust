@@ -210,6 +210,69 @@ fn sb_attack_admission(
     AttackAdmission::Admitted
 }
 
+/// Apply an admitted player-versus-player melee hit through the same damage
+/// and death queue used by other player damage. Team rules remain unmodeled.
+fn attack_other_player(
+    world: &mut crate::block_interaction::BlockWorld,
+    attacker: u64,
+    victim: u64,
+    attacker_entity: u32,
+    victim_entity: u32,
+    on_ground: bool,
+) -> Option<crate::damage::DamageOutcome> {
+    if !world.arrow_can_hit_player(Some(attacker), victim) {
+        return None;
+    }
+    let held = world.inventories.get(&attacker).and_then(|inv| inv.held().item)
+        .and_then(|item| crate::items::item_registry().name_of(item as usize));
+    let base = crate::damage::attack_damage(held);
+    let (sharp, smite, bane) = world.inventories.get(&attacker)
+        .map(|inv| crate::enchantments::damage_enchantment_levels(&inv.held()))
+        .unwrap_or((0, 0, 0));
+    let bonus = crate::enchantments::damage_bonus(sharp, smite, bane, false, false);
+    let strength = world.attack_strength_scale(attacker);
+    let pose = world.critical_attack_pose(attacker, true, on_ground);
+    let critical = crate::attack_admission::can_critical_attack(
+        &pose, strength > crate::attack_admission::FULL_STRENGTH_THRESHOLD,
+    );
+    let amount = crate::damage::total_attack_damage(base, bonus, strength, critical);
+    let position = world.players.get(&attacker).copied()?;
+    let victim_pos = world.players.get(&victim).copied()?;
+    world.reset_attack_ticks(attacker);
+    let source = crate::damage::DamageSource {
+        position: Some(position),
+        cause_entity: Some(attacker_entity as i32),
+        direct_entity: Some(attacker_entity as i32),
+        cause_kind: crate::damage::DamageEntityKind::Player,
+        ..crate::damage::DamageSource::of_type("player_attack")
+    };
+    let outcome = world.hurt_player(victim, amount, &source)?;
+    // Queue combat visuals to all tracking players, while the shared death
+    // queue still owns death messages and drop materialization exactly once.
+    if let Some(event) = world.pending_damage.iter_mut().rev().find(|event|
+        event.victim == victim && event.source == source && !event.combat_packets_broadcast)
+    {
+        event.combat_packets_broadcast = true;
+    }
+    if outcome.took_full_damage {
+        let payload = crate::damage::encode_damage_event(victim_entity as i32, &source, Some(position));
+        world.broadcast_entity(CB_DAMAGE_EVENT, payload, victim_pos, 160.0);
+        let payload = crate::damage::encode_hurt_animation(victim_entity as i32, outcome.hurt_yaw);
+        world.broadcast_entity(CB_HURT_ANIMATION, payload, victim_pos, 160.0);
+        let payload = crate::game_packets_extra::encode_animate(victim_entity, 1);
+        world.broadcast_entity(CB_ANIMATE, payload, victim_pos, 160.0);
+        if let Some(velocity) = outcome.knockback {
+            let payload = crate::damage::encode_set_entity_motion(victim_entity as i32, velocity);
+            world.broadcast_entity(CB_SET_ENTITY_MOTION, payload, victim_pos, 160.0);
+        }
+    }
+    if outcome.died {
+        let payload = crate::death::encode_entity_event(victim_entity as i32, crate::death::ENTITY_EVENT_DEATH);
+        world.broadcast_entity(CB_ENTITY_EVENT, payload, victim_pos, 160.0);
+    }
+    Some(outcome)
+}
+
 /// The outcome of the pinned `ServerGamePacketListenerImpl#handleAttack`
 /// admission chain. `Admitted` is the only value that reaches `Player#attack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3439,6 +3502,21 @@ async fn configuration_stage(
                         | AttackAdmission::OutOfRange
                         | AttackAdmission::PiercingWeapon
                         | AttackAdmission::MinimumCharge => continue,
+                    }
+                    let victim = {
+                        let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        w.player_entity_ids.iter()
+                            .find_map(|(&key, &id)| (key != player_key && id == target).then_some(key))
+                    };
+                    if let Some(victim) = victim {
+                        let on_ground = sim_player.as_ref().map_or(true, |player| player.on_ground);
+                        {
+                            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            attack_other_player(&mut w, player_key, victim, player_entity_id, target, on_ground);
+                        }
+                        let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
+                        let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
+                        continue;
                     }
                     // E151: 攻击矿车 → 破坏 + 掉落 minecart 物品（CB 73 + CB 1 + CB 101）。
                     let cart_pos = {
@@ -13952,6 +14030,44 @@ mod shutdown_socket_tests {
         drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(storage_root);
+    }
+
+    #[test]
+    fn admitted_player_melee_routes_damage_to_victim_and_observers() {
+        let mut world = crate::block_interaction::BlockWorld::new(12);
+        world.get_or_generate(0, 0);
+        let (attacker, victim, observer) = (21, 22, 23);
+        for (key, x) in [(attacker, 8.0), (victim, 9.0), (observer, 10.0)] {
+            world.set_player_pos(key, (x, 65.0, 8.0));
+            world.join_vitals(key);
+            world.join_inventory(key);
+            world.join_player_entity(key);
+            world.register_broadcast_listener(key);
+            world.set_player_tracked_chunks(key, &[(0, 0)].into_iter().collect());
+        }
+        let attacker_id = world.player_entity_ids[&attacker];
+        let victim_id = world.player_entity_ids[&victim];
+        assert_eq!(super::sb_attack_admission(&world, attacker, victim_id, false),
+            super::AttackAdmission::Admitted);
+        let outcome = super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true)
+            .expect("a permitted nearby player attack reaches the player damage pipeline");
+        assert!(outcome.health_lost > 0.0);
+        assert!(world.player_vitals(victim).unwrap().health < 20.0);
+        for key in [attacker, victim, observer] {
+            assert!(world.take_broadcast(key).iter().any(|(id, _)| *id == CB_DAMAGE_EVENT),
+                "each tracking player should receive the damage event");
+        }
+        let pending = world.take_damage_events(victim);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].combat_packets_broadcast);
+        assert_eq!(pending[0].source.cause_entity, Some(attacker_id as i32));
+        assert_eq!(pending[0].source.direct_entity, Some(attacker_id as i32));
+
+        world.apply_game_rule("pvp", Some("false")).unwrap();
+        let health = world.player_vitals(victim).unwrap().health;
+        assert!(super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true).is_none());
+        assert_eq!(world.player_vitals(victim).unwrap().health, health);
+        assert!(world.take_damage_events(victim).is_empty());
     }
 
     #[test]

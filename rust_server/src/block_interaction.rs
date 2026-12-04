@@ -4852,6 +4852,16 @@ impl BlockWorld {
                 (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
             ));
         }
+        if let Some((&other_key, _)) = self.player_entity_ids.iter()
+            .find(|(key, id)| **key != player_key && **id == target_id)
+        {
+            let pos = self.players.get(&other_key).copied()?;
+            return Some((
+                crate::attack_admission::AttackTargetClass::Other,
+                player_aabb(pos),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+            ));
+        }
         if let Some(mob) = self.mobs.get(&target_id) {
             let pos = mob.pos();
             return Some((
