@@ -95,6 +95,44 @@ impl EndRuntime {
             chunks: BTreeMap::new(), external: BTreeSet::new(), dirty: BTreeSet::new() }
     }
     fn is_dirty(&self) -> bool { !self.dirty.is_empty() || self.storage.is_dirty() }
+    fn relight(&mut self, center: (i32, i32), mark_dirty: bool) -> Result<(), String> {
+        let (block, sky) = {
+            let nearby: HashMap<_, _> = self.chunks.iter()
+                .filter(|((x,z),_)| (i64::from(*x)-i64::from(center.0)).abs() <= 2 && (i64::from(*z)-i64::from(center.1)).abs() <= 2)
+                .map(|(pos,chunk)| (*pos,chunk)).collect();
+            let block = crate::light_engine::solve_loaded_block_neighborhood_with_timing(
+                center, &nearby, &HashMap::new(), false).0.ok_or("End block-light neighborhood invalid")?;
+            let sky = if nearby.len() == 1 {
+                let chunk = nearby.get(&center).ok_or("End light center missing")?;
+                let mut sections = chunk.sections.clone();
+                crate::light_engine::recompute_generated_sky(&mut sections, crate::terrain::DimensionProfile::THE_END)?;
+                vec![(center, sections.iter().flat_map(|section| (0..4096).map(move |i| {
+                    section.sky_light.get((i & 15) as u8, (i >> 8) as u8, ((i >> 4) & 15) as u8)
+                })).collect::<Vec<_>>())]
+            } else {
+                crate::light_engine::solve_loaded_sky_neighborhood(center, &nearby).ok_or("End sky-light neighborhood invalid")?
+            };
+            (block,sky)
+        };
+        for (fields, skylight) in [(block, false), (sky, true)] {
+            for (pos, field) in fields {
+                let chunk = self.chunks.get_mut(&pos).ok_or("End light output chunk missing")?;
+                let changed = field.iter().enumerate().any(|(index, &value)| {
+                    let section = &chunk.sections[index / 4096];
+                    let local = index % 4096;
+                    let layer = if skylight { &section.sky_light } else { &section.block_light };
+                    layer.get((local & 15) as u8, (local >> 8) as u8, ((local >> 4) & 15) as u8) != value
+                });
+                if changed {
+                    if skylight { crate::light_engine::apply_sky_to_sections(&mut chunk.sections, &field); }
+                    else { crate::light_engine::apply_to_sections(&mut chunk.sections, &field); }
+                    chunk.native_light_on = false;
+                    if mark_dirty { self.dirty.insert(pos); }
+                }
+            }
+        }
+        Ok(())
+    }
     fn load(&mut self, x: i32, z: i32) -> Result<Option<(WorldChunk, bool)>, String> {
         if let Some(chunk) = self.chunks.get(&(x,z)) { return Ok(Some((chunk.clone(), self.external.contains(&(x,z))))); }
         let Some((mut chunk, external)) = self.storage.load_chunk_checked_with_source(x,z)? else { return Ok(None) };
@@ -103,9 +141,10 @@ impl EndRuntime {
             crate::light_engine::recompute(&mut chunk.sections);
             crate::light_engine::recompute_generated_sky(&mut chunk.sections, crate::terrain::DimensionProfile::THE_END)?;
         }
-        self.chunks.insert((x,z), chunk.clone());
+        self.chunks.insert((x,z), chunk);
         if external { self.external.insert((x,z)); }
-        Ok(Some((chunk, external)))
+        self.relight((x,z), false)?;
+        Ok(Some((self.chunks[&(x,z)].clone(), external)))
     }
     fn publish(&mut self, mut chunk: WorldChunk) -> Result<bool, String> {
         if chunk.seed != self.seed { return Err("End chunk seed mismatch".into()); }
@@ -118,7 +157,9 @@ impl EndRuntime {
             crate::light_engine::recompute(&mut chunk.sections);
             crate::light_engine::recompute_generated_sky(&mut chunk.sections, crate::terrain::DimensionProfile::THE_END)?;
         }
-        self.chunks.insert(key,chunk); self.dirty.insert(key); Ok(true)
+        self.chunks.insert(key,chunk); self.dirty.insert(key);
+        self.relight(key, true)?;
+        Ok(true)
     }
     fn store(&mut self, mut chunk: WorldChunk) -> Result<(), String> {
         if chunk.seed != self.seed { return Err("End chunk seed mismatch".into()); }
@@ -137,6 +178,7 @@ impl EndRuntime {
         }
         self.chunks.insert(key, chunk);
         self.dirty.insert(key);
+        self.relight(key, true)?;
         Ok(())
     }
     fn block(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
@@ -157,10 +199,9 @@ impl EndRuntime {
         if section.get(x,y,z) == block { return Ok(false); }
         section.set(x,y,z,block);
         chunk.native_light_on = false;
-        crate::light_engine::recompute(&mut chunk.sections);
-        crate::light_engine::recompute_generated_sky(&mut chunk.sections, crate::terrain::DimensionProfile::THE_END)?;
         chunk.heightmaps = crate::worldgen::compute_heightmaps_for_min_y(&chunk.sections, 0, &std::collections::HashMap::new());
         self.dirty.insert(key);
+        self.relight(key, true)?;
         Ok(true)
     }
     fn save(&mut self) -> Result<(), String> {
@@ -929,6 +970,62 @@ mod tests {
         assert_eq!(chunk.sections[12].block_light.get(5,8,4), 13);
         assert_eq!(chunk.level_chunk_payload_with_profile(crate::terrain::DimensionProfile::THE_END), expected);
         drop(cold);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn end_chunk_boundary_propagates_and_removes_light_across_cold_reopen() {
+        let root = test_dir("end_light_seam");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh"); };
+        let mut roof = job.generate();
+        for z in 0..16 { for x in 0..16 { roof.sections[12].set(x,9,z,crate::worldgen::STONE); } }
+        roof.heightmaps = crate::worldgen::compute_heightmaps_for_min_y(&roof.sections, 0, &HashMap::new());
+        assert!(worlds.publish_end_chunk_if_missing(roof).unwrap());
+        let isolated = worlds.load_chunk_checked(DimensionKey::TheEnd,0,0).unwrap().unwrap();
+        assert_eq!(isolated.sections[12].sky_light.get(15,8,8),0);
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(1,0).unwrap() else { panic!("fresh"); };
+        assert!(worlds.publish_end_chunk_if_missing(job.generate()).unwrap());
+        let torch = crate::worldgen::block_id("torch").unwrap();
+        assert!(worlds.set_end_block((16,200,8),torch).unwrap());
+        let joined = worlds.load_chunk_checked(DimensionKey::TheEnd,0,0).unwrap().unwrap();
+        assert_eq!(joined.sections[12].sky_light.get(15,8,8),14);
+        assert_eq!(joined.sections[12].block_light.get(15,8,8),13);
+        worlds.save_world().unwrap();
+        drop(worlds);
+        let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(matches!(cold.request_end_chunk(0,0).unwrap(),EndChunkRequest::Ready));
+        assert!(matches!(cold.request_end_chunk(1,0).unwrap(),EndChunkRequest::Ready));
+        let restored = cold.load_chunk_checked(DimensionKey::TheEnd,0,0).unwrap().unwrap();
+        assert_eq!(restored.sections[12].sky_light.get(15,8,8),14);
+        assert_eq!(restored.sections[12].block_light.get(15,8,8),13);
+        assert!(cold.set_end_block((16,200,8),crate::worldgen::AIR).unwrap());
+        let removed = cold.load_chunk_checked(DimensionKey::TheEnd,0,0).unwrap().unwrap();
+        assert_eq!(removed.sections[12].block_light.get(15,8,8),0);
+        cold.save_world().unwrap();
+        drop(cold);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn end_relighting_on_read_does_not_rewrite_existing_region() {
+        let root = test_dir("end_light_read_only");
+        let mut chunk = crate::worldgen::generate_end_chunk(0,0,42);
+        for section in &mut chunk.sections { section.sky_light = crate::chunk_nbt::DataLayer::empty(); }
+        chunk.native_light_on = true;
+        let path = root.join("dimensions/minecraft/the_end/region/r.0.0.mca");
+        {
+            let mut storage = NativeDimensionRegionStorage::new(&root, DimensionKey::TheEnd, 42);
+            storage.save_chunk(&chunk).unwrap();
+            storage.flush().unwrap();
+        }
+        let original = std::fs::read(&path).unwrap();
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(matches!(worlds.request_end_chunk(0,0).unwrap(), EndChunkRequest::Ready));
+        assert!(!worlds.end_runtime.as_ref().unwrap().is_dirty());
+        worlds.save_world().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        drop(worlds);
         remove_test_dir_safely(&root);
     }
 

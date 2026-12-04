@@ -359,7 +359,6 @@ fn region_index(x: usize, y: usize, z: usize) -> usize {
 // 5x5 input window, while level-15 light reaches at most 14 blocks.
 const BLOCK_WINDOW_CHUNKS: usize = 5;
 const BLOCK_WINDOW_WIDTH: usize = BLOCK_WINDOW_CHUNKS * WIDTH;
-const BLOCK_WINDOW_CELLS: usize = BLOCK_WINDOW_WIDTH * BLOCK_WINDOW_WIDTH * WORLD_CELLS_Y;
 
 #[inline]
 fn block_window_index(x: usize, y: usize, z: usize) -> usize {
@@ -374,9 +373,9 @@ fn block_window_index(x: usize, y: usize, z: usize) -> usize {
 /// Runtime state overlays are applied while building the solver snapshot, so
 /// this path does not clone full chunks. Only loaded output chunks are
 /// returned; callers can apply their deltas and persist them independently.
-pub(crate) fn solve_loaded_block_neighborhood_with_timing(
+pub(crate) fn solve_loaded_block_neighborhood_with_timing<T: std::borrow::Borrow<crate::worldgen::WorldChunk>>(
     center: (i32, i32),
-    chunks: &std::collections::HashMap<(i32, i32), crate::worldgen::WorldChunk>,
+    chunks: &std::collections::HashMap<(i32, i32), T>,
     overlays: &std::collections::HashMap<(i32, i32), Vec<((i32, i32, i32), u32)>>,
     measure: bool,
 ) -> (Option<Vec<((i32, i32), Vec<u8>)>>, LightPerfTimes) {
@@ -398,7 +397,7 @@ pub(crate) fn solve_loaded_block_neighborhood_with_timing(
                 loaded_count += 1;
                 if dx == 0 && dz == 0 {
                     let p = pos.expect("loaded position is present");
-                    center_chunk = chunks.get(&p);
+                    center_chunk = chunks.get(&p).map(|chunk| chunk.borrow());
                     center_has_overlay = overlays.get(&p).is_some_and(|states| !states.is_empty());
                 }
             }
@@ -411,19 +410,27 @@ pub(crate) fn solve_loaded_block_neighborhood_with_timing(
         return (Some(vec![(center, field)]), local_times);
     }
 
+    let height = center_chunk.sections.len() * SECTION_HEIGHT;
+    let min_y = center_chunk.min_y();
+    if positions.iter().flatten().filter_map(|pos| chunks.get(pos)).any(|chunk| {
+        let chunk = chunk.borrow();
+        chunk.sections.len() * SECTION_HEIGHT != height || chunk.min_y() != min_y
+    }) { return (None, times); }
+    let window_cells = BLOCK_WINDOW_WIDTH * BLOCK_WINDOW_WIDTH * height;
+    let chunk_cells = WIDTH * WIDTH * height;
     let input_started = measure.then(std::time::Instant::now);
-    let mut ids = vec![crate::worldgen::AIR; BLOCK_WINDOW_CELLS];
-    let mut states = vec![crate::block_states::state_of(crate::worldgen::AIR); BLOCK_WINDOW_CELLS];
-    let mut light = vec![0u8; BLOCK_WINDOW_CELLS];
+    let mut ids = vec![crate::worldgen::AIR; window_cells];
+    let mut states = vec![crate::block_states::state_of(crate::worldgen::AIR); window_cells];
+    let mut light = vec![0u8; window_cells];
     for (slot, pos) in positions.iter().enumerate() {
         if !loaded[slot] { continue; }
         let pos = pos.expect("loaded position is present");
-        let chunk = &chunks[&pos];
+        let chunk = chunks[&pos].borrow();
         let chunk_x = slot % BLOCK_WINDOW_CHUNKS;
         let chunk_z = slot / BLOCK_WINDOW_CHUNKS;
         let ox = chunk_x * WIDTH;
         let oz = chunk_z * WIDTH;
-        for gy in 0..WORLD_CELLS_Y {
+        for gy in 0..height {
             let section = &chunk.sections[gy / SECTION_HEIGHT];
             let sy = gy % SECTION_HEIGHT;
             for lz in 0..WIDTH {
@@ -440,7 +447,7 @@ pub(crate) fn solve_loaded_block_neighborhood_with_timing(
         if let Some(chunk_overlays) = overlays.get(&pos) {
             for &((x, y, z), state) in chunk_overlays {
                 let yi = y - chunk.min_y();
-                if yi < 0 || yi >= WORLD_CELLS_Y as i32 { continue; }
+                if yi < 0 || yi >= height as i32 { continue; }
                 let index = block_window_index(
                     ox + (x & 15) as usize,
                     yi as usize,
@@ -461,7 +468,7 @@ pub(crate) fn solve_loaded_block_neighborhood_with_timing(
         if !is_loaded { continue; }
         let ox = (slot % BLOCK_WINDOW_CHUNKS) * WIDTH;
         let oz = (slot / BLOCK_WINDOW_CHUNKS) * WIDTH;
-        for gy in 0..WORLD_CELLS_Y {
+        for gy in 0..height {
             for lz in 0..WIDTH {
                 for lx in 0..WIDTH {
                     let index = block_window_index(ox + lx, gy, oz + lz);
@@ -503,7 +510,7 @@ pub(crate) fn solve_loaded_block_neighborhood_with_timing(
             if z > 0 { visit(x, gy, z - 1, &mut light, &mut buckets); }
             if z + 1 < BLOCK_WINDOW_WIDTH { visit(x, gy, z + 1, &mut light, &mut buckets); }
             if gy > 0 { visit(x, gy - 1, z, &mut light, &mut buckets); }
-            if gy + 1 < WORLD_CELLS_Y { visit(x, gy + 1, z, &mut light, &mut buckets); }
+            if gy + 1 < height { visit(x, gy + 1, z, &mut light, &mut buckets); }
         }
     }
     times.bfs_us = bfs_started.map_or(0, |started| started.elapsed().as_micros());
@@ -515,8 +522,8 @@ pub(crate) fn solve_loaded_block_neighborhood_with_timing(
             let slot = chunk_z * BLOCK_WINDOW_CHUNKS + chunk_x;
             if !loaded[slot] { continue; }
             let pos = positions[slot].expect("loaded output position is present");
-            let mut field = vec![0u8; CELLS];
-            for gy in 0..WORLD_CELLS_Y {
+            let mut field = vec![0u8; chunk_cells];
+            for gy in 0..height {
                 for lz in 0..WIDTH {
                     for lx in 0..WIDTH {
                         field[cell_index(lx, gy, lz)] = light[
@@ -680,6 +687,41 @@ fn optical_or_opaque(state_id: u32) -> optical_state_data::NativeOptical {
     optical_state_data::optical(state_id).unwrap_or(optical_state_data::NativeOptical {
         light_dampening: 15, propagates_skylight_down: false, light_permeable: false, face_mask: 63,
     })
+}
+
+/// Solve sky for the loaded inner 3x3 with a full one-chunk influence halo.
+/// Missing columns are opaque boundaries until their chunks are loaded.
+pub(crate) fn solve_loaded_sky_neighborhood(
+    center: (i32, i32),
+    chunks: &std::collections::HashMap<(i32, i32), &crate::worldgen::WorldChunk>,
+) -> Option<Vec<((i32, i32), Vec<u8>)>> {
+    let center_chunk = *chunks.get(&center)?;
+    let height = center_chunk.sections.len() * SECTION_HEIGHT;
+    let min_y = center_chunk.min_y();
+    let mut ids = vec![crate::block_states::state_of(crate::worldgen::STONE);
+        BLOCK_WINDOW_WIDTH * BLOCK_WINDOW_WIDTH * height];
+    let mut positions = Vec::new();
+    for dz in -2i32..=2 { for dx in -2i32..=2 {
+        let Some(pos) = center.0.checked_add(dx).zip(center.1.checked_add(dz)) else { continue };
+        let Some(chunk) = chunks.get(&pos).copied() else { continue };
+        if chunk.sections.len() * SECTION_HEIGHT != height || chunk.min_y() != min_y { return None; }
+        let ox = (dx + 2) as usize * WIDTH;
+        let oz = (dz + 2) as usize * WIDTH;
+        for y in 0..height { for z in 0..WIDTH {
+            let src = (y % SECTION_HEIGHT * WIDTH + z) * WIDTH;
+            let dst = block_window_index(ox,y,oz+z);
+            ids[dst..dst + WIDTH].copy_from_slice(&chunk.sections[y/SECTION_HEIGHT].state_ids[src..src+WIDTH]);
+        } }
+        if dx.abs() <= 1 && dz.abs() <= 1 { positions.push((pos,ox,oz)); }
+    } }
+    let (field, _) = solve_sky_field_with_timing(&ids, BLOCK_WINDOW_WIDTH, BLOCK_WINDOW_WIDTH, false);
+    Some(positions.into_iter().map(|(pos,ox,oz)| {
+        let mut light = vec![0; WIDTH * WIDTH * height];
+        for y in 0..height { for z in 0..WIDTH { for x in 0..WIDTH {
+            light[cell_index(x,y,z)] = field[block_window_index(ox+x,y,oz+z)];
+        } } }
+        (pos,light)
+    }).collect())
 }
 
 /// Solve state-aware sky light for one loaded chunk. `state_at` accepts world coordinates.
