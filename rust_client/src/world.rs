@@ -240,6 +240,42 @@ pub fn decode_block_update(payload: &[u8]) -> Option<((i32, i32, i32), u32)> {
     Some((pos, id))
 }
 
+/// Protocol 777 `set_entity_motion`: entity varint followed by an LpVec3.
+/// Reject incomplete, overflowing and trailing bytes without changing state.
+pub fn decode_entity_motion(payload: &[u8]) -> Option<(u32, [f64; 3])> {
+    fn varint(bytes: &[u8], offset: &mut usize) -> Option<u32> {
+        let mut value = 0u32;
+        for shift in (0..35).step_by(7) {
+            let byte = *bytes.get(*offset)?;
+            *offset += 1;
+            if shift == 28 && byte & 0xf0 != 0 { return None; }
+            value |= u32::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 { return Some(value); }
+        }
+        None
+    }
+    let mut offset = 0;
+    let id = varint(payload, &mut offset)?;
+    let lowest = *payload.get(offset)?;
+    offset += 1;
+    if lowest == 0 {
+        return (offset == payload.len()).then_some((id, [0.0; 3]));
+    }
+    let middle = *payload.get(offset)?;
+    offset += 1;
+    let highest = u32::from_be_bytes(payload.get(offset..offset + 4)?.try_into().ok()?);
+    offset += 4;
+    let bits = (u64::from(highest) << 16) | (u64::from(middle) << 8) | u64::from(lowest);
+    let mut scale = u64::from(lowest & 3);
+    if lowest & 4 != 0 { scale |= u64::from(varint(payload, &mut offset)?) << 2; }
+    if offset != payload.len() { return None; }
+    let component = |shift: u32| {
+        let encoded = ((bits >> shift) & 0x7fff).min(32766);
+        (encoded as f64 * 2.0 / 32766.0 - 1.0) * scale as f64
+    };
+    Some((id, [component(3), component(18), component(33)]))
+}
+
 /// CB 2 `add_entity` (entity_packets.rs mirror):
 /// `[varint id][uuid 16][varint type][3×f64 BE x,y,z][...]`.
 pub fn decode_add_entity(payload: &[u8]) -> Option<ClientEntity> {
@@ -660,6 +696,23 @@ mod c4_3_tests {
         assert_eq!(eid, 2001);
         assert!(on_ground);
         assert_eq!(delta, [0.0625, -0.03125, 0.0]);
+    }
+
+    #[test]
+    fn entity_motion_decodes_native_lpvec3_and_rejects_partial_frames() {
+        for (bytes, expected) in [
+            (vec![9, 49, 51, 127, 255, 102, 97], [-0.4, 0.4, 0.0]),
+            (vec![9, 62, 196, 127, 254, 204, 203, 1], [5.3, -1.2, 0.0]),
+        ] {
+            let (id, actual) = decode_entity_motion(&bytes).unwrap();
+            assert_eq!(id, 9);
+            for axis in 0..3 { assert!((actual[axis] - expected[axis]).abs() < 0.001); }
+            for end in 0..bytes.len() { assert!(decode_entity_motion(&bytes[..end]).is_none()); }
+            let mut extra = bytes.clone(); extra.push(0);
+            assert!(decode_entity_motion(&extra).is_none());
+        }
+        assert_eq!(decode_entity_motion(&[9, 0]), Some((9, [0.0; 3])));
+        assert!(decode_entity_motion(&[0xff, 0xff, 0xff, 0xff, 0x10, 0]).is_none());
     }
 
     #[test]

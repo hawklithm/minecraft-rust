@@ -448,6 +448,7 @@ pub struct NetState {
     teleport_revision: u64,
     outbox: std::collections::VecDeque<(u32, Vec<u8>)>,
     pending_player_position: Option<crate::client::PlayerPosition>,
+    pending_player_velocity: Option<[f64; 3]>,
     pending_explosion_impulse: [f64; 3],
     connection_generation: Option<u64>,
     experience: Option<ExperienceState>,
@@ -559,6 +560,7 @@ impl Default for NetState {
             teleport_revision: 0,
             outbox: std::collections::VecDeque::new(),
             pending_player_position: None,
+            pending_player_velocity: None,
             pending_explosion_impulse: [0.0; 3],
             connection_generation: None,
             experience: None,
@@ -582,6 +584,7 @@ impl Default for NetState {
 impl NetState {
     fn begin_connection_generation(&mut self, generation: u64) {
         self.connection_generation = Some(generation);
+        self.pending_player_velocity = None;
         self.pending_explosion_impulse = [0.0; 3];
         self.level_load.reset(generation);
         self.statistics = Default::default();
@@ -676,6 +679,7 @@ impl NetState {
     fn clear_connection_generation(&mut self, generation: u64) {
         if self.connection_generation == Some(generation) {
             self.connection_generation = None;
+            self.pending_player_velocity = None;
             self.pending_explosion_impulse = [0.0; 3];
             self.level_load.disconnect(generation);
             self.statistics = Default::default();
@@ -854,6 +858,21 @@ impl NetState {
         if self.connection_generation != Some(generation) { return false; }
         self.audio_commands.push_back(command);
         true
+    }
+
+    fn queue_player_velocity(&mut self, generation: u64, entity_id: u32, velocity: [f64; 3]) {
+        if self.connection_generation == Some(generation) && self.local_player_entity_id == Some(entity_id as i32) {
+            // A set-motion packet replaces the previous velocity, including
+            // any earlier explosion impulse in the same render interval.
+            self.pending_player_velocity = Some(velocity);
+            self.pending_explosion_impulse = [0.0; 3];
+        }
+    }
+
+    fn apply_entity_motion_packet(&mut self, generation: u64, payload: &[u8]) {
+        if let Some((entity_id, velocity)) = crate::world::decode_entity_motion(payload) {
+            self.queue_player_velocity(generation, entity_id, velocity);
+        }
     }
 
     fn drain_audio(&mut self) -> Vec<crate::audio::SoundCommand> {
@@ -1174,6 +1193,7 @@ impl GameSession {
         self.previous_pitch = self.pitch;
         let (
             pending_position,
+            pending_velocity,
             explosion_impulse,
             teleport_revision,
             movement_attributes,
@@ -1183,6 +1203,7 @@ impl GameSession {
             let mut net = self.net.lock().unwrap();
             (
                 net.take_pending_player_position(),
+                net.pending_player_velocity.take(),
                 std::mem::take(&mut net.pending_explosion_impulse),
                 net.teleport_revision,
                 net.movement_attributes(),
@@ -1237,6 +1258,9 @@ impl GameSession {
                 (self.player.velocity.x, self.player.velocity.y, self.player.velocity.z),
                 (self.yaw, self.pitch),
             ));
+        }
+        if let Some(velocity) = pending_velocity {
+            self.player.velocity = Vec3::new(velocity[0], velocity[1], velocity[2]);
         }
         self.player.velocity.x += explosion_impulse[0];
         self.player.velocity.y += explosion_impulse[1];
@@ -1536,6 +1560,29 @@ mod explosion_feedback_tests {
         net.pending_explosion_impulse = [2.0, 0.0, 0.0];
         net.clear_connection_generation(1);
         net.begin_connection_generation(2);
+        assert_eq!(net.pending_explosion_impulse, [0.0; 3]);
+    }
+
+    #[test]
+    fn local_motion_replaces_prior_impulse_and_preserves_later_explosion() {
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 100.0, 0.0));
+        {
+            let mut net = session.net.lock().unwrap();
+            net.begin_connection_generation(5);
+            net.local_player_entity_id = Some(9);
+            net.pending_explosion_impulse = [8.0, 0.0, 0.0];
+            net.queue_player_velocity(4, 9, [9.0, 0.0, 0.0]);
+            net.queue_player_velocity(5, 10, [9.0, 0.0, 0.0]);
+            assert!(net.pending_player_velocity.is_none());
+            // A real protocol-777 motion frame, not a synthetic velocity call.
+            net.apply_entity_motion_packet(5, &[9, 49, 51, 127, 255, 102, 97]);
+            assert_eq!(net.pending_explosion_impulse, [0.0; 3]);
+            net.pending_explosion_impulse = [1.3, 0.0, 0.0];
+        }
+        session.tick();
+        assert!((session.player.position.x - 0.9).abs() < 1e-4);
+        let net = session.net.lock().unwrap();
+        assert!(net.pending_player_velocity.is_none());
         assert_eq!(net.pending_explosion_impulse, [0.0; 3]);
     }
 }
@@ -2028,6 +2075,7 @@ fn spawn_net_thread_inner(
                             };
                             let mut state = net.lock().unwrap();
                             state.pending_player_position = Some(position);
+                            state.pending_player_velocity = None;
                             state.pending_explosion_impulse = [0.0; 3];
                             state.snapshot = Some(snapshot);
                             state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
@@ -2036,6 +2084,7 @@ fn spawn_net_thread_inner(
                             reporter.reset(snapshot);
                         }
                         GameEvent::Packet { id, payload } => match id {
+                            CB_SET_ENTITY_MOTION => net.lock().unwrap().apply_entity_motion_packet(generation, &payload),
                             CB_EXPLODE => {
                                 if let Some((impulse, sound)) = crate::audio::decode_explosion(&payload, &registry_context) {
                                     let mut state = net.lock().unwrap();
