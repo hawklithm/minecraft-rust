@@ -531,6 +531,15 @@ mod tests {
 
     #[test]
     fn local_tnt_ignition_reaches_explosion_packet_on_owned_socket() {
+        local_tnt_ignition_on_hand(false);
+    }
+
+    #[test]
+    fn local_offhand_tnt_ignition_reaches_explosion_packet_on_owned_socket() {
+        local_tnt_ignition_on_hand(true);
+    }
+
+    fn local_tnt_ignition_on_hand(offhand: bool) {
         let world = TestWorld::new();
         let mut settings = config(&world);
         settings.world_preset = rust_server::WorldPreset::Flat;
@@ -542,6 +551,7 @@ mod tests {
         runtime.block_on(async {
             let (result, live) = crate::client::LiveClient::connect_local(stream, "TntOwner").await;
             let mut live = live.expect("joined");
+            live.send_game_packet(crate::packet_ids::SB_PLAYER_LOADED, &[]).await.unwrap();
             let spawn = if let Some(position) = result.player_position { position.pos } else {
                 tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
@@ -568,9 +578,13 @@ mod tests {
                     }
                 }).await.expect("command response");
             }
+            if offhand {
+                let swap = crate::mining::encode_player_action(crate::mining::ACTION_SWAP_WITH_OFFHAND, (0, 0, 0), 0, 0);
+                live.send_game_packet(crate::packet_ids::SB_PLAYER_ACTION, &swap).await.unwrap();
+            }
             let packed = ((pos.0 as i64 as u64 & 0x3ff_ffff) << 38)
                 | ((pos.2 as i64 as u64 & 0x3ff_ffff) << 12) | (pos.1 as i64 as u64 & 0xfff);
-            let mut hit = vec![0]; hit.extend_from_slice(&packed.to_be_bytes()); hit.push(1);
+            let mut hit = vec![u8::from(offhand)]; hit.extend_from_slice(&packed.to_be_bytes()); hit.push(1);
             for value in [0.5f32, 1.0, 0.5] { hit.extend_from_slice(&value.to_be_bytes()); }
             hit.extend_from_slice(&[0, 0, 1]);
             live.send_game_packet(crate::packet_ids::SB_USE_ITEM_ON, &hit).await.unwrap();

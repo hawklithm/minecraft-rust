@@ -2072,6 +2072,25 @@ fn safe_bow_block_fallback(
         && entity_pick_complete
 }
 
+// The pinned 26.3 block classes in this list inherit both default block-use
+// methods. Those methods return TRY_WITH_EMPTY_HAND and PASS respectively.
+// TNT is separately verified to pass an empty hand to the default handler.
+fn empty_main_hand_block_passes(block_name: Option<&str>) -> bool {
+    let Some(name) = block_name else { return false };
+    if name == "tnt" { return true; }
+    static BLOCKS: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    BLOCKS.get_or_init(|| include_str!("../native_default_pass_blocks.txt").lines().collect()).contains(name)
+}
+
+fn should_try_offhand_block_use(session: &GameSession, block_name: Option<&str>, pick_complete: bool) -> bool {
+    if !pick_complete || !empty_main_hand_block_passes(block_name) { return false; }
+    if session.player_mode.lock().ok().and_then(|mode| mode.game_mode)
+        == Some(crate::client::GameMode::Spectator) { return false; }
+    session.inventory.lock().ok().is_some_and(|inventory| {
+        inventory.held().is_none() && inventory.player.get(45).is_some_and(Option::is_some)
+    })
+}
+
 fn queue_exact_block_use_with_bow_fallback(
     session: &mut GameSession,
     hit: crate::renderer::picking::BlockHit,
@@ -2082,7 +2101,14 @@ fn queue_exact_block_use_with_bow_fallback(
     held_item_name: Option<&str>,
     entity_pick_complete: bool,
 ) {
+    let try_offhand = should_try_offhand_block_use(session, block_name, entity_pick_complete);
     queue_use_item_on(session, hit, next_sequence);
+    if try_offhand {
+        let (id, mut payload) = use_item_on_packet(hit, *next_sequence);
+        payload[0] = 1; // OFF_HAND
+        *next_sequence = next_sequence.wrapping_add(1);
+        session.queue_packet(id, payload);
+    }
     if safe_bow_block_fallback(block_name, held_item_name, entity_pick_complete) {
         begin_use_item(session, next_sequence, active_use_item, source);
     }
@@ -7241,6 +7267,41 @@ mod serverbound_input_packet_tests {
         assert_eq!(packets[1].0, crate::packet_ids::SB_PLAYER_ACTION);
         assert_eq!(packets[1].1, [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(active, None);
+    }
+
+    #[test]
+    fn empty_main_hand_falls_back_to_offhand_for_known_passing_blocks() {
+        let hit = crate::renderer::picking::BlockHit {
+            block: [2, 64, 3], world: [2.5, 65.0, 3.5],
+            face: crate::renderer::picking::Face::Up, inside: false,
+        };
+        let source = crate::renderer::options::ActionBinding::Mouse(crate::renderer::options::MouseBinding::Right);
+        for (block, main, complete, expected) in [
+            (Some("stone"), false, true, true), (Some("tnt"), false, true, true),
+            (Some("chest"), false, true, false), (Some("lever"), false, true, false),
+            (None, false, true, false), (Some("stone"), true, true, false),
+            (Some("stone"), false, false, false),
+        ] {
+            let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+            {
+                let mut inventory = session.inventory.lock().unwrap();
+                inventory.player[45] = Some(crate::inventory::Stack::of(1, 1));
+                if main { inventory.player[36] = Some(crate::inventory::Stack::of(1, 1)); }
+            }
+            let mut sequence = 20;
+            let mut active = None;
+            queue_exact_block_use_with_bow_fallback(&mut session, hit, &mut sequence,
+                &mut active, source, block, None, complete);
+            let packets = session.net_state().lock().unwrap().drain_outbox();
+            assert_eq!(packets.len(), if expected { 2 } else { 1 }, "{block:?}");
+            assert_eq!(packets[0], use_item_on_packet(hit, 20));
+            if expected {
+                let mut offhand = use_item_on_packet(hit, 21);
+                offhand.1[0] = 1;
+                assert_eq!(packets[1], offhand);
+            }
+            assert_eq!(sequence, if expected { 22 } else { 21 });
+        }
     }
 
     #[test]
