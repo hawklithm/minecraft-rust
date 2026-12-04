@@ -111,6 +111,9 @@ impl<'a> Cursor<'a> {
     fn f32(&mut self) -> Option<f32> {
         Some(f32::from_be_bytes(self.take(4)?.try_into().ok()?))
     }
+    fn f64(&mut self) -> Option<f64> {
+        Some(f64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
     fn i32(&mut self) -> Option<i32> {
         Some(i32::from_be_bytes(self.take(4)?.try_into().ok()?))
     }
@@ -163,6 +166,46 @@ fn read_holder(c: &mut Cursor<'_>, registry: &RegistryContext) -> Option<(String
             None,
         ))
     }
+}
+
+/// Decode explosions using the built-in simple explosion/poof/smoke particles.
+/// Unknown particle payloads are rejected atomically rather than misreading a
+/// knockback or a sound from an unsupported packet variant.
+pub fn decode_explosion(payload: &[u8], registry: &RegistryContext)
+    -> Option<(Option<[f64; 3]>, Option<SoundCommand>)>
+{
+    let mut c = Cursor::new(payload);
+    let center = [c.f64()?, c.f64()?, c.f64()?];
+    let radius = c.f32()?;
+    let count = c.i32()?;
+    if center.iter().any(|v| !v.is_finite()) || !radius.is_finite() || radius < 0.0 || count < 0 { return None; }
+    let knockback = match *c.take(1)?.first()? {
+        0 => None,
+        1 => {
+            let v = [c.f64()?, c.f64()?, c.f64()?];
+            if v.iter().any(|value| !value.is_finite()) { return None; }
+            Some(v)
+        }
+        _ => return None,
+    };
+    if !matches!(c.varint()?, 29 | 30) { return None; }
+    let (event, _) = read_holder(&mut c, registry)?;
+    let count = c.varint()?;
+    if count > 1024 { return None; }
+    for _ in 0..count {
+        if !matches!(c.varint()?, 29 | 30 | 69 | 72) { return None; }
+        let scaling = c.f32()?;
+        let speed = c.f32()?;
+        let weight = c.varint()?;
+        if !scaling.is_finite() || !speed.is_finite() || weight > i32::MAX as u32 { return None; }
+    }
+    let play_sound = match *c.take(1)?.first()? { 0 => false, 1 => true, _ => return None };
+    if !c.done() { return None; }
+    let sound = play_sound.then_some(SoundCommand::Play {
+        event, category: SoundSource::Blocks, position: Some(center), source_entity: None,
+        volume: 4.0, pitch: 0.7, seed: 0,
+    });
+    Some((knockback, sound))
 }
 
 fn finish_play(
@@ -880,6 +923,33 @@ mod tests {
     fn put_string(s: &str, out: &mut Vec<u8>) {
         put_varint(s.len() as u32, out);
         out.extend_from_slice(s.as_bytes());
+    }
+    #[test]
+    fn server_creeper_explosion_packet_decodes_impulse_and_sound_atomically() {
+        let registry = RegistryContext::default();
+        let mut packet = Vec::new();
+        for v in [1.0f64, 64.0, -2.0] { packet.extend_from_slice(&v.to_be_bytes()); }
+        packet.extend_from_slice(&3.0f32.to_be_bytes());
+        packet.extend_from_slice(&5i32.to_be_bytes());
+        packet.push(1);
+        for v in [0.5f64, 0.25, -0.125] { packet.extend_from_slice(&v.to_be_bytes()); }
+        put_varint(29, &mut packet);
+        put_varint(704, &mut packet);
+        put_varint(2, &mut packet);
+        for (particle, scale) in [(69, 0.5f32), (72, 1.0f32)] {
+            put_varint(particle, &mut packet);
+            packet.extend_from_slice(&scale.to_be_bytes());
+            packet.extend_from_slice(&1.0f32.to_be_bytes());
+            put_varint(1, &mut packet);
+        }
+        packet.push(1);
+        let (impulse, sound) = decode_explosion(&packet, &registry).unwrap();
+        assert_eq!(impulse, Some([0.5, 0.25, -0.125]));
+        assert!(matches!(sound, Some(SoundCommand::Play { event, position: Some([1.0, 64.0, -2.0]), .. })
+            if event == "minecraft:entity.generic.explode"));
+        for end in 0..packet.len() { assert!(decode_explosion(&packet[..end], &registry).is_none()); }
+        let mut extra = packet.clone(); extra.push(0);
+        assert!(decode_explosion(&extra, &registry).is_none());
     }
     #[test]
     fn packet_sound_codec_resolves_registry_holder_and_fixed_position() {

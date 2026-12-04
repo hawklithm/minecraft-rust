@@ -174,6 +174,7 @@ pub fn encode_explode(
         out.extend_from_slice(particle);
         out.extend_from_slice(&scaling.to_be_bytes());
         out.extend_from_slice(&speed.to_be_bytes());
+        p::write_varint(&mut out, 1); // Weighted<ExplosionParticleInfo>.weight
     }
     out.push(if play_sound { 1 } else { 0 });
     out
@@ -2344,6 +2345,7 @@ mod tests {
         assert_eq!(c.varint(), 30);
         assert_eq!(c.f32(), 1.0); // scaling
         assert_eq!(c.f32(), 2.0); // speed
+        assert_eq!(c.varint(), 1); // weight
         assert_eq!(c.byte(), 1); // playSound
         assert_eq!(c.off, out.len());
 

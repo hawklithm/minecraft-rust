@@ -448,6 +448,7 @@ pub struct NetState {
     teleport_revision: u64,
     outbox: std::collections::VecDeque<(u32, Vec<u8>)>,
     pending_player_position: Option<crate::client::PlayerPosition>,
+    pending_explosion_impulse: [f64; 3],
     connection_generation: Option<u64>,
     experience: Option<ExperienceState>,
     survival_status: SurvivalStatusState,
@@ -558,6 +559,7 @@ impl Default for NetState {
             teleport_revision: 0,
             outbox: std::collections::VecDeque::new(),
             pending_player_position: None,
+            pending_explosion_impulse: [0.0; 3],
             connection_generation: None,
             experience: None,
             survival_status: SurvivalStatusState::default(),
@@ -580,6 +582,7 @@ impl Default for NetState {
 impl NetState {
     fn begin_connection_generation(&mut self, generation: u64) {
         self.connection_generation = Some(generation);
+        self.pending_explosion_impulse = [0.0; 3];
         self.level_load.reset(generation);
         self.statistics = Default::default();
         self.audio_commands.clear();
@@ -673,6 +676,7 @@ impl NetState {
     fn clear_connection_generation(&mut self, generation: u64) {
         if self.connection_generation == Some(generation) {
             self.connection_generation = None;
+            self.pending_explosion_impulse = [0.0; 3];
             self.level_load.disconnect(generation);
             self.statistics = Default::default();
             self.audio_commands.clear();
@@ -1170,6 +1174,7 @@ impl GameSession {
         self.previous_pitch = self.pitch;
         let (
             pending_position,
+            explosion_impulse,
             teleport_revision,
             movement_attributes,
             audio_commands,
@@ -1178,6 +1183,7 @@ impl GameSession {
             let mut net = self.net.lock().unwrap();
             (
                 net.take_pending_player_position(),
+                std::mem::take(&mut net.pending_explosion_impulse),
                 net.teleport_revision,
                 net.movement_attributes(),
                 net.drain_audio(),
@@ -1232,6 +1238,9 @@ impl GameSession {
                 (self.yaw, self.pitch),
             ));
         }
+        self.player.velocity.x += explosion_impulse[0];
+        self.player.velocity.y += explosion_impulse[1];
+        self.player.velocity.z += explosion_impulse[2];
         let forward = (self.input.forward as i32 - self.input.back as i32) as f32;
         let strafe = (self.input.left as i32 - self.input.right as i32) as f32;
         self.player.sprinting = self.input.sprint && forward > 0.0;
@@ -1506,6 +1515,29 @@ mod interaction_range_tests {
 fn view_vector(yaw: f32, pitch: f32) -> [f32; 3] {
     let (y,p) = (yaw.to_radians(), pitch.to_radians());
     [-y.sin()*p.cos(), -p.sin(), y.cos()*p.cos()]
+}
+
+#[cfg(test)]
+mod explosion_feedback_tests {
+    use super::*;
+
+    #[test]
+    fn pending_blast_impulse_reaches_player_physics_once_and_resets_on_reconnect() {
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 100.0, 0.0));
+        {
+            let mut net = session.net.lock().unwrap();
+            net.begin_connection_generation(1);
+            net.pending_explosion_impulse = [0.8, 0.4, 0.0];
+        }
+        session.tick();
+        assert!(session.player.position.x > 0.0);
+        assert_eq!(session.net.lock().unwrap().pending_explosion_impulse, [0.0; 3]);
+        let mut net = session.net.lock().unwrap();
+        net.pending_explosion_impulse = [2.0, 0.0, 0.0];
+        net.clear_connection_generation(1);
+        net.begin_connection_generation(2);
+        assert_eq!(net.pending_explosion_impulse, [0.0; 3]);
+    }
 }
 
 #[cfg(test)]
@@ -1996,6 +2028,7 @@ fn spawn_net_thread_inner(
                             };
                             let mut state = net.lock().unwrap();
                             state.pending_player_position = Some(position);
+                            state.pending_explosion_impulse = [0.0; 3];
                             state.snapshot = Some(snapshot);
                             state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
                             state.teleport_revision = state.teleport_revision.wrapping_add(1);
@@ -2003,6 +2036,19 @@ fn spawn_net_thread_inner(
                             reporter.reset(snapshot);
                         }
                         GameEvent::Packet { id, payload } => match id {
+                            CB_EXPLODE => {
+                                if let Some((impulse, sound)) = crate::audio::decode_explosion(&payload, &registry_context) {
+                                    let mut state = net.lock().unwrap();
+                                    if state.connection_generation == Some(generation) {
+                                        if let Some(impulse) = impulse {
+                                            for (pending, value) in state.pending_explosion_impulse.iter_mut().zip(impulse) {
+                                                *pending += value;
+                                            }
+                                        }
+                                        if let Some(sound) = sound { state.queue_audio(generation, sound); }
+                                    }
+                                }
+                            }
                             CB_SOUND => {
                                 if let Some(command) = crate::audio::decode_sound(&payload, &registry_context) {
                                     net.lock().unwrap().queue_audio(generation, command);

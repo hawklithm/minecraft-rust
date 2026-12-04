@@ -384,12 +384,15 @@ pub struct AiMove {
     pub delta: AxisDeltas,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ExplosionInfo {
     pub id: u32,
     pub pos: (f64, f64, f64),
     pub radius: f32,
     pub powered: bool,
+    pub block_count: i32,
+    pub player_knockback: Vec<(u64, (f64, f64, f64))>,
+    pub interacts_with_blocks: bool,
 }
 
 #[derive(Debug, Default)]
@@ -575,8 +578,13 @@ impl MobAi {
                             brain.fuse += 1;
                             if brain.fuse >= CREEPER_MAX_SWELL {
                                 let radius = CREEPER_EXPLOSION_RADIUS;
-                                let info = ExplosionInfo { id, pos: old_pos, radius, powered: false };
-                                explode_with_random(world, old_pos, radius, Some(id), &mut outcome, || self.next_float());
+                                let old_updates = outcome.block_updates.len();
+                                let player_knockback = explode_with_random(world, old_pos, radius, Some(id), &mut outcome, || self.next_float());
+                                let interacts_with_blocks = !matches!(world.game_rules.get("minecraft:mob_griefing"),
+                                    Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false))));
+                                let info = ExplosionInfo { id, pos: old_pos, radius, powered: false,
+                                    block_count: (outcome.block_updates.len() - old_updates) as i32,
+                                    player_knockback, interacts_with_blocks };
                                 world.mobs.remove(&id);
                                 self.brains.remove(&id);
                                 outcome.removed.push(id);
@@ -936,7 +944,7 @@ pub fn explode(
     outcome: &mut AiOutcome,
 ) {
     let mut random = MobAi::new(world.seed ^ world.clock.game_time as u64);
-    explode_with_random(world, center, radius, None, outcome, || random.next_float());
+    let _ = explode_with_random(world, center, radius, None, outcome, || random.next_float());
 }
 
 fn explode_with_random(
@@ -946,9 +954,9 @@ fn explode_with_random(
     source_id: Option<u32>,
     outcome: &mut AiOutcome,
     mut next_float: impl FnMut() -> f32,
-) {
+) -> Vec<(u64, (f64, f64, f64))> {
     let r = radius * EXPLOSION_SEARCH_SCALE;
-    if r <= 0.0 { return; }
+    if r <= 0.0 { return Vec::new(); }
     // Measure exposure before modifying the terrain, so a wall can shield a
     // player even when the blast subsequently destroys that wall.
     let victims: Vec<_> = world.players.iter().filter_map(|(&key, &pos)| {
@@ -963,9 +971,19 @@ fn explode_with_random(
             else { crate::damage::DamageEntityKind::None },
         ..crate::damage::DamageSource::of_type(if source_id.is_some() { "player_explosion" } else { "explosion" })
     };
+    let mut player_knockback = Vec::new();
     for (key, pos, distance) in victims {
         let exposure = blast_exposure(world, center, crate::block_interaction::player_aabb(pos));
         world.hurt_player(key, explosion_damage(radius, distance, exposure) as f32, &source);
+        let vitals = world.player_vitals(key).unwrap_or_default();
+        if vitals.game_mode != crate::vitals::GameMode::Spectator
+            && !(vitals.game_mode == crate::vitals::GameMode::Creative && vitals.abilities().flying) {
+            let direction = (pos.0 - center.0, pos.1 + 1.62 - center.1, pos.2 - center.2);
+            let length = (direction.0 * direction.0 + direction.1 * direction.1 + direction.2 * direction.2).sqrt();
+            let power = (1.0 - distance / r as f64) * exposure;
+            let scale = if length > 1e-9 { power / length } else { 0.0 };
+            player_knockback.push((key, (direction.0 * scale, direction.1 * scale, direction.2 * scale)));
+        }
     }
     let mobs: Vec<_> = world.mobs.values().filter_map(|mob| {
         let distance = d_at(center, mob.pos());
@@ -993,7 +1011,7 @@ fn explode_with_random(
         }
     }
     if matches!(world.game_rules.get("minecraft:mob_griefing"),
-        Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return; }
+        Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return player_knockback; }
     // ServerExplosion.calculateExplodedPositions traces the surface of a
     // 16-cube, draining power at each 0.3-block step. Compute the complete
     // set before mutating the world: one ray must not expose a later ray.
@@ -1030,6 +1048,7 @@ fn explode_with_random(
             outcome.block_updates.push((pos, AIR));
         }
     }
+    player_knockback
 }
 
 // Approximate native bounding-box sampling with block occupancy. Collision

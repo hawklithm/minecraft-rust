@@ -6791,6 +6791,62 @@ fn queue_ai_outcome(
     if !outcome.block_updates.is_empty() {
         queue_block_updates(world, &outcome.block_updates);
     }
+    for explosion in &outcome.explosions {
+        let particle = if explosion.radius < 2.0 || !explosion.interacts_with_blocks {
+            "explosion"
+        } else { "explosion_emitter" };
+        let (Some(particle), Some(sound), Some(poof), Some(smoke)) = (
+            crate::sound_particle::particle_id(particle),
+            crate::sound_particle::sound_holder_wire_id("entity.generic.explode"),
+            crate::sound_particle::particle_id("poof"),
+            crate::sound_particle::particle_id("smoke"),
+        ) else { continue };
+        let particle = crate::game_packets_extra::simple_particle(particle);
+        let poof = crate::game_packets_extra::simple_particle(poof);
+        let smoke = crate::game_packets_extra::simple_particle(smoke);
+        let recipients: Vec<u64> = world.players.iter().filter_map(|(&key, &pos)| {
+            let distance = (pos.0 - explosion.pos.0).powi(2)
+                + (pos.1 - explosion.pos.1).powi(2) + (pos.2 - explosion.pos.2).powi(2);
+            (distance < 4096.0).then_some(key)
+        }).collect();
+        for key in recipients {
+            let knockback = explosion.player_knockback.iter().find_map(|(victim, value)|
+                (*victim == key).then_some(*value));
+            let payload = crate::game_packets_extra::encode_explode(explosion.pos, explosion.radius,
+                explosion.block_count, knockback, &particle, sound,
+                &[(&poof, 0.5, 1.0), (&smoke, 1.0, 1.0)], true);
+            world.send_to(key, crate::game_packets_data::CB_EXPLODE, payload);
+        }
+    }
+}
+
+#[cfg(test)]
+mod creeper_explosion_delivery_tests {
+    #[test]
+    fn live_ai_explosion_sends_personalized_knockback_only_within_sixty_four_blocks() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        for (key, pos) in [(1, (8.0, 100.0, 8.0)), (2, (38.0, 100.0, 8.0)), (3, (78.0, 100.0, 8.0))] {
+            world.set_player_pos(key, pos);
+            world.register_broadcast_listener(key);
+        }
+        world.get_or_generate(0, 0);
+        let kind = crate::entity_types::ENTITY_TYPES.id_of("creeper").unwrap();
+        let category = crate::entity_types::ENTITY_TYPES.by_id(kind).unwrap().category;
+        world.mobs.insert(2003, crate::mob_spawn::Mob { id: 2003, entity_type: kind as u32,
+            category, x: 9.0, y: 100.0, z: 8.0, age: 0 });
+        let mut brain = crate::mob_ai::MobBrain::new((9.0, 100.0, 8.0));
+        brain.fuse = crate::mob_ai::CREEPER_MAX_SWELL - 1;
+        world.mob_ai.brains.insert(2003, brain);
+        let outcome = world.tick_ai();
+        assert_eq!(outcome.explosions.len(), 1);
+        super::queue_ai_outcome(&mut world, &outcome);
+        let packets: Vec<_> = world.broadcast_log.iter().filter(|entry|
+            entry.packet_id == crate::game_packets_data::CB_EXPLODE).collect();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets.iter().find(|entry| entry.only == Some(1)).unwrap().payload[32], 1);
+        assert_eq!(packets.iter().find(|entry| entry.only == Some(2)).unwrap().payload[32], 0);
+        assert!(packets.iter().all(|entry| entry.only != Some(3)));
+    }
 }
 
 /// E140: 投射物 tick 的包面：CB 2 `add_entity`（type 6 = arrow）、CB 50
