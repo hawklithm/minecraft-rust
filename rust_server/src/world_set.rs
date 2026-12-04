@@ -188,6 +188,16 @@ impl EndRuntime {
     }
     fn set_block(&mut self, pos: crate::block_interaction::Pos, block: u32) -> Result<bool, String> {
         if block as usize >= registered_block_count() { return Err(format!("End block ID {block} is not registered")); }
+        self.set_state(pos, crate::block_states::state_of(block))
+    }
+    fn state(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        if !(0..256).contains(&pos.1) { return None; }
+        let chunk = self.chunks.get(&(pos.0 >> 4, pos.2 >> 4))?;
+        let section = chunk.sections.get((pos.1 / 16) as usize)?;
+        Some(section.get_state((pos.0 & 15) as usize, (pos.1 & 15) as usize, (pos.2 & 15) as usize))
+    }
+    fn set_state(&mut self, pos: crate::block_interaction::Pos, state: u32) -> Result<bool, String> {
+        crate::block_states::block_of_state(state).ok_or_else(|| format!("unknown End block state {state}"))?;
         if !(0..256).contains(&pos.1) { return Err("End block y is out of bounds".into()); }
         let key = (pos.0 >> 4, pos.2 >> 4);
         let chunk = self.chunks.get_mut(&key).ok_or("End chunk is not loaded")?;
@@ -196,8 +206,8 @@ impl EndRuntime {
         }
         let section = &mut chunk.sections[(pos.1 / 16) as usize];
         let (x,y,z) = ((pos.0 & 15) as usize, (pos.1 & 15) as usize, (pos.2 & 15) as usize);
-        if section.get(x,y,z) == block { return Ok(false); }
-        section.set(x,y,z,block);
+        if section.get_state(x,y,z) == state { return Ok(false); }
+        section.set_state(x,y,z,state)?;
         chunk.native_light_on = false;
         chunk.heightmaps = crate::worldgen::compute_heightmaps_for_min_y(&chunk.sections, 0, &std::collections::HashMap::new());
         self.dirty.insert(key);
@@ -340,6 +350,11 @@ impl NetherRuntime {
         if id as usize >= registered_block_count() {
             return Err(format!("Nether block ID {id} is not registered"));
         }
+        self.set_state(pos, crate::block_states::state_of(id))
+    }
+
+    fn set_state(&mut self, pos: crate::block_interaction::Pos, state: u32) -> Result<bool, String> {
+        crate::block_states::block_of_state(state).ok_or_else(|| format!("unknown Nether block state {state}"))?;
         if pos.1 < self.profile.min_y || pos.1 >= self.profile.max_y() {
             return Err(format!("Nether block y={} is outside {}..{}", pos.1, self.profile.min_y, self.profile.max_y()));
         }
@@ -350,11 +365,11 @@ impl NetherRuntime {
         let section = chunk.sections.get_mut(section_index)
             .ok_or_else(|| format!("Nether section {section_index} is missing in chunk ({},{})", key.0, key.1))?;
         let (x, y, z) = ((pos.0 & 15) as usize, ((pos.1 - self.profile.min_y) & 15) as usize, (pos.2 & 15) as usize);
-        if section.get(x, y, z) == id { return Ok(false); }
+        if section.get_state(x, y, z) == state { return Ok(false); }
         if chunk.block_entities.iter().any(|block_entity| (block_entity.x, block_entity.y, block_entity.z) == pos) {
             return Err(format!("Nether block entity at {pos:?} has no implemented lifecycle; refusing block replacement"));
         }
-        section.set(x, y, z, id);
+        section.set_state(x, y, z, state)?;
         // No Nether light engine updates these persisted arrays yet. Mark the
         // old arrays stale before any later save or client-light use.
         chunk.native_light_on = false;
@@ -371,6 +386,13 @@ impl NetherRuntime {
         let chunk = self.chunks.get(&key)?;
         let section = chunk.sections.get(((pos.1 - self.profile.min_y) / 16) as usize)?;
         Some(section.get((pos.0 & 15) as usize, ((pos.1 - self.profile.min_y) & 15) as usize, (pos.2 & 15) as usize))
+    }
+
+    fn state(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        if pos.1 < self.profile.min_y || pos.1 >= self.profile.max_y() { return None; }
+        let chunk = self.chunks.get(&(pos.0 >> 4, pos.2 >> 4))?;
+        let section = chunk.sections.get(((pos.1 - self.profile.min_y) / 16) as usize)?;
+        Some(section.get_state((pos.0 & 15) as usize, ((pos.1 - self.profile.min_y) & 15) as usize, (pos.2 & 15) as usize))
     }
 
     fn save(&mut self) -> Result<(), String> {
@@ -534,6 +556,12 @@ impl WorldSet {
     pub fn set_end_block(&mut self, pos: crate::block_interaction::Pos, block: u32) -> Result<bool, String> {
         self.end_runtime.as_mut().ok_or("End storage unavailable")?.set_block(pos, block)
     }
+    pub fn end_state(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        self.end_runtime.as_ref()?.state(pos)
+    }
+    pub fn set_end_state(&mut self, pos: crate::block_interaction::Pos, state: u32) -> Result<bool, String> {
+        self.end_runtime.as_mut().ok_or("End storage unavailable")?.set_state(pos, state)
+    }
 
     /// Read or request a Nether chunk. Generation is always returned as a job
     /// so callers can run its CPU work outside the WorldSet mutex.
@@ -568,6 +596,13 @@ impl WorldSet {
         self.nether_runtime.as_mut()
             .ok_or_else(|| "Native Nether storage is unavailable for an in-memory world".to_string())?
             .set_block(pos, id)
+    }
+
+    pub fn nether_state(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        self.nether_runtime.as_ref()?.state(pos)
+    }
+    pub fn set_nether_state(&mut self, pos: crate::block_interaction::Pos, state: u32) -> Result<bool, String> {
+        self.nether_runtime.as_mut().ok_or("Nether storage unavailable")?.set_state(pos, state)
     }
 
     pub fn track_nether_mob(&mut self, mob: crate::mob_spawn::Mob) -> Result<(), String> {
@@ -931,6 +966,39 @@ mod tests {
         let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
         assert!(matches!(cold.request_nether_chunk(cx, cz).unwrap(), NetherChunkRequest::Ready));
         assert_eq!(cold.nether_block(position), Some(debris));
+        drop(cold);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn dimension_block_states_survive_edits_and_cold_reopen() {
+        let root = test_dir("dimension_state_reopen");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(end) = worlds.request_end_chunk(0, 0).unwrap() else { panic!("fresh End chunk"); };
+        worlds.publish_end_chunk_if_missing(end.generate()).unwrap();
+        let NetherChunkRequest::Generate(nether) = worlds.request_nether_chunk(0, 0).unwrap() else { panic!("fresh Nether chunk"); };
+        worlds.publish_nether_chunk_if_missing(nether.generate()).unwrap();
+        let stairs = crate::worldgen::block_id("oak_stairs").unwrap();
+        let east = crate::state_props::state_id(stairs, &[("facing", "east"), ("half", "top")]).unwrap();
+        let west = crate::state_props::state_id(stairs, &[("facing", "west"), ("half", "bottom")]).unwrap();
+        let pos = (1, 200, 2);
+        assert!(worlds.set_end_state(pos, east).unwrap());
+        assert!(worlds.set_nether_state(pos, east).unwrap());
+        assert!(worlds.set_end_state(pos, west).unwrap());
+        assert!(worlds.set_nether_state(pos, west).unwrap());
+        assert!(!worlds.set_end_state(pos, west).unwrap());
+        assert!(!worlds.set_nether_state(pos, west).unwrap());
+        assert!(worlds.set_end_state(pos, u32::MAX).is_err());
+        assert!(worlds.set_nether_state(pos, u32::MAX).is_err());
+        assert_eq!(worlds.end_block(pos), Some(stairs));
+        assert_eq!(worlds.nether_block(pos), Some(stairs));
+        worlds.save_world().unwrap();
+        drop(worlds);
+        let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(matches!(cold.request_end_chunk(0, 0).unwrap(), EndChunkRequest::Ready));
+        assert!(matches!(cold.request_nether_chunk(0, 0).unwrap(), NetherChunkRequest::Ready));
+        assert_eq!(cold.end_state(pos), Some(west));
+        assert_eq!(cold.nether_state(pos), Some(west));
         drop(cold);
         remove_test_dir_safely(&root);
     }
