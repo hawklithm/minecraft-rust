@@ -927,8 +927,8 @@ fn is_blocking(world: &BlockWorld, pos: Pos) -> bool {
     matches!(world.block(pos), Some(b) if is_solid(b))
 }
 
-/// `ServerExplosion` with `exposure = 1`, simplified to "solid blocks within
-/// the 2r search box become air" (no blast-resistance table in this model).
+/// Creeper blast: player damage and an approximate block-destruction sphere.
+/// Native ray energy, collision shapes, mob damage, knockback and drops remain.
 pub fn explode(
     world: &mut BlockWorld,
     center: (f64, f64, f64),
@@ -936,6 +936,23 @@ pub fn explode(
     outcome: &mut AiOutcome,
 ) {
     let r = radius * EXPLOSION_SEARCH_SCALE;
+    if r <= 0.0 { return; }
+    // Measure exposure before modifying the terrain, so a wall can shield a
+    // player even when the blast subsequently destroys that wall.
+    let victims: Vec<_> = world.players.iter().filter_map(|(&key, &pos)| {
+        let distance = d_at(center, pos);
+        (distance <= r as f64).then_some((key, pos, distance))
+    }).collect();
+    for (key, pos, distance) in victims {
+        let exposure = player_blast_exposure(world, center, pos);
+        let source = crate::damage::DamageSource {
+            position: Some(center), no_knockback: true,
+            ..crate::damage::DamageSource::of_type("explosion")
+        };
+        world.hurt_player(key, explosion_damage(radius, distance, exposure) as f32, &source);
+    }
+    if matches!(world.game_rules.get("minecraft:mob_griefing"),
+        Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return; }
     let (cx, cy, cz) = (center.0.floor() as i32, center.1.floor() as i32, center.2.floor() as i32);
     let reach = r.ceil() as i32;
     for dx in -reach..=reach {
@@ -950,6 +967,12 @@ pub fn explode(
                     if b == AIR || !is_solid(b) {
                         continue;
                     }
+                    // Even a fresh native ray cannot remove a block whose first
+                    // resistance deduction exhausts its maximum possible energy.
+                    if crate::block_interaction::block_registry().by_id(b as usize)
+                        .is_some_and(|block| (block.explosion_resistance + 0.3) * 0.3 >= radius * 1.3) {
+                        continue;
+                    }
                     if world.set_block_raw(pos, AIR) {
                         outcome.block_updates.push((pos, AIR));
                     }
@@ -957,9 +980,31 @@ pub fn explode(
             }
         }
     }
-    // Damage to nearby mobs/players uses the vanilla formula (exposure 1).
-    // The result is exposed for tests; this server has no health system yet.
-    let _ = explosion_damage(radius, d_at(center, center), 1.0);
+}
+
+// Approximate native bounding-box sampling with block occupancy. Collision
+// shapes and native explosion knockback still require a full implementation.
+fn player_blast_exposure(world: &BlockWorld, center: (f64, f64, f64), pos: (f64, f64, f64)) -> f64 {
+    let mut visible = 0;
+    let mut count = 0;
+    for x in [-0.3, 0.0, 0.3] {
+        for y in [0.0, 0.45, 0.9, 1.35, 1.8] {
+            for z in [-0.3, 0.0, 0.3] {
+                let start = (pos.0 + x, pos.1 + y, pos.2 + z);
+                let steps = (d_at(start, center) * 10.0).ceil().max(1.0) as usize;
+                let blocked = (0..steps).any(|step| {
+                    let t = step as f64 / steps as f64;
+                    let p = ((start.0 + (center.0 - start.0) * t).floor() as i32,
+                        (start.1 + (center.1 - start.1) * t).floor() as i32,
+                        (start.2 + (center.2 - start.2) * t).floor() as i32);
+                    world.block(p).is_some_and(is_solid)
+                });
+                count += 1;
+                if !blocked { visible += 1; }
+            }
+        }
+    }
+    visible as f64 / count as f64
 }
 
 fn d_at(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
@@ -1341,6 +1386,60 @@ mod tests {
         assert!(exploded, "creeper must detonate at 30 fuse ticks");
         assert_eq!(ai.explosions, 1);
         assert!(!w.mobs.contains_key(&2003));
+    }
+
+    #[test]
+    fn creeper_blast_reaches_player_damage_pipeline_and_respects_creative() {
+        let mut w = flat_world();
+        w.set_player_pos(1, (11.5, 62.0, 8.0));
+        w.set_player_pos(2, (11.0, 62.0, 9.0));
+        w.set_player_game_mode(2, crate::vitals::GameMode::Creative);
+        add_mob(&mut w, 2003, "creeper", 9.0, 62.0, 8.0);
+        let mut ai = MobAi::new(3);
+        let mut brain = MobBrain::new((9.0, 62.0, 8.0));
+        brain.fuse = CREEPER_MAX_SWELL - 1;
+        ai.brains.insert(2003, brain);
+        // The creative player is close enough to trigger the fuse.
+        let outcome = ai.tick(&mut w);
+        assert_eq!(outcome.explosions.len(), 1);
+        assert!(w.vitals[&1].health < 20.0);
+        assert_eq!(w.vitals[&2].health, 20.0);
+        assert!(w.pending_damage.iter().any(|event| event.victim == 1
+            && event.source.type_name == "explosion"));
+    }
+
+    #[test]
+    fn creeper_blast_respects_griefing_rule_and_unbreakable_resistance() {
+        let mut w = flat_world();
+        let bedrock = crate::block_interaction::block_registry().id_of("bedrock").unwrap() as u32;
+        let stone = crate::block_interaction::block_registry().id_of("stone").unwrap() as u32;
+        let bedrock_pos = (9, 62, 8);
+        let stone_pos = (10, 62, 8);
+        w.set_block_raw(bedrock_pos, bedrock);
+        w.set_block_raw(stone_pos, stone);
+        w.apply_game_rule("mob_griefing", Some("false")).unwrap();
+        explode(&mut w, (8.0, 62.0, 8.0), 3.0, &mut AiOutcome::default());
+        assert_eq!(w.block(stone_pos), Some(stone));
+        assert!(w.vitals[&1].health < 20.0, "griefing does not suppress entity damage");
+        w.apply_game_rule("mob_griefing", Some("true")).unwrap();
+        explode(&mut w, (8.0, 62.0, 8.0), 3.0, &mut AiOutcome::default());
+        assert_eq!(w.block(bedrock_pos), Some(bedrock));
+        assert_eq!(w.block(stone_pos), Some(AIR));
+    }
+
+    #[test]
+    fn blast_exposure_uses_the_wall_before_terrain_destruction() {
+        let mut w = flat_world();
+        let center = (7.0, 63.0, 8.0);
+        let player = (11.0, 62.0, 8.0);
+        assert_eq!(player_blast_exposure(&w, center, player), 1.0);
+        for y in 61..=65 { for z in 6..=10 {
+            w.set_block_raw((9, y, z), crate::worldgen::STONE);
+        } }
+        assert_eq!(player_blast_exposure(&w, center, player), 0.0);
+        w.set_player_pos(1, player);
+        explode(&mut w, center, 3.0, &mut AiOutcome::default());
+        assert_eq!(w.vitals[&1].health, 19.0);
     }
 
     #[test]
