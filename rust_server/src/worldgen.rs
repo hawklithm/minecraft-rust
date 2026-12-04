@@ -782,20 +782,35 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
     ).expect("pinned Nether Wastes material noises must evaluate");
 
     let mut ocean_floor_height_cache = std::collections::HashMap::new();
+    let mut biome_cache = std::collections::HashMap::new();
+    let mut biome_at = |x: i32, y: i32, z: i32| -> Result<&'static str, String> {
+        let key = (x.div_euclid(4), y.div_euclid(4), z.div_euclid(4));
+        if let Some(biome) = biome_cache.get(&key) { return Ok(*biome); }
+        let biome = sample_nether_biome_at(&sampler, x, y, z)?;
+        biome_cache.insert(key, biome);
+        Ok(biome)
+    };
+    let mut height_at = |x, z| {
+        if let Some(height) = ocean_floor_height_cache.get(&(x, z)) { return Ok(*height); }
+        let height = sample_nether_ocean_floor_height(
+            &sampler, x, z, bedrock_floor_factory, bedrock_roof_factory, noise_top_y,
+        )?;
+        ocean_floor_height_cache.insert((x, z), height);
+        Ok(height)
+    };
+    crate::feature_placement::apply_nether_ores(
+        &mut sections, chunk_x, chunk_z, seed as i64, true,
+        |x, y, z| Ok(biome_at(x, y, z)? == "basalt_deltas"), &mut height_at,
+    ).expect("pinned Nether delta ore features must evaluate");
     crate::feature_placement::apply_nether_ore_gravel_halo(
         &mut sections, chunk_x, chunk_z, seed as i64,
-        |x, y, z| Ok(nether_ore_gravel_biome_allowed(sample_nether_biome_at(&sampler, x, y, z)?)),
-        |x, z| {
-            if let Some(height) = ocean_floor_height_cache.get(&(x, z)) {
-                return Ok(*height);
-            }
-            let height = sample_nether_ocean_floor_height(
-                &sampler, x, z, bedrock_floor_factory, bedrock_roof_factory, noise_top_y,
-            )?;
-            ocean_floor_height_cache.insert((x, z), height);
-            Ok(height)
-        },
-    ).expect("pinned Nether ore_gravel_nether biome samples must evaluate");
+        |x, y, z| Ok(nether_ore_gravel_biome_allowed(biome_at(x, y, z)?)), &mut height_at,
+    ).expect("pinned Nether gravel feature must evaluate");
+    crate::feature_placement::apply_nether_ores(
+        &mut sections, chunk_x, chunk_z, seed as i64, false,
+        |x, y, z| Ok(matches!(biome_at(x, y, z)?, "nether_wastes" | "soul_sand_valley" | "crimson_forest" | "warped_forest")),
+        &mut height_at,
+    ).expect("pinned Nether ore features must evaluate");
 
     let heightmaps = compute_heightmaps_for_min_y(
         &sections, profile.min_y, &std::collections::HashMap::new(),
@@ -2202,6 +2217,22 @@ mod tests {
             }
         }
         assert!(found, "real Nether chunk generation must publish biome surface blocks");
+    }
+
+    #[test]
+    fn nether_generation_includes_gold_and_quartz_in_real_chunks() {
+        let gold = block_id("nether_gold_ore").unwrap();
+        let quartz = block_id("nether_quartz_ore").unwrap();
+        let mut seen = [false; 2];
+        for (x, z) in [(0, 0), (1, 0), (-1, 1)] {
+            let chunk = generate_nether_chunk(x, z, 42);
+            for id in chunk.sections.iter().flat_map(|section| &section.blocks) {
+                if *id == gold { seen[0] = true; }
+                if *id == quartz { seen[1] = true; }
+            }
+            if seen.iter().all(|v| *v) { break; }
+        }
+        assert_eq!(seen, [true, true], "gold and quartz should both appear in actual Nether chunks");
     }
 
     #[test]

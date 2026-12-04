@@ -691,6 +691,33 @@ mod tests {
     }
 
     #[test]
+    fn generated_nether_ores_survive_production_world_set_cold_reopen() {
+        let root = test_dir("ore_cold_reopen");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let NetherChunkRequest::Generate(job) = worlds.request_nether_chunk(0, 0).unwrap() else {
+            panic!("fresh Nether chunk must be generated");
+        };
+        let generated = job.generate();
+        let gold = crate::worldgen::block_id("nether_gold_ore").unwrap();
+        let quartz = crate::worldgen::block_id("nether_quartz_ore").unwrap();
+        let positions = [gold, quartz].map(|id| {
+            for y in 0..128 { for z in 0..16 { for x in 0..16 {
+                if generated.block_at(x, y, z) == id { return (x as i32, y, z as i32); }
+            } } }
+            panic!("generated Nether chunk missing ore {id}")
+        });
+        worlds.publish_nether_chunk_if_missing(generated).unwrap();
+        worlds.save_nether_runtime().unwrap();
+        drop(worlds);
+        let mut cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert!(matches!(cold.request_nether_chunk(0, 0).unwrap(), NetherChunkRequest::Ready));
+        assert_eq!(cold.nether_block(positions[0]), Some(gold));
+        assert_eq!(cold.nether_block(positions[1]), Some(quartz));
+        drop(cold);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
     fn missing_nether_mcc_fails_closed_without_changing_legacy_overworld() {
         let root = test_dir("missing_mcc");
         std::fs::create_dir_all(root.join("region")).unwrap();

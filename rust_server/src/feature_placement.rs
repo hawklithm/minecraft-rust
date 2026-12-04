@@ -237,6 +237,10 @@ fn native_worldgen_decoration_seed(seed: i64, block_x: i32, block_z: i32) -> i64
         ^ seed
 }
 
+// Values from 26.3 Mth.sin(PI_F * (i / size)) for ore sphere radii.
+const NETHER_ORE_GOLD_SIN_BITS: [u32; 10] = [0, 1050553834, 1058436619, 1062148675, 1064531981, 1065353216, 1064532478, 1062149620, 1058437921, 1050556894];
+const NETHER_ORE_QUARTZ_SIN_BITS: [u32; 14] = [0, 1046728327, 1054745700, 1059035525, 1061692669, 1063691151, 1064932423, 1065353216, 1064932781, 1063691849, 1061693672, 1059036782, 1054748599, 1046734599];
+
 // `Mth.sin((double)(PI_F * (i / 33.0F)))` values from the pinned 26.3
 // Mth lookup table. OreFeature's size-33 spheres use exactly these inputs.
 const NETHER_GRAVEL_SIN_PI_FRACTION_BITS: [u32; 33] = [
@@ -302,13 +306,57 @@ where
                 let wx = source_origin_x + rng.next_int_bounded(16);
                 let wz = source_origin_z + rng.next_int_bounded(16);
                 let y = 5 + rng.next_int_bounded(37);
-                if biome_at(wx, y, wz)? && nether_gravel_height_preflight(
-                    wx, y, wz, &mut ocean_floor_height_at,
-                )? {
-                    placed += place_nether_gravel_vein(
-                        sections, origin_x, end_x, origin_z, end_z,
-                        &mut rng, wx, y, wz, netherrack, gravel,
-                    );
+                if biome_at(wx, y, wz)? {
+                    if nether_gravel_height_preflight(wx, y, wz, &mut ocean_floor_height_at)? {
+                        placed += place_nether_ore_vein(
+                            sections, origin_x, end_x, origin_z, end_z,
+                            &mut rng, wx, y, wz, netherrack, gravel, 33,
+                        );
+                    } else {
+                        // OreFeature draws its angle and vertical endpoints before the height test.
+                        rng.next_float(); rng.next_int_bounded(3); rng.next_int_bounded(3);
+                    }
+                }
+            }
+        }
+    }
+    Ok(placed)
+}
+
+/// Apply the pinned gold and quartz placed features for either deltas or the other Nether biomes.
+pub fn apply_nether_ores<F, H>(sections: &mut [WorldSection], chunk_x: i32, chunk_z: i32,
+    seed: i64, deltas: bool, mut biome_at: F, mut height_at: H) -> Result<usize, String>
+where F: FnMut(i32, i32, i32) -> Result<bool, String>, H: FnMut(i32, i32) -> Result<i32, String>,
+{
+    let min_x = chunk_x.checked_mul(16).ok_or("Nether chunk x overflows")?;
+    let min_z = chunk_z.checked_mul(16).ok_or("Nether chunk z overflows")?;
+    let max_x = min_x.checked_add(15).ok_or("Nether chunk x bounds overflow")?;
+    let max_z = min_z.checked_add(15).ok_or("Nether chunk z bounds overflow")?;
+    let netherrack = block_id("netherrack").ok_or("missing netherrack")?;
+    let mut placed = 0;
+    for (index, size, attempts, name) in if deltas {
+        [(13, 10, 20, "nether_gold_ore"), (14, 14, 32, "nether_quartz_ore")]
+    } else {
+        [(19, 10, 10, "nether_gold_ore"), (20, 14, 16, "nether_quartz_ore")]
+    } {
+        let ore = block_id(name).ok_or_else(|| format!("missing {name}"))?;
+        for dz in -1..=1 {
+            let source_z = chunk_z.checked_add(dz).and_then(|v| v.checked_mul(16)).ok_or("Nether ore source z overflows")?;
+            for dx in -1..=1 {
+                let source_x = chunk_x.checked_add(dx).and_then(|v| v.checked_mul(16)).ok_or("Nether ore source x overflows")?;
+                let decoration = native_worldgen_decoration_seed(seed, source_x, source_z);
+                let mut rng = NativeWorldgenRandom::new(feature_seed(decoration, index, 7));
+                for _ in 0..attempts {
+                    let x = source_x + rng.next_int_bounded(16);
+                    let z = source_z + rng.next_int_bounded(16);
+                    let y = 10 + rng.next_int_bounded(108);
+                    if !biome_at(x, y, z)? { continue; }
+                    if nether_ore_height_preflight(x, y, z, size, &mut height_at)? {
+                        placed += place_nether_ore_vein(sections, min_x, max_x, min_z, max_z,
+                            &mut rng, x, y, z, netherrack, ore, size);
+                    } else {
+                        rng.next_float(); rng.next_int_bounded(3); rng.next_int_bounded(3);
+                    }
                 }
             }
         }
@@ -325,13 +373,19 @@ fn nether_gravel_height_preflight<F>(
 where
     F: FnMut(i32, i32) -> Result<i32, String>,
 {
-    // OreFeature(place) uses ceil(spread)=5 and ceil(radius bound)=3,
-    // probing x/z in [-8,+8] and comparing against y-2-3.
-    let min_x = wx.checked_sub(8).ok_or_else(|| "ore_gravel height window x underflows".to_string())?;
-    let max_x = wx.checked_add(8).ok_or_else(|| "ore_gravel height window x overflows".to_string())?;
-    let min_z = wz.checked_sub(8).ok_or_else(|| "ore_gravel height window z underflows".to_string())?;
-    let max_z = wz.checked_add(8).ok_or_else(|| "ore_gravel height window z overflows".to_string())?;
-    let min_height = y - 5;
+    nether_ore_height_preflight(wx, y, wz, 33, height_at)
+}
+
+fn nether_ore_height_preflight<F>(wx: i32, y: i32, wz: i32, size: usize, height_at: &mut F) -> Result<bool, String>
+where F: FnMut(i32, i32) -> Result<i32, String>,
+{
+    let radius = ((size as f32 / 16.0 * 2.0 + 1.0) / 2.0).ceil() as i32;
+    let window = (size as f32 / 8.0).ceil() as i32 + radius;
+    let min_x = wx.checked_sub(window).ok_or("ore height window x underflows")?;
+    let max_x = wx.checked_add(window).ok_or("ore height window x overflows")?;
+    let min_z = wz.checked_sub(window).ok_or("ore height window z underflows")?;
+    let max_z = wz.checked_add(window).ok_or("ore height window z overflows")?;
+    let min_height = y - 2 - radius;
     for x in min_x..=max_x {
         for z in min_z..=max_z {
             if min_height <= height_at(x, z)? {
@@ -342,7 +396,7 @@ where
     Ok(false)
 }
 
-fn place_nether_gravel_vein(
+fn place_nether_ore_vein(
     sections: &mut [WorldSection],
     min_x: i32,
     max_x: i32,
@@ -353,11 +407,11 @@ fn place_nether_gravel_vein(
     y: i32,
     wz: i32,
     netherrack: u32,
-    gravel: u32,
+    ore: u32,
+    size: usize,
 ) -> usize {
-    const SIZE: usize = 33;
     let dir = rng.next_float() * std::f32::consts::PI;
-    let spread = SIZE as f32 / 8.0;
+    let spread = size as f32 / 8.0;
     let dir_sin = (dir as f64).sin();
     let dir_cos = (dir as f64).cos();
     let (x0, x1) = (wx as f64 + dir_sin * spread as f64, wx as f64 - dir_sin * spread as f64);
@@ -367,15 +421,21 @@ fn place_nether_gravel_vein(
         (y + rng.next_int_bounded(3) - 2) as f64,
     );
 
-    let mut spheres = Vec::with_capacity(SIZE);
-    for i in 0..SIZE {
-        let t = i as f32 / SIZE as f32;
+    let mut spheres = Vec::with_capacity(size);
+    for i in 0..size {
+        let t = i as f32 / size as f32;
         let td = t as f64;
         let xx = x0 + (x1 - x0) * td;
         let yy = y0 + (y1 - y0) * td;
         let zz = z0 + (z1 - z0) * td;
-        let radius_scale = rng.next_double() * SIZE as f64 / 16.0;
-        let mth_sin = f32::from_bits(NETHER_GRAVEL_SIN_PI_FRACTION_BITS[i]);
+        let radius_scale = rng.next_double() * size as f64 / 16.0;
+        let sine_bits = match size {
+            10 => NETHER_ORE_GOLD_SIN_BITS[i],
+            14 => NETHER_ORE_QUARTZ_SIN_BITS[i],
+            33 => NETHER_GRAVEL_SIN_PI_FRACTION_BITS[i],
+            _ => unreachable!("unsupported native ore size"),
+        };
+        let mth_sin = f32::from_bits(sine_bits);
         let radius = (((mth_sin + 1.0) as f64 * radius_scale) + 1.0) / 2.0;
         spheres.push((xx, yy, zz, radius));
     }
@@ -422,7 +482,7 @@ fn place_nether_gravel_vein(
                     let yi = by as usize;
                     let Some(section) = sections.get_mut(yi / 16) else { continue; };
                     if section.get(lx, yi % 16, lz) == netherrack {
-                        section.set(lx, yi % 16, lz, gravel);
+                        section.set(lx, yi % 16, lz, ore);
                         changed += 1;
                     }
                 }
@@ -996,6 +1056,28 @@ mod tests {
         assert_eq!(biome_checks, 18);
         assert_eq!(nether_chunk_block(&negative_chunk, -1, 1, -11, 19, 18), gravel,
             "Native seed 42 source (-1,1) attempt-1 candidate");
+    }
+
+    #[test]
+    fn nether_gold_and_quartz_use_biome_filtered_halo_and_netherrack_targets() {
+        let netherrack = block_id("netherrack").unwrap();
+        let gold = block_id("nether_gold_ore").unwrap();
+        let quartz = block_id("nether_quartz_ore").unwrap();
+        for deltas in [false, true] {
+            let mut sections = netherrack_nether_sections();
+            let mut checks = 0;
+            let placed = apply_nether_ores(&mut sections, -1, 1, 42, deltas,
+                |_, _, _| { checks += 1; Ok(true) }, |_, _| Ok(128)).unwrap();
+            assert_eq!(checks, 9 * if deltas { 52 } else { 26 });
+            assert!(placed > 0);
+            assert!(sections.iter().flat_map(|s| &s.blocks).any(|id| *id == gold));
+            assert!(sections.iter().flat_map(|s| &s.blocks).any(|id| *id == quartz));
+            assert!(sections.iter().flat_map(|s| &s.blocks).all(|id| [netherrack, gold, quartz].contains(id)));
+            let mut rejected = netherrack_nether_sections();
+            assert_eq!(apply_nether_ores(&mut rejected, -1, 1, 42, deltas,
+                |_, _, _| Ok(false), |_, _| panic!("rejected biome must not query height")).unwrap(), 0);
+            assert!(rejected.iter().flat_map(|s| &s.blocks).all(|id| *id == netherrack));
+        }
     }
 
     #[test]
