@@ -13654,6 +13654,41 @@ impl PlayerInteraction {
             .get(held)
             .map(|item| item.name.clone())
             .unwrap_or_default();
+        if held_item_name == "ender_eye" && world.block(hit.pos).map(block_name_of) == Some("end_portal_frame") {
+            if self.player_key.and_then(|key| world.player_vitals(key))
+                .is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return Vec::new(); }
+            let frame = world.block(hit.pos).unwrap();
+            let Some((_, mut properties)) = crate::state_props::state_values(world.state_at(hit.pos)) else { return Vec::new() };
+            let Some((_, eye)) = properties.iter_mut().find(|(name, _)| *name == "eye") else { return Vec::new() };
+            if *eye == "true" { return Vec::new(); }
+            *eye = "true";
+            if !world.set_block_with_props(hit.pos, frame, &properties) { return Vec::new(); }
+            if !self.creative { if let Some(key) = self.player_key { world.consume_hand_item(key, hit.hand); } }
+            let event = crate::game_packets_extra::encode_level_event(1503, hit.pos, 0, false);
+            world.broadcast_entity(crate::game_packets_data::CB_LEVEL_EVENT, event,
+                (hit.pos.0 as f64, hit.pos.1 as f64, hit.pos.2 as f64), 64.0);
+            let Some(center) = crate::portals::find_end_portal_center(world, hit.pos) else { return Vec::new() };
+            let mut interior = Vec::with_capacity(9);
+            for dx in -1..=1 { for dz in -1..=1 {
+                let pos = (center.0 + dx, center.1, center.2 + dz);
+                if world.block(pos).is_none() || world.loot_block_entity_components(pos).map_or(true, |entity| entity.is_some()) {
+                    return Vec::new();
+                }
+                interior.push(pos);
+            } }
+            let Some(portal) = crate::worldgen::block_id("end_portal") else { return Vec::new() };
+            let mut effects = Vec::new();
+            for pos in interior {
+                if world.block(pos) != Some(crate::worldgen::AIR) {
+                    // Portal completion is environmental destruction, not player mining.
+                    effects.extend(PlayerInteraction::new().destroy_block(world, pos));
+                }
+                if world.set_block(pos, portal) { effects.push(Effect::BlockUpdate { pos, block_id: portal }); }
+            }
+            let event = crate::game_packets_extra::encode_level_event(1038, center, 0, true);
+            world.broadcast(crate::game_packets_data::CB_LEVEL_EVENT, event);
+            return effects;
+        }
         if matches!(held_item_name, "flint_and_steel" | "fire_charge")
             && world.block(hit.pos).map(block_name_of) == Some("tnt") {
             if self.player_key.and_then(|key| world.player_vitals(key)).is_some_and(|v|
@@ -13738,6 +13773,12 @@ impl PlayerInteraction {
                     props.push(("facing", facing));
                 }
             }
+        } else if block_name == "end_portal_frame" {
+            let yaw = self.player_key.and_then(|key| world.player_rot.get(&key))
+                .map(|rotation| rotation.0).filter(|value| value.is_finite()).unwrap_or(0.0);
+            let facing = ["north", "east", "south", "west"]
+                [((yaw / 90.0 + 0.5).floor() as i32).rem_euclid(4) as usize];
+            props = vec![("eye", "false"), ("facing", facing)];
         } else {
             props = placement_props(block_name, hit.direction);
         }
@@ -15281,6 +15322,113 @@ mod tests {
         let Some(Tag::Compound(properties)) = state.get(&"Properties".encode_utf16().collect::<Vec<u16>>()) else { panic!("state properties") };
         assert!(matches!(properties.get(&"honey_level".encode_utf16().collect::<Vec<u16>>()),
             Some(Tag::String(value)) if String::from_utf16(value).unwrap() == "4"));
+    }
+
+    #[test]
+    fn end_portal_frame_placement_faces_opposite_player_direction() {
+        let mut world = BlockWorld::new(42);
+        let key = 618;
+        world.set_player_pos(key, (8.5, 100.0, 7.5));
+        world.join_vitals(key);
+        let frame_item = crate::items::item_registry().id_of("end_portal_frame").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(frame_item, 4));
+        let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(key);
+        for (i, (yaw, facing)) in [(0.0,"north"),(90.0,"east"),(180.0,"south"),(270.0,"west")].into_iter().enumerate() {
+            let x = 7 + i as i32;
+            world.set_player_rot(key, yaw, 0.0);
+            world.set_block((x,99,8), crate::worldgen::STONE);
+            world.set_block((x,100,8), crate::worldgen::AIR);
+            interaction.handle_use_item_on(&mut world, BlockHit { hand: 0, pos: (x,99,8), direction: DIR_UP,
+                click: (0.5,1.0,0.5), inside: false, world_border_hit: false, sequence: i as u32 });
+            assert_eq!(crate::state_props::state_value(world.state_at((x,100,8)), "facing"), Some(facing));
+            assert_eq!(crate::state_props::state_value(world.state_at((x,100,8)), "eye"), Some("false"));
+        }
+        assert!(world.inventories[&key].held().is_empty());
+    }
+
+    #[test]
+    fn ender_eye_fills_correctly_oriented_frames_and_activates_end_portal() {
+        let root = std::env::temp_dir().join(format!("re_minecraft_end_portal_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let key = 619;
+        let center = (8, 100, 8);
+        let last = (8, 100, 6);
+        let frame = crate::worldgen::block_id("end_portal_frame").unwrap();
+        let portal = crate::worldgen::block_id("end_portal").unwrap();
+        {
+            let mut world = BlockWorld::with_storage(42, &root);
+            world.get_or_generate(0, 0);
+            for n in -1..=1 {
+                for (x, z, facing) in [(8+n,6,"south"),(8+n,10,"north"),(6,8+n,"east"),(10,8+n,"west")] {
+                    let pos = (x, 100, z);
+                    let eye = if pos == last { "false" } else { "true" };
+                    assert!(world.set_block_with_props(pos, frame, &[("eye", eye), ("facing", facing)]));
+                }
+            }
+            for x in 7..=9 { for z in 7..=9 { world.set_block((x, 100, z), crate::worldgen::AIR); } }
+            world.set_player_pos(key, (8.5, 100.0, 5.0));
+            world.join_vitals(key);
+            let eye = crate::items::item_registry().id_of("ender_eye").unwrap() as u32;
+            world.join_inventory(key).set_slot(crate::inventory::SLOT_OFFHAND, crate::inventory::Stack::of(eye, 2));
+            world.register_broadcast_listener(key);
+            world.take_prop_broadcast();
+            let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(key);
+            let hit = BlockHit { hand: 1, pos: last, direction: DIR_UP, click: (0.5,1.0,0.5),
+                inside: false, world_border_hit: false, sequence: 1 };
+            let effects = interaction.handle_use_item_on(&mut world, hit);
+            assert_eq!(world.inventories[&key].slot(crate::inventory::SLOT_OFFHAND).count, 1);
+            assert_eq!(crate::state_props::state_value(world.state_at(last), "eye"), Some("true"));
+            assert_eq!(crate::state_props::state_value(world.state_at(last), "facing"), Some("south"));
+            assert_eq!(effects.iter().filter(|e| matches!(e, Effect::BlockUpdate { block_id, .. } if *block_id == portal)).count(), 9);
+            assert!(world.take_prop_broadcast().iter().any(|(pos, state)|
+                *pos == last && crate::state_props::state_value(*state, "eye") == Some("true")));
+            let events = world.take_broadcast(key);
+            assert!(events.iter().any(|(id, payload)| *id == crate::game_packets_data::CB_LEVEL_EVENT
+                && payload == &crate::game_packets_extra::encode_level_event(1503, last, 0, false)));
+            assert!(events.iter().any(|(id, payload)| *id == crate::game_packets_data::CB_LEVEL_EVENT
+                && payload == &crate::game_packets_extra::encode_level_event(1038, center, 0, true)));
+            for x in 7..=9 { for z in 7..=9 { assert_eq!(world.block((x,100,z)), Some(portal)); } }
+            assert!(interaction.handle_use_item_on(&mut world, hit).is_empty());
+            assert_eq!(world.inventories[&key].slot(crate::inventory::SLOT_OFFHAND).count, 1);
+            world.save_world().unwrap();
+        }
+        {
+            let mut world = BlockWorld::with_storage(42, &root);
+            world.get_or_generate(0, 0);
+            assert_eq!(crate::state_props::state_value(world.state_at(last), "eye"), Some("true"));
+            for x in 7..=9 { for z in 7..=9 { assert_eq!(world.block((x,center.1,z)), Some(portal)); } }
+        }
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(dir, temp); assert!(dir.starts_with(&temp));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn end_portal_completion_preserves_unhandled_interior_block_entities() {
+        let mut world = BlockWorld::new(42);
+        let key = 620;
+        let last = (8,100,6);
+        let frame = crate::worldgen::block_id("end_portal_frame").unwrap();
+        for n in -1..=1 {
+            for (x, z, facing) in [(8+n,6,"south"),(8+n,10,"north"),(6,8+n,"east"),(10,8+n,"west")] {
+                world.set_block_with_props((x,100,z), frame,
+                    &[("eye", if (x,100,z)==last {"false"} else {"true"}),("facing",facing)]);
+            }
+        }
+        let chest = crate::worldgen::block_id("chest").unwrap();
+        world.set_block((8,100,8), chest);
+        world.set_player_pos(key, (8.5,100.0,5.0));
+        world.join_vitals(key);
+        let eye = crate::items::item_registry().id_of("ender_eye").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(eye, 1));
+        let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(key);
+        interaction.handle_use_item_on(&mut world, BlockHit { hand: 0, pos: last, direction: DIR_UP,
+            click: (0.5,1.0,0.5), inside: false, world_border_hit: false, sequence: 1 });
+        assert_eq!(world.block((8,100,8)), Some(chest));
+        assert!(world.inventories[&key].held().is_empty());
+        assert_eq!(crate::state_props::state_value(world.state_at(last), "eye"), Some("true"));
+        assert_ne!(world.block((7,100,7)), crate::worldgen::block_id("end_portal"));
     }
 
     #[test]

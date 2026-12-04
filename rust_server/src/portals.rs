@@ -290,6 +290,37 @@ pub fn create_portal_blocks(world: &mut BlockWorld, shape: &PortalShape) -> Vec<
     placed
 }
 
+/// Locate a complete 12-frame End portal around the newly filled frame.
+pub fn find_end_portal_center(world: &BlockWorld, frame_pos: Pos) -> Option<Pos> {
+    let frame = crate::worldgen::block_id("end_portal_frame")?;
+    for dx in -2i32..=2 {
+        for dz in -2i32..=2 {
+            let Some(x) = frame_pos.0.checked_add(dx) else { continue };
+            let Some(z) = frame_pos.2.checked_add(dz) else { continue };
+            let mut valid = true;
+            for n in -1i32..=1 {
+                for (ox, oz, facing) in [(n, -2, "south"), (n, 2, "north"),
+                    (-2, n, "east"), (2, n, "west")] {
+                    let (Some(px), Some(pz)) = (x.checked_add(ox), z.checked_add(oz)) else { valid = false; break };
+                    let pos = (px, frame_pos.1, pz);
+                    let state = world.state_at(pos);
+                    if world.block(pos) != Some(frame)
+                        || crate::state_props::state_value(state, "eye") != Some("true")
+                        || crate::state_props::state_value(state, "facing") != Some(facing) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid { break; }
+            }
+            if valid && (frame_pos.0 - x).abs() <= 2 && (frame_pos.2 - z).abs() <= 2 {
+                return Some((x, frame_pos.1, z));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +364,22 @@ mod tests {
 
     fn frame_world(axis: Axis) -> BlockWorld {
         frame_world_with(axis, "obsidian")
+    }
+
+    #[test]
+    fn end_portal_requires_all_eyes_and_inward_facing_frames() {
+        let mut world = BlockWorld::new(42);
+        let frame = crate::worldgen::block_id("end_portal_frame").unwrap();
+        for n in -1..=1 {
+            for (x, z, facing) in [(8+n,6,"south"),(8+n,10,"north"),(6,8+n,"east"),(10,8+n,"west")] {
+                assert!(world.set_block_with_props((x,100,z), frame, &[("eye","true"),("facing",facing)]));
+            }
+        }
+        assert_eq!(find_end_portal_center(&world, (8,100,6)), Some((8,100,8)));
+        world.set_block_with_props((6,100,8), frame, &[("eye","true"),("facing","west")]);
+        assert_eq!(find_end_portal_center(&world, (8,100,6)), None);
+        world.set_block_with_props((6,100,8), frame, &[("eye","false"),("facing","east")]);
+        assert_eq!(find_end_portal_center(&world, (8,100,6)), None);
     }
 
     #[test]
