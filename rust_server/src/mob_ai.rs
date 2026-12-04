@@ -579,12 +579,21 @@ impl MobAi {
                             if brain.fuse >= CREEPER_MAX_SWELL {
                                 let radius = CREEPER_EXPLOSION_RADIUS;
                                 let old_updates = outcome.block_updates.len();
-                                let player_knockback = explode_with_random(world, old_pos, radius, Some(id), &mut outcome, || self.next_float());
+                                let impulses = explode_with_random(world, old_pos, radius, Some(id), &mut outcome, || self.next_float());
+                                for (target, pos, impulse) in impulses.mobs {
+                                    let brain = self.brains.entry(target).or_insert_with(|| MobBrain::new(pos));
+                                    brain.kb_x += impulse.0;
+                                    brain.vel_y += impulse.1;
+                                    brain.kb_z += impulse.2;
+                                    let velocity = (brain.kb_x, brain.vel_y, brain.kb_z);
+                                    world.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_MOTION,
+                                        crate::damage::encode_set_entity_motion(target as i32, velocity), pos, 160.0);
+                                }
                                 let interacts_with_blocks = !matches!(world.game_rules.get("minecraft:mob_griefing"),
                                     Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false))));
                                 let info = ExplosionInfo { id, pos: old_pos, radius, powered: false,
                                     block_count: (outcome.block_updates.len() - old_updates) as i32,
-                                    player_knockback, interacts_with_blocks };
+                                    player_knockback: impulses.players, interacts_with_blocks };
                                 world.mobs.remove(&id);
                                 self.brains.remove(&id);
                                 outcome.removed.push(id);
@@ -936,7 +945,7 @@ fn is_blocking(world: &BlockWorld, pos: Pos) -> bool {
 }
 
 /// Creeper blast with resistance-aware rays and modeled block loot. Entity
-/// collision shapes, knockback and special block callbacks remain incomplete.
+/// collision shapes, entity resistances and special block callbacks remain incomplete.
 pub fn explode(
     world: &mut BlockWorld,
     center: (f64, f64, f64),
@@ -947,6 +956,20 @@ pub fn explode(
     let _ = explode_with_random(world, center, radius, None, outcome, || random.next_float());
 }
 
+#[derive(Default)]
+struct BlastImpulses {
+    players: Vec<(u64, (f64, f64, f64))>,
+    mobs: Vec<(u32, (f64, f64, f64), (f64, f64, f64))>,
+}
+
+fn blast_impulse(center: (f64, f64, f64), eye: (f64, f64, f64), distance: f64,
+    radius: f64, exposure: f64) -> (f64, f64, f64) {
+    let direction = (eye.0 - center.0, eye.1 - center.1, eye.2 - center.2);
+    let length = (direction.0 * direction.0 + direction.1 * direction.1 + direction.2 * direction.2).sqrt();
+    let scale = if length > 1e-9 { (1.0 - distance / radius) * exposure / length } else { 0.0 };
+    (direction.0 * scale, direction.1 * scale, direction.2 * scale)
+}
+
 fn explode_with_random(
     world: &mut BlockWorld,
     center: (f64, f64, f64),
@@ -954,9 +977,9 @@ fn explode_with_random(
     source_id: Option<u32>,
     outcome: &mut AiOutcome,
     mut next_float: impl FnMut() -> f32,
-) -> Vec<(u64, (f64, f64, f64))> {
+) -> BlastImpulses {
     let r = radius * EXPLOSION_SEARCH_SCALE;
-    if r <= 0.0 { return Vec::new(); }
+    if r <= 0.0 { return BlastImpulses::default(); }
     // Measure exposure before modifying the terrain, so a wall can shield a
     // player even when the blast subsequently destroys that wall.
     let victims: Vec<_> = world.players.iter().filter_map(|(&key, &pos)| {
@@ -971,18 +994,15 @@ fn explode_with_random(
             else { crate::damage::DamageEntityKind::None },
         ..crate::damage::DamageSource::of_type(if source_id.is_some() { "player_explosion" } else { "explosion" })
     };
-    let mut player_knockback = Vec::new();
+    let mut impulses = BlastImpulses::default();
     for (key, pos, distance) in victims {
         let exposure = blast_exposure(world, center, crate::block_interaction::player_aabb(pos));
         world.hurt_player(key, explosion_damage(radius, distance, exposure) as f32, &source);
         let vitals = world.player_vitals(key).unwrap_or_default();
         if vitals.game_mode != crate::vitals::GameMode::Spectator
             && !(vitals.game_mode == crate::vitals::GameMode::Creative && vitals.abilities().flying) {
-            let direction = (pos.0 - center.0, pos.1 + 1.62 - center.1, pos.2 - center.2);
-            let length = (direction.0 * direction.0 + direction.1 * direction.1 + direction.2 * direction.2).sqrt();
-            let power = (1.0 - distance / r as f64) * exposure;
-            let scale = if length > 1e-9 { power / length } else { 0.0 };
-            player_knockback.push((key, (direction.0 * scale, direction.1 * scale, direction.2 * scale)));
+            impulses.players.push((key, blast_impulse(center, (pos.0, pos.1 + 1.62, pos.2),
+                distance, r as f64, exposure)));
         }
     }
     let mobs: Vec<_> = world.mobs.values().filter_map(|mob| {
@@ -991,7 +1011,12 @@ fn explode_with_random(
             .then_some((mob.id, mob.pos(), mob.entity_type, distance))
     }).collect();
     for (id, pos, entity_type, distance) in mobs {
-        let exposure = blast_exposure(world, center, crate::block_interaction::mob_aabb(pos, entity_type));
+        let bounds = crate::block_interaction::mob_aabb(pos, entity_type);
+        let exposure = blast_exposure(world, center, bounds);
+        // Eye height varies by entity and pose. Until that runtime is wired,
+        // use the living entity's usual 85% body-height estimate.
+        let eye = (pos.0, pos.1 + (bounds.max_y - bounds.min_y) * 0.85, pos.2);
+        impulses.mobs.push((id, pos, blast_impulse(center, eye, distance, r as f64, exposure)));
         if let Some(hit) = world.hurt_mob(id, explosion_damage(radius, distance, exposure) as f32, &source) {
             world.broadcast_entity(crate::game_packets_data::CB_DAMAGE_EVENT,
                 crate::damage::encode_damage_event(id as i32, &source, source.position), hit.pos, 160.0);
@@ -1011,7 +1036,7 @@ fn explode_with_random(
         }
     }
     if matches!(world.game_rules.get("minecraft:mob_griefing"),
-        Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return player_knockback; }
+        Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return impulses; }
     // ServerExplosion.calculateExplodedPositions traces the surface of a
     // 16-cube, draining power at each 0.3-block step. Compute the complete
     // set before mutating the world: one ray must not expose a later ray.
@@ -1048,7 +1073,7 @@ fn explode_with_random(
             outcome.block_updates.push((pos, AIR));
         }
     }
-    player_knockback
+    impulses
 }
 
 // Approximate native bounding-box sampling with block occupancy. Collision
@@ -1504,6 +1529,43 @@ mod tests {
         let count = w.pending_item_spawns.len();
         w.tick_ai();
         assert_eq!(w.pending_item_spawns.len(), count, "death cannot drop twice");
+    }
+
+    #[test]
+    fn live_creeper_blast_moves_surviving_mob_on_server_and_broadcasts_velocity() {
+        let mut w = flat_world();
+        w.register_broadcast_listener(1);
+        w.apply_game_rule("mob_griefing", Some("false")).unwrap();
+        add_mob(&mut w, 2003, "creeper", 9.0, 62.0, 8.0);
+        add_mob(&mut w, 2004, "cow", 13.5, 62.0, 8.0);
+        let mut brain = MobBrain::new((9.0, 62.0, 8.0));
+        brain.fuse = CREEPER_MAX_SWELL - 1;
+        w.mob_ai.brains.insert(2003, brain);
+        w.tick_ai();
+        assert!(!w.is_mob_dying(2004));
+        assert!(w.mob_vitals[&2004].health < 10.0);
+        assert!(w.mobs[&2004].x > 13.5, "world AI integrates outward impulse");
+        assert!(w.mob_ai.brains[&2004].kb_x > 0.0, "impulse persists and decays on later ticks");
+        assert!(w.broadcast_log.iter().any(|event| {
+            let mut offset = 0;
+            event.packet_id == crate::game_packets_data::CB_SET_ENTITY_MOTION
+                && crate::protocol::read_varint(&event.payload, &mut offset) == 2004
+        }), "the client is informed of the mob velocity");
+    }
+
+    #[test]
+    fn wall_blocks_mob_blast_impulse_before_any_block_mutation() {
+        let mut w = flat_world();
+        w.apply_game_rule("mob_griefing", Some("false")).unwrap();
+        let center = (7.0, 63.0, 8.0);
+        for y in 61..=65 { for z in 6..=10 {
+            w.set_block_raw((9, y, z), crate::worldgen::STONE);
+        } }
+        add_mob(&mut w, 2004, "cow", 11.0, 62.0, 8.0);
+        let impulses = explode_with_random(&mut w, center, 3.0, None, &mut AiOutcome::default(), || 0.5);
+        let impulse = impulses.mobs.iter().find(|(id, _, _)| *id == 2004).unwrap().2;
+        assert_eq!(impulse, (0.0, 0.0, 0.0));
+        assert_eq!(w.mob_vitals[&2004].health, 9.0);
     }
 
     #[test]
