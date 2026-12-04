@@ -427,6 +427,15 @@ struct ChatReader<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
+
+/// Decode the local death-screen message carried by player_combat_kill.
+pub(crate) fn decode_player_combat_kill(payload: &[u8]) -> Option<(i32, String)> {
+    let mut reader = ChatReader::new(payload);
+    let player_id = reader.varint()? as i32;
+    let message = reader.component()?;
+    (reader.offset == payload.len()).then_some((player_id, message))
+}
+
 impl<'a> ChatReader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
@@ -444,6 +453,7 @@ impl<'a> ChatReader<'a> {
         let mut value = 0u32;
         for shift in (0..35).step_by(7) {
             let b = self.byte()?;
+            if shift == 28 && b & 0xf0 != 0 { return None; }
             value |= ((b & 127) as u32).checked_shl(shift)?;
             if b & 128 == 0 {
                 return Some(value);
@@ -753,6 +763,20 @@ fn write_string(out: &mut Vec<u8>, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combat_kill_component_decodes_modified_utf_and_rejects_bad_frames() {
+        // Entity 300 and a Java modified-UTF component containing NUL and 🌍.
+        let packet = [0xac, 0x02, 8, 0, 8, 0xc0, 0x80, 0xed, 0xa0, 0xbc, 0xed, 0xbc, 0x8d];
+        assert_eq!(decode_player_combat_kill(&packet), Some((300, "\0🌍".to_string())));
+        for end in 0..packet.len() {
+            assert_eq!(decode_player_combat_kill(&packet[..end]), None, "prefix {end}");
+        }
+        let mut trailing = packet.to_vec();
+        trailing.push(0);
+        assert_eq!(decode_player_combat_kill(&trailing), None);
+        assert_eq!(decode_player_combat_kill(&[0x80, 0x80, 0x80, 0x80, 0x10, 8, 0, 0]), None);
+    }
 
     fn read_varint(bytes: &[u8], offset: &mut usize) -> u32 {
         crate::protocol::read_varint(bytes, offset)

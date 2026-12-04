@@ -267,19 +267,29 @@ mod statistics_state_tests {
     #[test]
     fn death_state_tracks_context_and_clears_on_respawn() {
         let mut state = NetState::default();
+        state.begin_connection_generation(7);
+        state.local_player_entity_id = Some(42);
         assert!(!state.is_dead());
-        state.mark_dead("YOU DIED");
+        state.mark_dead("");
         assert!(state.is_dead());
-        assert_eq!(state.death_message(), "YOU DIED");
-        // A later system chat refines the context.
-        state.update_death_message("Steve was slain");
-        assert_eq!(state.death_message(), "Steve was slain");
+        let packet = [42, 8, 0, 5, b's', b'l', b'a', b'i', b'n'];
+        state.apply_combat_kill_packet(6, &packet);
+        assert_eq!(state.death_message(), "");
+        state.apply_combat_kill_packet(7, &packet);
+        assert_eq!(state.death_message(), "slain");
+        state.mark_dead("");
+        assert_eq!(state.death_message(), "slain");
+        state.apply_combat_kill_packet(7, &[41, 8, 0, 0]);
+        assert_eq!(state.death_message(), "slain");
+        state.apply_combat_kill_packet(7, &[42, 8, 0, 0, 0]);
+        assert_eq!(state.death_message(), "slain");
+        state.apply_combat_kill_packet(7, &[42, 8, 0, 0]);
+        assert_eq!(state.death_message(), "");
         // Respawn clears the death state.
         state.clear_death();
         assert!(!state.is_dead());
         assert_eq!(state.death_message(), "");
         // A stale generation cannot resurrect a cleared death state.
-        state.begin_connection_generation(7);
         state.mark_dead("YOU DIED");
         state.clear_connection_generation(7);
         assert!(!state.is_dead(), "disconnect clears the death state");
@@ -624,8 +634,7 @@ impl NetState {
         self.cooldown_ticks.remove(group);
     }
 
-    /// Mark the local player dead and record the death context. The first
-    /// message wins; later chat updates refine the displayed text.
+    /// Mark the local player dead, retaining any already received kill message.
     pub fn mark_dead(&mut self, message: &str) {
         self.dead = true;
         if self.death_message.is_empty() {
@@ -647,10 +656,12 @@ impl NetState {
         &self.death_message
     }
 
-    /// Refine the displayed death context from a later system chat message.
-    pub fn update_death_message(&mut self, message: &str) {
-        if self.dead && !message.is_empty() {
-            self.death_message = message.to_owned();
+    fn apply_combat_kill_packet(&mut self, generation: u64, payload: &[u8]) {
+        if self.connection_generation != Some(generation) { return; }
+        let Some((player, message)) = crate::chat::decode_player_combat_kill(payload) else { return };
+        if self.local_player_entity_id == Some(player) {
+            self.dead = true;
+            self.death_message = message;
         }
     }
 
@@ -2041,11 +2052,14 @@ fn spawn_net_thread_inner(
                                     if payload[4] == 3 {
                                         if let Ok(mut net) = net.lock() {
                                             if net.local_player_entity_id == Some(entity_id) {
-                                                net.mark_dead("YOU DIED");
+                                                net.mark_dead("");
                                             }
                                         }
                                     }
                                 }
+                            }
+                            CB_PLAYER_COMBAT_KILL => {
+                                net.lock().unwrap().apply_combat_kill_packet(generation, &payload);
                             }
                             CB_RESPAWN => {
                                 let flags = player_mode.lock().ok()
@@ -2058,14 +2072,7 @@ fn spawn_net_thread_inner(
                                 }
                             }
                             CB_COMMAND_SUGGESTIONS | CB_DELETE_CHAT | CB_DISGUISED_CHAT | CB_PLAYER_CHAT | CB_SYSTEM_CHAT => {
-                                let received = chat.lock().unwrap().receive(id, &payload);
-                                if id == CB_SYSTEM_CHAT && received {
-                                    if let Some(text) = chat.lock().unwrap().entries().back().map(|m| m.text.clone()) {
-                                        if let Ok(mut net) = net.lock() {
-                                            net.update_death_message(&text);
-                                        }
-                                    }
-                                }
+                                chat.lock().unwrap().receive(id, &payload);
                             }
                             // CB 9 block_update: mutate the decoded chunk and
                             // request a full remesh (S1 digging / S2 fluids /
