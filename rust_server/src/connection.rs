@@ -10401,19 +10401,39 @@ fn resolve_command_players(world: &crate::block_interaction::BlockWorld, source:
     let online = world.player_names.iter()
         .filter(|(key, _)| world.inventories.contains_key(key))
         .map(|(&key, name)| (key, name.clone())).collect::<Vec<_>>();
-    let targets = match target {
-        "@s" => source_key.into_iter().collect::<Vec<_>>(),
-        "@a" => online.iter().map(|(key, _)| *key).collect(),
-        "@p" => source_key.and_then(|key| world.players.get(&key).copied()).and_then(|origin| {
-            online.iter().filter_map(|(key, _)| world.players.get(key).map(|pos| {
-                let d = (pos.0 - origin.0).powi(2) + (pos.1 - origin.1).powi(2) + (pos.2 - origin.2).powi(2);
-                (*key, d)
-            })).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(key, _)| key)
-        }).into_iter().collect(),
-        name if !name.starts_with('@') => online.iter().filter_map(|(key, player)|
-            player.eq_ignore_ascii_case(name).then_some(*key)).collect(),
-        _ => return Err("Unsupported player selector".into()),
-    };
+    // `EntitySelectorParser`: `@s` is the executing entity and ignores every
+    // other match, so it is resolved directly.
+    let selector = crate::selectors::Selector::parse(target)?;
+    if selector.kind == crate::selectors::SelectorKind::SelfEntity && selector.name.is_none() {
+        return source_key.map(|key| vec![key]).ok_or_else(|| "No matching player".into());
+    }
+    let origin = source_key.and_then(|key| world.players.get(&key).copied())
+        .unwrap_or((0.0, 64.0, 0.0));
+    let candidates: Vec<crate::selectors::SelectorCandidate> = online.iter()
+        .map(|(key, name)| crate::selectors::SelectorCandidate {
+            key: *key,
+            name: name.clone(),
+            gamemode: world.player_vitals(*key).map(|vitals| match vitals.game_mode {
+                crate::vitals::GameMode::Survival => crate::selectors::GamemodeFilter::Survival,
+                crate::vitals::GameMode::Creative => crate::selectors::GamemodeFilter::Creative,
+                crate::vitals::GameMode::Adventure => crate::selectors::GamemodeFilter::Adventure,
+                crate::vitals::GameMode::Spectator => crate::selectors::GamemodeFilter::Spectator,
+            }),
+            position: world.players.get(key).copied().unwrap_or((0.0, 64.0, 0.0)),
+            rotation: world.player_rot.get(key).map(|(yaw, pitch)| {
+                (f64::from(*yaw), f64::from(*pitch))
+            }).unwrap_or((0.0, 0.0)),
+            entity_type: "minecraft:player".into(),
+            tags: Vec::new(),
+            // `EntitySelectorOptions.team` reads `Team.getName` through the
+            // scoreboard; `level` reads the experience level.
+            team: world.player_names.get(key)
+                .and_then(|name| world.scoreboard.team_of(name))
+                .map(str::to_string),
+            level: world.player_vitals(*key).map_or(0, |vitals| vitals.xp_level),
+        })
+        .collect();
+    let targets = crate::selectors::resolve(&selector, &candidates, origin);
     if targets.is_empty() { Err("No matching player".into()) } else { Ok(targets) }
 
 }
@@ -10489,6 +10509,53 @@ mod dispatch_player_command_tests {
                 .as_deref(), Some("You do not have permission to use this command"));
         }
         assert!(run_command(&state, "getstate").starts_with("Usage:"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_selectors_filter_sort_and_limit_online_players() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            for (key, name, uuid, x) in [
+                (1, "Gamemaster", [0x11; 16], 0.0),
+                (2, "Alice", [0x22; 16], 10.0),
+                (3, "Bob", [0x33; 16], 3.0),
+            ] {
+                world.register_player_name(key, name);
+                world.player_uuids.insert(key, uuid);
+                world.set_player_pos(key, (x, 64.0, 0.0));
+                world.join_inventory(key);
+                world.join_vitals(key);
+                world.register_broadcast_listener(key);
+            }
+        }
+        let source = CommandSource::Player { uuid: [0x11; 16], name: "Gamemaster" };
+        // `@a` reaches every online player.
+        assert!(dispatch_command(&state, source, "gamemode creative @a")
+            .unwrap().contains("3 player"), "the selector matches all players");
+        // `distance` and `limit` narrow the set from the executor's position.
+        assert!(dispatch_command(&state, source, "gamemode survival @a[distance=..5]")
+            .unwrap().contains("2 player"), "Bob at 3 blocks and the source at 0 match");
+        let nearest = dispatch_command(&state, source, "gamemode spectator @a[limit=1,sort=nearest]").unwrap();
+        assert!(nearest.contains("1 player"), "the nearest single player, got {nearest:?}");
+        // `name` matches a single player.
+        assert!(dispatch_command(&state, source, "gamemode adventure @a[name=Alice]")
+            .unwrap().contains("1 player"));
+        // `gamemode` filters the current mode.
+        {
+            let mut world = state.world.lock().unwrap();
+            world.legacy_overworld_mut()
+                .set_player_game_mode(2, crate::vitals::GameMode::Creative);
+        }
+        assert!(dispatch_command(&state, source, "gamemode survival @a[gamemode=creative]")
+            .unwrap().contains("1 player"), "only Alice is still creative");
+        // An unknown option is rejected rather than silently ignored.
+        let rejected = dispatch_command(&state, source, "gamemode creative @a[bogus=1]").unwrap();
+        assert!(rejected.contains("unknown selector option"), "got {rejected:?}");
+        // A selector matching nobody reports the native failure.
+        let empty = dispatch_command(&state, source, "gamemode creative @a[name=Nobody]").unwrap();
+        assert!(empty.contains("No matching player"), "got {empty:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -58,6 +58,7 @@ mod beacon;
 mod resource_pack;
 mod dimension_travel;
 mod maps;
+mod selectors;
 mod recipes;
 mod recipe_types_data;
 mod tags;
