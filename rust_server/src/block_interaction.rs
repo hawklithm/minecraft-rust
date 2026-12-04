@@ -966,12 +966,15 @@ struct PendingUuidPlayerSave {
     recipe_unlock_advancement_progress: std::collections::BTreeMap<String, i64>,
 }
 
-/// One successfully resolved `LivingEntity.randomTeleport` produced while the
+/// One successfully resolved player teleport produced while the
 /// world lock is held. The owning connection drains this in order and performs
 /// socket I/O only after releasing the world lock.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerTeleportIntent {
     pub target: (f64, f64, f64),
+    /// Command teleports clear vertical velocity and retain horizontal
+    /// components only for relative coordinates; random teleports use None.
+    pub command_relative_velocity: Option<(bool, bool)>,
     pub side_effect_packets: Vec<(u32, Vec<u8>)>,
 }
 
@@ -2671,10 +2674,29 @@ impl BlockWorld {
         }
     }
 
-    /// Consume only intents produced by a successful random teleport. This is
+    /// Consume resolved player teleport intents. This is
     /// called while holding `ServerState.world`, before any connection awaits.
     pub fn take_player_teleport_intents(&mut self, key: u64) -> Vec<PlayerTeleportIntent> {
         self.player_teleport_intents.remove(&key).unwrap_or_default()
+    }
+
+    pub(crate) fn queue_command_teleport(&mut self, key: u64, target: (f64, f64, f64), relative_x: bool, relative_z: bool) -> bool {
+        let Some(&entity_id) = self.player_entity_ids.get(&key) else { return false };
+        if !self.players.contains_key(&key) { return false; }
+        if let Some(cart) = self.cart_ridden_by(key) { self.dismount_minecart(cart, key); }
+        self.players.insert(key, target);
+        self.player_on_ground.insert(key, true);
+        self.player_fall_distance.insert(key, 0.0);
+        self.player_known_movement.remove(&key);
+        let (yaw, pitch) = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
+        let viewers: Vec<_> = self.entity_seen_by.get(&entity_id).into_iter().flatten()
+            .copied().filter(|viewer| *viewer != key && self.player_entity_broadcast_to(entity_id, *viewer)).collect();
+        let packet = crate::game_packets_extra::encode_entity_position_sync(entity_id, target, yaw, pitch, true);
+        for viewer in viewers { self.send_to(viewer, crate::game_packets_data::CB_ENTITY_POSITION_SYNC, packet.clone()); }
+        self.player_teleport_intents.entry(key).or_default().push(PlayerTeleportIntent {
+            target, command_relative_velocity: Some((relative_x, relative_z)), side_effect_packets: Vec::new(),
+        });
+        true
     }
 
     /// Entity-owned transient randomness/queued packets end with the entity.
@@ -2731,7 +2753,7 @@ impl BlockWorld {
             self.player_teleport_intents
                 .entry(key)
                 .or_default()
-                .push(PlayerTeleportIntent { target, side_effect_packets });
+                .push(PlayerTeleportIntent { target, command_relative_velocity: None, side_effect_packets });
             break;
         }
         self.player_teleport_rng.insert(key, rng);

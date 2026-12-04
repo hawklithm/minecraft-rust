@@ -528,6 +528,76 @@ mod tests {
     }
 
     #[test]
+    fn local_teleport_command_updates_client_and_saved_position() {
+        use md5::Digest;
+        let world = TestWorld::new();
+        let mut settings = config(&world);
+        settings.world_preset = rust_server::WorldPreset::Flat;
+        settings.allow_commands = true;
+        let mut server = IntegratedServerController::start(settings.clone()).unwrap();
+        wait_ready(&mut server);
+        let stream = server.take_host_stream().expect("host socket");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let destination = runtime.block_on(async {
+            let (initial, live) = crate::client::LiveClient::connect_local(stream, "TeleportOwner").await;
+            assert!(initial.finish_configuration);
+            let mut live = live.expect("host joined");
+            let start = if let Some(pos) = initial.player_position { pos.pos } else {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        for event in live.poll_game_events(Duration::from_millis(100)).await {
+                            if let crate::client::GameEvent::PlayerPosition(pos) = event { return pos.pos; }
+                        }
+                    }
+                }).await.expect("initial position")
+            };
+            let expected = (start.0 + 2.0, start.1, start.2 + 1.0);
+            let (id, payload) = crate::chat::encode_submission("/tp ~2 ~ ~1", 0, 0).unwrap();
+            live.send_game_packet(id, &payload).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::PlayerPosition(pos) = event {
+                            if pos.pos == expected { return; }
+                        }
+                    }
+                }
+            }).await.expect("command position update and client acknowledgement");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            expected
+        });
+        wait_stopped(&mut server).expect("save teleported player");
+        let mut hash = md5::Md5::new();
+        hash.update(b"OfflinePlayer:TeleportOwner");
+        let mut uuid: [u8; 16] = hash.finalize().into();
+        uuid[6] = (uuid[6] & 0x0f) | 0x30;
+        uuid[8] = (uuid[8] & 0x3f) | 0x80;
+        let mut storage = rust_server::WorldStorage::try_open_with_seed(&world.0, 42).unwrap();
+        let player = storage.load_player_uuid_checked(&uuid).unwrap().expect("saved owner");
+        assert_eq!(player.pos, Some(destination));
+        drop(storage);
+        let mut reopened = IntegratedServerController::start(settings).unwrap();
+        wait_ready(&mut reopened);
+        let stream = reopened.take_host_stream().expect("reopened host socket");
+        runtime.block_on(async {
+            let (initial, live) = crate::client::LiveClient::connect_local(stream, "TeleportOwner").await;
+            assert!(initial.finish_configuration);
+            let mut live = live.expect("reopened host joined");
+            let restored = if let Some(pos) = initial.player_position { pos.pos } else {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        for event in live.poll_game_events(Duration::from_millis(100)).await {
+                            if let crate::client::GameEvent::PlayerPosition(pos) = event { return pos.pos; }
+                        }
+                    }
+                }).await.expect("restored position")
+            };
+            assert_eq!(restored, destination);
+        });
+        wait_stopped(&mut reopened).expect("save reopened player");
+    }
+
+    #[test]
     fn normal_live_client_admission_saves_uuid_player_and_reopens_world() {
         use md5::Digest;
 

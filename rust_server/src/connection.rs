@@ -5630,14 +5630,24 @@ fn player_teleport_intent_packets(
             // absolute position baseline moves.
             sim.pos = target;
             sim.reported = Some(target);
+            if let Some((relative_x, relative_z)) = intent.command_relative_velocity {
+                if !relative_x { sim.vel.x = 0.0; }
+                sim.vel.y = 0.0;
+                if !relative_z { sim.vel.z = 0.0; }
+                sim.on_ground = true;
+            }
         }
+        let flags = match intent.command_relative_velocity {
+            None => 0x1f8,
+            Some((relative_x, relative_z)) => 0x18 | if relative_x { 0x20 } else { 0 } | if relative_z { 0x80 } else { 0 },
+        };
         packets.push((CB_PLAYER_POSITION, crate::death::encode_player_position(
             pending.teleport_id,
             intent.target,
             (0.0, 0.0, 0.0),
             0.0,
             0.0,
-            0x1f8, // DELTA_X/Y/Z | Y_ROT | X_ROT (Native Relative flags)
+            flags,
         )));
         packets.extend(intent.side_effect_packets);
     }
@@ -5673,13 +5683,32 @@ mod player_teleport_intent_tests {
     use super::*;
 
     #[test]
+    fn command_teleport_resets_vertical_and_absolute_axis_velocities() {
+        let intent = crate::block_interaction::PlayerTeleportIntent {
+            target: (3.5, 80.0, 7.5), command_relative_velocity: Some((true, false)), side_effect_packets: Vec::new(),
+        };
+        let mut movement = crate::session::MovementSessionState::new();
+        let mut sim = Some(crate::simulation::SimPlayer::new(crate::core::Vec3::new(0.0, 64.0, 0.0)));
+        sim.as_mut().unwrap().vel = crate::core::Vec3::new(0.4, -0.3, 0.2);
+        sim.as_mut().unwrap().on_ground = false;
+        let packets = player_teleport_intent_packets(vec![intent], (10.0, 5.0), &mut movement, &mut sim);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(sim.as_ref().unwrap().vel, crate::core::Vec3::new(0.4, 0.0, 0.0));
+        assert!(sim.as_ref().unwrap().on_ground);
+        assert_eq!(&packets[0].1[packets[0].1.len()-4..], &0x38i32.to_be_bytes());
+        assert_eq!(movement.pending_teleport().unwrap().target, (3.5, 80.0, 7.5));
+    }
+
+    #[test]
     fn ordered_teleports_advance_ack_id_and_ignore_the_stale_first_ack() {
         let first = crate::block_interaction::PlayerTeleportIntent {
             target: (12.0, 70.0, -4.0),
+            command_relative_velocity: None,
             side_effect_packets: vec![(901, vec![1])],
         };
         let second = crate::block_interaction::PlayerTeleportIntent {
             target: (-8.0, 66.0, 21.0),
+            command_relative_velocity: None,
             side_effect_packets: vec![(902, vec![2])],
         };
         let mut session = crate::session::MovementSessionState::new();
@@ -9154,6 +9183,10 @@ fn dispatch_command(
         let parts = command.split_whitespace().skip(1).collect::<Vec<_>>();
         return Some(gamemode_command(state, player.map(|(uuid, _)| uuid), &parts));
     }
+    if matches!(command.split_whitespace().next(), Some("tp" | "teleport")) {
+        let parts = command.split_whitespace().skip(1).collect::<Vec<_>>();
+        return Some(teleport_command(state, player.map(|(uuid, _)| uuid), &parts));
+    }
     if command.split_whitespace().next() == Some("give") {
         let parts = command.split_whitespace().skip(1).collect::<Vec<_>>();
         // Keep the historical console probe syntax while routing standard
@@ -9213,6 +9246,54 @@ fn gamemode_command(state: &Arc<ServerState>, source: Option<[u8; 16]>, parts: &
     }
     if changed == 0 { "No players changed game mode".into() }
     else { format!("Set game mode to {} for {changed} player(s)", mode.name()) }
+}
+
+fn teleport_coordinate(text: &str, origin: Option<f64>, center: bool) -> Option<(f64, bool)> {
+    let (number, relative) = match text.strip_prefix('~') { Some(rest) => (rest, true), None => (text, false) };
+    if number.is_empty() && !relative { return None; }
+    if !number.bytes().all(|ch| ch.is_ascii_digit() || ch == b'-' || ch == b'.') { return None; }
+    let value = if number.is_empty() { 0.0 } else { number.parse::<f64>().ok()? };
+    let value = if relative { origin? + value }
+        else { value + if center && !number.contains('.') { 0.5 } else { 0.0 } };
+    value.is_finite().then_some((value, relative))
+}
+
+fn teleport_command(state: &Arc<ServerState>, source: Option<[u8; 16]>, parts: &[&str]) -> String {
+    let (target_spec, destination) = match parts.len() {
+        1 | 3 => ("@s", parts),
+        2 | 4 => (parts[0], &parts[1..]),
+        _ => return "Usage: tp [targets] <player|x y z>".into(),
+    };
+    let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
+    let targets = match resolve_command_players(&world, source, target_spec) {
+        Ok(targets) => targets, Err(error) => return error,
+    };
+    let source_pos = source.and_then(|uuid| world.player_uuids.iter()
+        .find_map(|(&key, &candidate)| (candidate == uuid).then_some(key)))
+        .and_then(|key| world.players.get(&key).copied());
+    let (target, relative_x, relative_z) = if destination.len() == 1 {
+        let matches = match resolve_command_players(&world, source, destination[0]) {
+            Ok(matches) => matches, Err(error) => return error,
+        };
+        if matches.len() != 1 { return "Destination must select one player".into(); }
+        let Some(pos) = world.players.get(&matches[0]).copied() else { return "Destination position unavailable".into() };
+        (pos, false, false)
+    } else {
+        let Some((x, rx)) = teleport_coordinate(destination[0], source_pos.map(|p| p.0), true) else { return "Invalid x coordinate".into() };
+        let Some((y, _)) = teleport_coordinate(destination[1], source_pos.map(|p| p.1), false) else { return "Invalid y coordinate".into() };
+        let Some((z, rz)) = teleport_coordinate(destination[2], source_pos.map(|p| p.2), true) else { return "Invalid z coordinate".into() };
+        ((x, y, z), rx, rz)
+    };
+    if !(-30_000_000.0..30_000_000.0).contains(&target.0.floor())
+        || !(-20_000_000.0..20_000_000.0).contains(&target.1.floor())
+        || !(-30_000_000.0..30_000_000.0).contains(&target.2.floor()) {
+        return "Teleport position is outside the world".into();
+    }
+    if targets.iter().any(|key| !world.players.contains_key(key) || !world.player_entity_ids.contains_key(key)) {
+        return "Target position unavailable".into();
+    }
+    for key in &targets { world.queue_command_teleport(*key, target, relative_x, relative_z); }
+    format!("Teleported {} player(s) to {:.2} {:.2} {:.2}", targets.len(), target.0, target.1, target.2)
 }
 
 fn resolve_command_players(world: &crate::block_interaction::BlockWorld, source: Option<[u8; 16]>, target: &str) -> Result<Vec<u64>, String> {
@@ -9381,6 +9462,40 @@ mod dispatch_player_command_tests {
         assert!(dispatch_command(&state, source, "give Alice diamond 0").unwrap().contains("positive"));
         assert!(dispatch_command(&state, source, "give Alice diamond[bad=1]").unwrap().contains("Unknown item"));
         assert!(dispatch_command(&state, CommandSource::Player { uuid: [0x22; 16], name: "Alice" }, "give @s diamond")
+            .unwrap().contains("permission"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn teleport_commands_target_players_and_validate_coordinates_before_mutation() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            for (key, name, uuid, pos) in [(1, "Gamemaster", [0x11; 16], (10.0, 70.0, 20.0)),
+                (2, "Alice", [0x22; 16], (3.0, 64.0, 4.0))] {
+                world.register_player_name(key, name);
+                world.player_uuids.insert(key, uuid);
+                world.set_player_pos(key, pos);
+                world.join_vitals(key);
+                world.join_inventory(key);
+                world.join_player_entity(key);
+            }
+        }
+        let source = CommandSource::Player { uuid: [0x11; 16], name: "Gamemaster" };
+        assert!(dispatch_command(&state, source, "tp Alice ~1 ~ ~-2").unwrap().starts_with("Teleported"));
+        {
+            let mut world = state.world.lock().unwrap();
+            assert_eq!(world.players[&1], (10.0, 70.0, 20.0));
+            assert_eq!(world.players[&2], (11.0, 70.0, 18.0));
+            let intents = world.take_player_teleport_intents(2);
+            assert_eq!(intents.len(), 1);
+            assert_eq!(intents[0].command_relative_velocity, Some((true, true)));
+        }
+        assert!(dispatch_command(&state, source, "teleport 2 80 3").unwrap().starts_with("Teleported"));
+        assert_eq!(state.world.lock().unwrap().players[&1], (2.5, 80.0, 3.5));
+        assert!(dispatch_command(&state, source, "tp Alice 30000000 80 3").unwrap().contains("outside"));
+        assert_eq!(state.world.lock().unwrap().players[&2], (11.0, 70.0, 18.0));
+        assert!(dispatch_command(&state, CommandSource::Player { uuid: [0x22; 16], name: "Alice" }, "tp @s 1 80 1")
             .unwrap().contains("permission"));
         std::fs::remove_dir_all(dir).unwrap();
     }
