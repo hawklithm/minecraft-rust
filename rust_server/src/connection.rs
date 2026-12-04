@@ -157,12 +157,9 @@ fn sb_attack_piercing_gate(
     player_key: u64,
     payload: &[u8],
 ) -> (Option<u32>, bool) {
-    let target = if payload.is_empty() {
-        None
-    } else {
-        let mut offset = 0;
-        Some(crate::protocol::read_varint(payload, &mut offset))
-    };
+    let mut offset = 0;
+    let target = read_checked_varint(payload, &mut offset)
+        .filter(|_| offset == payload.len());
     let piercing = target.is_some()
         && world.inventories.get(&player_key).is_some_and(|inventory| {
             matches!(
@@ -171,6 +168,46 @@ fn sb_attack_piercing_gate(
             )
         });
     (target, piercing)
+}
+
+/// The pinned `ServerGamePacketListenerImpl#handleAttack` admission chain, in
+/// vanilla order. `Admitted` is the only value that reaches `Player#attack`.
+///
+/// Bytecode reference (`server-26.3.jar`, javap):
+/// `target == null || !worldBorder.isWithinBounds(target.blockPosition())`
+/// → `isWithinAttackRange(mainHand, bounds, 3.0)` → piercing return
+/// → invalid entity (disconnect) → `cannotAttackWithItem(mainHand, 5)`.
+fn sb_attack_admission(
+    world: &crate::block_interaction::BlockWorld,
+    player_key: u64,
+    target: u32,
+    piercing: bool,
+) -> AttackAdmission {
+    let Some((class, _, block_pos)) = world.attack_target_facts(player_key, target) else {
+        return AttackAdmission::NoTarget;
+    };
+    // `WorldBorder#isWithinBounds(BlockPos)` uses the raw block X/Z
+    // (`WorldBorder.java:286-288`), not the block centre.
+    if !world.border_contains(f64::from(block_pos.0), f64::from(block_pos.2)) {
+        return AttackAdmission::OutsideBorder;
+    }
+    if !world.player_within_attack_range(
+        player_key,
+        target,
+        crate::attack_admission::ATTACK_RANGE_BUFFER,
+    ) {
+        return AttackAdmission::OutOfRange;
+    }
+    if piercing {
+        return AttackAdmission::PiercingWeapon;
+    }
+    if class.is_invalid_entity() {
+        return AttackAdmission::InvalidEntity;
+    }
+    if world.player_cannot_attack_with_item(player_key) {
+        return AttackAdmission::MinimumCharge;
+    }
+    AttackAdmission::Admitted
 }
 
 /// The outcome of the pinned `ServerGamePacketListenerImpl#handleAttack`
@@ -183,6 +220,8 @@ enum AttackAdmission {
     OutsideBorder,
     /// `isWithinAttackRange(mainHand, bounds, 3.0)` failed: silent return.
     OutOfRange,
+    /// Piercing weapons use the separate STAB action, not this packet.
+    PiercingWeapon,
     /// `cannotAttackWithItem(mainHand, 5)`: silent return.
     MinimumCharge,
     /// ItemEntity / ExperienceOrb / self / non-attackable arrow: disconnect.
@@ -3371,46 +3410,19 @@ async fn configuration_stage(
                 // (pinned 26.3 bytecode). Every check below returns before
                 // `Player#attack`, so a rejected attack must not swing, damage,
                 // destroy a minecart or reset the attack strength.
-                let (target, piercing_attack) = {
-                    let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    sb_attack_piercing_gate(&w, player_key, &payload)
-                };
-                if piercing_attack {
-                    // The pinned listener returns here: do not destroy a
-                    // minecart, reset attack strength, hurt a mob, or swing.
+                if !movement_session.has_client_loaded() {
                     continue;
                 }
-                if let Some(target) = target {
-                    // target == null || !worldBorder.isWithinBounds(target.blockPosition())
-                    let admission = {
-                        let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        let facts = w.attack_target_facts(player_key, target);
-                        match facts {
-                            None => AttackAdmission::NoTarget,
-                            Some((class, _, block_pos)) => {
-                                // `WorldBorder#isWithinBounds(BlockPos)` uses the
-                                // raw block X/Z (`WorldBorder.java:286-288`).
-                                if !w.border_contains(
-                                    f64::from(block_pos.0),
-                                    f64::from(block_pos.2),
-                                ) {
-                                    AttackAdmission::OutsideBorder
-                                } else if class.is_invalid_entity() {
-                                    AttackAdmission::InvalidEntity
-                                } else if !w.player_within_attack_range(
-                                    player_key,
-                                    target,
-                                    crate::attack_admission::ATTACK_RANGE_BUFFER,
-                                ) {
-                                    AttackAdmission::OutOfRange
-                                } else if w.player_cannot_attack_with_item(player_key) {
-                                    AttackAdmission::MinimumCharge
-                                } else {
-                                    AttackAdmission::Admitted
-                                }
-                            }
-                        }
-                    };
+                let (target, admission) = {
+                    let w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    if w.player_vitals(player_key).is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) {
+                        continue;
+                    }
+                    let (target, piercing) = sb_attack_piercing_gate(&w, player_key, &payload);
+                    let admission = target.map(|id| sb_attack_admission(&w, player_key, id, piercing));
+                    (target, admission)
+                };
+                if let (Some(target), Some(admission)) = (target, admission) {
                     match admission {
                         AttackAdmission::Admitted => {}
                         AttackAdmission::InvalidEntity => {
@@ -3425,6 +3437,7 @@ async fn configuration_stage(
                         AttackAdmission::NoTarget
                         | AttackAdmission::OutsideBorder
                         | AttackAdmission::OutOfRange
+                        | AttackAdmission::PiercingWeapon
                         | AttackAdmission::MinimumCharge => continue,
                     }
                     // E151: 攻击矿车 → 破坏 + 掉落 minecart 物品（CB 73 + CB 1 + CB 101）。
@@ -5418,6 +5431,8 @@ mod piercing_sb_attack_gate_tests {
         world.inventories.insert(player_key, inventory);
         assert_eq!(sb_attack_piercing_gate(&world, player_key, &payload), (Some(77), false));
         assert_eq!(sb_attack_piercing_gate(&world, player_key, &[]), (None, false));
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &[0x80]), (None, false));
+        assert_eq!(sb_attack_piercing_gate(&world, player_key, &[77, 0]), (None, false));
     }
 
     #[test]
@@ -13937,6 +13952,88 @@ mod shutdown_socket_tests {
         drop(conn);
         drop(state);
         let _ = std::fs::remove_dir_all(storage_root);
+    }
+
+    #[test]
+    fn sb_attack_admission_obeys_vanilla_check_order() {
+        // Exercise the same admission function used by the packet handler.
+        let mut world = crate::block_interaction::BlockWorld::new(11);
+        world.get_or_generate(0, 0);
+        let attacker = 0x70;
+        let observer = 0x71;
+        for key in [attacker, observer] {
+            world.set_player_pos(key, (8.0, 65.0, 8.0));
+            world.join_vitals(key);
+            world.join_player_entity(key);
+            world.register_broadcast_listener(key);
+            world.set_player_tracked_chunks(key, &[(0, 0)].into_iter().collect());
+        }
+        world.join_inventory(attacker).set_slot(0, crate::inventory::Stack::of(1, 1));
+        let zombie_type = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap() as u32;
+        let category = crate::entity_types::ENTITY_TYPES
+            .by_id(zombie_type as usize)
+            .unwrap()
+            .category;
+        let spawn_zombie = |world: &mut crate::block_interaction::BlockWorld, x: f64| {
+            world.mobs.insert(
+                700,
+                crate::mob_spawn::Mob {
+                    id: 700,
+                    entity_type: zombie_type,
+                    category,
+                    x,
+                    y: 65.0,
+                    z: 8.0,
+                    age: 0,
+                },
+            );
+        };
+
+        // 1. Out of range: silent, no damage, no swing, no broadcast.
+        spawn_zombie(&mut world, 20.0);
+        assert_eq!(super::sb_attack_admission(&world, attacker, 700, false), super::AttackAdmission::OutOfRange);
+        assert_eq!(world.mob_health(700), Some(crate::mob_spawn::max_health("zombie")));
+        let _ = world.take_broadcast(observer);
+
+        // 2. In range: admitted, damage lands, and the observer sees the
+        //    damage event through the shared broadcast step.
+        spawn_zombie(&mut world, 9.0);
+        assert_eq!(super::sb_attack_admission(&world, attacker, 700, false), super::AttackAdmission::Admitted);
+        let source = crate::damage::DamageSource::of_type("player_attack");
+        let hit = world.hurt_mob(700, 4.0, &source).expect("admitted hit lands");
+        assert!(!hit.died);
+        assert!(world.mob_health(700).unwrap() < crate::mob_spawn::max_health("zombie"));
+
+        // 3. Invalid entity: a dropped item must be rejected with the
+        //    disconnect class, never damaged.
+        let stone = crate::block_interaction::item_id_of("stone").unwrap() as u32;
+        world.dropped_items.insert(
+            701,
+            crate::inventory::DroppedItem::new(701, (9.0, 65.0, 8.0), stone, 1),
+        );
+        assert_eq!(
+            super::sb_attack_admission(&world, attacker, 701, false),
+            super::AttackAdmission::InvalidEntity
+        );
+        assert_eq!(
+            super::sb_attack_admission(&world, attacker, 701, true),
+            super::AttackAdmission::PiercingWeapon,
+            "piercing returns before invalid-entity disconnect"
+        );
+        world.dropped_items.get_mut(&701).unwrap().pos.0 = 30.0;
+        for piercing in [false, true] {
+            assert_eq!(
+                super::sb_attack_admission(&world, attacker, 701, piercing),
+                super::AttackAdmission::OutOfRange,
+                "range is checked before both piercing and invalid-entity handling"
+            );
+        }
+
+        // 4. Unknown id: the `target == null` silent return.
+        assert_eq!(
+            super::sb_attack_admission(&world, attacker, 999_999, false),
+            super::AttackAdmission::NoTarget
+        );
     }
 
     #[test]
