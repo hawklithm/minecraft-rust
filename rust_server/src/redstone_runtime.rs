@@ -25,12 +25,12 @@
 //! - Runtime wire POWER is synchronized into Native chunk block states for
 //!   world-placed wire. The signal solver is still an approximation and does
 //!   not cover every source, conductor, ordering or update path.
-//! - No block entities / containers for the comparator's container readback,
-//!   no quasi-connectivity, no redstone block events (CB 10), no piston
+//! - Comparator container readback does not materialize pending loot or model
+//!   cats blocking chests. No quasi-connectivity, redstone block events (CB 10), or piston
 //!   moving-block entities (CB 36): piston movement is an instantaneous
 //!   block-id migration with the vanilla 12-block limit.
 //! - World placements and loaded chunks register wire, redstone blocks,
-//!   levers, buttons, pressure plates and lamps. Other production devices are not yet registered here.
+//!   levers, buttons, pressure plates, lamps and comparators. Other production devices are not yet registered here.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -60,6 +60,74 @@ pub const HORIZONTAL: [Direction; 4] = [
 pub fn offset(pos: Pos, d: Direction) -> Pos {
     let v = d.as_vec();
     (pos.0 + v.0, pos.1 + v.1, pos.2 + v.2)
+}
+
+fn inventory_analog_output<'a>(slots: impl Iterator<Item = &'a crate::inventory::Stack>) -> i32 {
+    let mut total = 0.0f32;
+    let mut size = 0usize;
+    for stack in slots {
+        size += 1;
+        if !stack.is_empty() {
+            total += stack.count as f32 / stack.max_stack_size().min(99).max(1) as f32;
+        }
+    }
+    if size == 0 { return 0; }
+    let fraction = total / size as f32;
+    (fraction * 14.0).floor() as i32 + i32::from(fraction > 0.0)
+}
+
+/// Analog output is distinct from weak redstone power: a comparator reads the
+/// actual live inventory, including per-item stack limits and empty slots.
+fn comparator_analog_output(world: &BlockWorld, pos: Pos) -> Option<i32> {
+    let id = world.block(pos)?;
+    let name = crate::block_interaction::block_registry().name_of(id as usize)?;
+    match name {
+        "end_portal_frame" => Some(if crate::state_props::state_value(world.state_at(pos), "eye") == Some("true") { 15 } else { 0 }),
+        "chest" | "trapped_chest" | "barrel" | "hopper" => {
+            if matches!(name, "chest" | "trapped_chest") && world.block(offset(pos, Direction::Up))
+                .is_some_and(crate::block_interaction::is_redstone_conductor) { return Some(0); }
+            let Some(slots) = world.block_entities.contents(pos) else { return Some(0) };
+            // A single chest is the currently supported live menu shape.
+            // Paired halves are combined when their stored states match.
+            if matches!(name, "chest" | "trapped_chest") {
+                let state = world.state_at(pos);
+                let kind = crate::state_props::state_value(state, "type");
+                let facing = crate::state_props::state_value(state, "facing");
+                let connected = match (kind, facing) {
+                    (Some("left"), Some("north")) | (Some("right"), Some("south")) => Some(Direction::East),
+                    (Some("left"), Some("east")) | (Some("right"), Some("west")) => Some(Direction::South),
+                    (Some("left"), Some("south")) | (Some("right"), Some("north")) => Some(Direction::West),
+                    (Some("left"), Some("west")) | (Some("right"), Some("east")) => Some(Direction::North),
+                    _ => None,
+                };
+                if let Some(direction) = connected {
+                    let other = offset(pos, direction);
+                    if world.block(other) == Some(id) {
+                        let other_state = world.state_at(other);
+                        let expected = if kind == Some("left") { "right" } else { "left" };
+                        if crate::state_props::state_value(other_state, "type") == Some(expected)
+                            && crate::state_props::state_value(other_state, "facing") == facing {
+                            if world.block(offset(other, Direction::Up))
+                                .is_some_and(crate::block_interaction::is_redstone_conductor) { return Some(0); }
+                            if let Some(other_slots) = world.block_entities.contents(other) {
+                                return Some(inventory_analog_output(slots.iter().chain(other_slots.iter())));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(inventory_analog_output(slots.iter()))
+        }
+        "furnace" | "blast_furnace" | "smoker" => {
+            let Some(furnace) = world.furnaces.get(&crate::furnace::FurnaceKey::new(pos)) else { return Some(0) };
+            Some(inventory_analog_output([&furnace.input, &furnace.fuel, &furnace.output].into_iter()))
+        }
+        "brewing_stand" => {
+            let Some(brewing) = world.brewing_stands.get(&crate::brewing::BrewingStandKey::new(pos)) else { return Some(0) };
+            Some(inventory_analog_output(brewing.slots.iter()))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,10 +356,14 @@ impl RedstoneRuntime {
 
     fn comparator_input_at(&self, world: &BlockWorld, pos: Pos, facing: Direction) -> i32 {
         let behind = offset(pos, facing.opposite());
-        if world.block(behind) == crate::worldgen::block_id("end_portal_frame") {
-            return if crate::state_props::state_value(world.state_at(behind), "eye") == Some("true") { 15 } else { 0 };
+        let direct = self.signal_from(behind, facing);
+        if let Some(analog) = comparator_analog_output(world, behind) { return analog; }
+        if direct < 15 && world.block(behind).is_some_and(crate::block_interaction::is_redstone_conductor) {
+            if let Some(analog) = comparator_analog_output(world, offset(behind, facing.opposite())) {
+                return analog;
+            }
         }
-        self.input_at(pos, facing)
+        direct
     }
 
     fn receiver_power(&self, world: &BlockWorld, pos: Pos) -> i32 {
@@ -759,6 +831,67 @@ mod tests {
             assert!(rt.devices[&(1, 64, 0)].powered, "repeater delay {delay}");
             assert_eq!(rt.signal_from((1, 64, 0), Direction::East), 15);
         }
+    }
+
+    #[test]
+    fn comparator_reads_live_container_inventory_and_through_solid_block() {
+        let mut world = BlockWorld::new(42);
+        let pos = (8,200,8);
+        let comparator = (9,200,8);
+        let chest = crate::worldgen::block_id("chest").unwrap();
+        world.set_block(pos, chest);
+        world.set_block_with_props(comparator, crate::worldgen::block_id("comparator").unwrap(),
+            &[("facing","west"),("mode","compare"),("powered","false")]);
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let half = vec![crate::inventory::Stack::of(stone, 32); 27];
+        assert!(world.block_entities.set_slots(pos, &half));
+        for _ in 0..4 { world.tick_redstone(); }
+        assert_eq!(world.redstone.devices[&comparator].power, 8);
+        let full = vec![crate::inventory::Stack::of(stone, 64); 27];
+        assert!(world.block_entities.set_slots(pos, &full));
+        for _ in 0..4 { world.tick_redstone(); }
+        assert_eq!(world.redstone.devices[&comparator].power, 15);
+        let empty = vec![crate::inventory::Stack::EMPTY; 27];
+        assert!(world.block_entities.set_slots(pos, &empty));
+        for _ in 0..4 { world.tick_redstone(); }
+        assert_eq!(world.redstone.devices[&comparator].power, 0);
+        world.set_block(pos, crate::worldgen::STONE);
+        let distant = (7,200,8);
+        world.set_block(distant, chest);
+        assert!(world.block_entities.set_slots(distant, &full));
+        for _ in 0..4 { world.tick_redstone(); }
+        assert_eq!(world.redstone.devices[&comparator].power, 15);
+    }
+
+    #[test]
+    fn analog_output_uses_furnace_brewing_hopper_and_paired_chest_slots() {
+        let mut world = BlockWorld::new(42);
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        let stack = crate::inventory::Stack::of(stone, 64);
+        let pos = (8,200,8);
+        world.set_block(pos, crate::worldgen::block_id("hopper").unwrap());
+        world.block_entities.set_slots(pos, &vec![stack.clone(); 5]);
+        assert_eq!(comparator_analog_output(&world, pos), Some(15));
+        world.set_block(pos, crate::worldgen::block_id("furnace").unwrap());
+        let mut furnace = crate::furnace::FurnaceRuntime::new(crate::furnace::SMELTING);
+        furnace.input = stack.clone();
+        world.furnaces.insert(crate::furnace::FurnaceKey::new(pos), furnace);
+        assert_eq!(comparator_analog_output(&world, pos), Some(5));
+        world.set_block(pos, crate::worldgen::block_id("brewing_stand").unwrap());
+        let mut brewing = crate::brewing::BrewingStandRuntime::new();
+        brewing.set_slot(crate::brewing::SLOT_INGREDIENT, stack.clone());
+        world.brewing_stands.insert(crate::brewing::BrewingStandKey::new(pos), brewing);
+        assert_eq!(comparator_analog_output(&world, pos), Some(3));
+        let chest = crate::worldgen::block_id("chest").unwrap();
+        let chest_pos = (12,200,8);
+        let neighbor = (13,200,8);
+        world.set_block_with_props(chest_pos, chest, &[("type","left"),("facing","north")]);
+        world.set_block_with_props(neighbor, chest, &[("type","right"),("facing","north")]);
+        world.block_entities.set_slots(chest_pos, &vec![stack; 27]);
+        assert_eq!(comparator_analog_output(&world, chest_pos), Some(8));
+        assert_eq!(comparator_analog_output(&world, neighbor), Some(8));
+        world.set_block((13,201,8), crate::worldgen::STONE);
+        assert_eq!(comparator_analog_output(&world, chest_pos), Some(0));
     }
 
     #[test]
