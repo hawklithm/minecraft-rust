@@ -13663,19 +13663,26 @@ impl PlayerInteraction {
             if *eye == "true" { return Vec::new(); }
             *eye = "true";
             if !world.set_block_with_props(hit.pos, frame, &properties) { return Vec::new(); }
+            let center = crate::portals::find_end_portal_center(world, hit.pos);
+            let mut interior = Vec::with_capacity(9);
+            if let Some(center) = center {
+                for dx in -1..=1 { for dz in -1..=1 {
+                    let pos = (center.0 + dx, center.1, center.2 + dz);
+                    if world.block(pos).is_none() || world.loot_block_entity_components(pos).map_or(true, |entity| entity.is_some()) {
+                        // Keep the last eye available until block-entity
+                        // destruction is supported, so this can be retried.
+                        if let Some((_, eye)) = properties.iter_mut().find(|(name, _)| *name == "eye") { *eye = "false"; }
+                        world.set_block_with_props(hit.pos, frame, &properties);
+                        return Vec::new();
+                    }
+                    interior.push(pos);
+                } }
+            }
             if !self.creative { if let Some(key) = self.player_key { world.consume_hand_item(key, hit.hand); } }
             let event = crate::game_packets_extra::encode_level_event(1503, hit.pos, 0, false);
             world.broadcast_entity(crate::game_packets_data::CB_LEVEL_EVENT, event,
                 (hit.pos.0 as f64, hit.pos.1 as f64, hit.pos.2 as f64), 64.0);
-            let Some(center) = crate::portals::find_end_portal_center(world, hit.pos) else { return Vec::new() };
-            let mut interior = Vec::with_capacity(9);
-            for dx in -1..=1 { for dz in -1..=1 {
-                let pos = (center.0 + dx, center.1, center.2 + dz);
-                if world.block(pos).is_none() || world.loot_block_entity_components(pos).map_or(true, |entity| entity.is_some()) {
-                    return Vec::new();
-                }
-                interior.push(pos);
-            } }
+            let Some(center) = center else { return Vec::new() };
             let Some(portal) = crate::worldgen::block_id("end_portal") else { return Vec::new() };
             let mut effects = Vec::new();
             for pos in interior {
@@ -15426,9 +15433,15 @@ mod tests {
         interaction.handle_use_item_on(&mut world, BlockHit { hand: 0, pos: last, direction: DIR_UP,
             click: (0.5,1.0,0.5), inside: false, world_border_hit: false, sequence: 1 });
         assert_eq!(world.block((8,100,8)), Some(chest));
-        assert!(world.inventories[&key].held().is_empty());
-        assert_eq!(crate::state_props::state_value(world.state_at(last), "eye"), Some("true"));
+        assert_eq!(world.inventories[&key].held().count, 1);
+        assert_eq!(crate::state_props::state_value(world.state_at(last), "eye"), Some("false"));
         assert_ne!(world.block((7,100,7)), crate::worldgen::block_id("end_portal"));
+        world.set_block((8,100,8), crate::worldgen::AIR);
+        world.remove_block_entity((8,100,8));
+        interaction.handle_use_item_on(&mut world, BlockHit { hand: 0, pos: last, direction: DIR_UP,
+            click: (0.5,1.0,0.5), inside: false, world_border_hit: false, sequence: 2 });
+        assert!(world.inventories[&key].held().is_empty());
+        assert_eq!(world.block((8,100,8)), crate::worldgen::block_id("end_portal"));
     }
 
     #[test]
