@@ -10648,6 +10648,51 @@ mod dispatch_player_command_tests {
     }
 
     #[test]
+    fn kill_command_consumes_typed_entity_targets() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            for (key, name, uuid) in [
+                (1, "Gamemaster", [0x11; 16]),
+                (2, "Alice", [0x22; 16]),
+            ] {
+                world.register_player_name(key, name);
+                world.player_uuids.insert(key, uuid);
+                world.set_player_pos(key, (key as f64, 64.0, 0.0));
+                world.join_inventory(key);
+                world.join_vitals(key);
+                world.register_broadcast_listener(key);
+            }
+            let zombie = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap() as u32;
+            world.mobs.insert(7001, crate::mob_spawn::Mob {
+                id: 7001, entity_type: zombie, category: crate::entity_types::MobCategory::Monster,
+                x: 5.0, y: 64.0, z: 0.0, age: 0,
+            });
+        }
+        // `/kill @e[type=zombie]` kills the mob and leaves both players alive.
+        let response = run_command(&state, "kill @e[type=zombie]");
+        assert!(response.contains("Killed 1"), "got {response:?}");
+        {
+            let world = state.world.lock().unwrap();
+            assert!(world.is_mob_dying(7001), "the zombie entered its death animation");
+            assert!(world.player_vitals(1).unwrap().health > 0.0, "the source player survives");
+            assert!(world.player_vitals(2).unwrap().health > 0.0, "Alice survives");
+        }
+        // `/kill Alice` kills that player.
+        let response = run_command(&state, "kill Alice");
+        assert!(response.contains("Killed 1"), "got {response:?}");
+        {
+            let world = state.world.lock().unwrap();
+            assert!(world.player_vitals(2).unwrap().health <= 0.0, "Alice died");
+            assert!(world.player_vitals(1).unwrap().health > 0.0, "the source is untouched");
+        }
+        // An unmatched selector reports the native failure message.
+        let response = run_command(&state, "kill @e[type=creeper]");
+        assert!(response.contains("No matching entity"), "got {response:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn at_e_sees_mobs_without_confusing_their_ids_for_player_keys() {
         let (state, dir) = state_with_ops();
         {
@@ -11529,6 +11574,35 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
     let mut parts: Vec<&str> = cmd.trim().split_whitespace().collect();
     let head = parts.first().copied().unwrap_or("");
     match head {
+        // `/kill [<targets>]`: `out_of_world` damage through the full pipeline.
+        // Targets may be players or, through `@e`, mobs — the typed
+        // `CommandEntity` keeps the two id spaces apart.
+        "kill" => {
+            // Without a command source (console/RCON) `@s` cannot resolve, so
+            // the default mirrors the native "all entities" behaviour for an
+            // executor-less source.
+            let target = parts.get(1).copied().unwrap_or("@a");
+            if parts.len() > 2 { return "Usage: kill [<targets>]".into(); }
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let targets = match resolve_command_entities(&w, None, target) {
+                Ok(targets) => targets,
+                Err(error) => return error,
+            };
+            let source = crate::damage::DamageSource::of_type("out_of_world");
+            let mut killed = 0;
+            for target in targets {
+                match target {
+                    CommandEntity::Player(key) => {
+                        if w.hurt_player(key, 1000.0, &source).is_some() { killed += 1; }
+                    }
+                    CommandEntity::Mob(id) => {
+                        if w.hurt_mob(id, 1000.0, &source).is_some() { killed += 1; }
+                    }
+                }
+            }
+            if killed == 0 { "No entity was killed".into() }
+            else { format!("Killed {killed} entity(ies)") }
+        }
         "op" | "deop" => {
             if parts.len() != 2 || parts[1].starts_with('@') { return "Usage: op|deop <online player>".into(); }
             let grant = head == "op";
