@@ -414,10 +414,13 @@ impl TeamSavedData {
         for holder in holders {
             let mut names: Vec<_> = board.scores[holder].keys().collect(); names.sort();
             for name in names {
-                let mut entry = original_scores.iter().find_map(|tag| match tag {
+                let existing = original_scores.iter().find_map(|tag| match tag {
                     Tag::Compound(entry) if entry.get_string("Name") == Some(holder.as_str()) && entry.get_string("Objective") == Some(name.as_str()) => Some(entry.clone()), _ => None,
-                }).unwrap_or_else(Compound::new);
+                });
+                let is_new = existing.is_none();
+                let mut entry = existing.unwrap_or_else(Compound::new);
                 entry.put_string("Name", holder).put_string("Objective", name).put_int("Score", board.scores[holder][name]);
+                if is_new { entry.put_bool("Locked", true); }
                 scores.push(Tag::Compound(entry));
             }
         }
@@ -561,6 +564,10 @@ mod tests {
             Tag::Compound(c) if c.get_string("Name") == Some("Alice") => Some(c), _ => None,
         }).unwrap();
         assert_eq!(alice.get_bool("Locked"), Some(true));
+        let bob = data.get_list("PlayerScores").unwrap().iter().find_map(|tag| match tag {
+            Tag::Compound(c) if c.get_string("Name") == Some("Bob") => Some(c), _ => None,
+        }).unwrap();
+        assert_eq!(bob.get_bool("Locked"), Some(true), "new Native Score instances start locked");
         let points = data.get_list("Objectives").unwrap().iter().find_map(|tag| match tag {
             Tag::Compound(c) if c.get_string("Name") == Some("points") => Some(c), _ => None,
         }).unwrap();

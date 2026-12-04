@@ -9609,6 +9609,40 @@ fn scoreboard_command(world: &mut crate::block_interaction::BlockWorld, args: &[
             world.broadcast(CB_SET_SCORE, crate::game_packets_extra::encode_set_score(holder, objective, result));
             format!("Score {holder} {objective} = {result}")
         }
+        ["players", "operation", target, target_objective, operation, source, source_objective] => {
+            if target.starts_with('@') || source.starts_with('@') { return "Score selectors are not supported yet".into(); }
+            let Some(criterion) = world.scoreboard.objectives.get(*target_objective) else { return "Unknown target objective".into() };
+            if crate::scores::is_read_only(criterion) { return "Objective is read-only".into(); }
+            if !world.scoreboard.objectives.contains_key(*source_objective) { return "Unknown source objective".into(); }
+            if !matches!(*operation, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<" | ">" | "><") { return "Invalid score operation".into(); }
+            let left = world.scoreboard.score_of(target, target_objective).unwrap_or(0);
+            let right = world.scoreboard.score_of(source, source_objective).unwrap_or(0);
+            // Native creates both score entries before the operation, including a failed division.
+            if world.scoreboard.score_of(target, target_objective).is_none() { world.scoreboard.set_score(target, target_objective, 0); }
+            if world.scoreboard.score_of(source, source_objective).is_none() { world.scoreboard.set_score(source, source_objective, 0); }
+            if (*operation == "/=" || *operation == "%=") && right == 0 { return "Division by zero".into(); }
+            let result = match *operation {
+                "=" | "><" => right,
+                "+=" => left.wrapping_add(right), "-=" => left.wrapping_sub(right), "*=" => left.wrapping_mul(right),
+                "/=" | "%=" => {
+                    let (a, b) = (i64::from(left), i64::from(right));
+                    let (mut quotient, remainder) = (a / b, a % b);
+                    if remainder != 0 && (a < 0) != (b < 0) { quotient -= 1; }
+                    if *operation == "/=" { quotient as i32 } else { (a - quotient * b) as i32 }
+                }
+                "<" => left.min(right), ">" => left.max(right), _ => unreachable!(),
+            };
+            world.scoreboard.set_score(target, target_objective, result);
+            world.broadcast(CB_SET_SCORE, crate::game_packets_extra::encode_set_score(target, target_objective, result));
+            if *operation == "><" && crate::scores::is_read_only(&world.scoreboard.objectives[*source_objective]) {
+                return "Source objective is read-only".into();
+            }
+            if *operation == "><" && (target != source || target_objective != source_objective) {
+                world.scoreboard.set_score(source, source_objective, left);
+                world.broadcast(CB_SET_SCORE, crate::game_packets_extra::encode_set_score(source, source_objective, left));
+            }
+            format!("Score {target} {target_objective} = {result}")
+        }
         ["players", "get", holder, objective] => {
             if holder.starts_with('@') { return "Score selectors are not supported yet".into(); }
             match world.scoreboard.score_of(holder, objective) { Some(value) => format!("Score {holder} {objective} = {value}"), None => "Score not found".into() }
@@ -12853,6 +12887,37 @@ mod r07_chunk_generation_tests {
     use super::*;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
+
+    #[test]
+    fn scoreboard_operations_follow_native_integer_rules_and_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("mc_score_ops_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let context = std::sync::Arc::new(component_core::registry_context::RegistryContext::default());
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context.clone()).unwrap();
+        world.register_broadcast_listener(1);
+        let run = |world: &mut crate::block_interaction::BlockWorld, text: &str| {
+            super::scoreboard_command(world, &text.split_whitespace().collect::<Vec<_>>())
+        };
+        run(&mut world, "objectives add a dummy"); run(&mut world, "objectives add b dummy");
+        for (op, left, right, expected) in [("=", 7, 3, 3), ("+=", 7, 3, 10), ("-=", 7, 3, 4),
+            ("*=", 7, 3, 21), ("/=", -7, 3, -3), ("%=", -7, 3, 2), ("/=", 7, -3, -3),
+            ("%=", 7, -3, -2), ("<", 7, 3, 3), (">", 7, 3, 7), ("+=", i32::MAX, 1, i32::MIN),
+            ("/=", i32::MIN, -1, i32::MIN)] {
+            world.scoreboard.set_score("Alice", "a", left); world.scoreboard.set_score("Bob", "b", right);
+            run(&mut world, &format!("players operation Alice a {op} Bob b"));
+            assert_eq!(world.scoreboard.score_of("Alice", "a"), Some(expected), "{left} {op} {right}");
+        }
+        world.scoreboard.set_score("Alice", "a", 8); world.scoreboard.set_score("Bob", "b", 3);
+        run(&mut world, "players operation Alice a >< Bob b");
+        assert_eq!((world.scoreboard.score_of("Alice", "a"), world.scoreboard.score_of("Bob", "b")), (Some(3), Some(8)));
+        assert_eq!(run(&mut world, "players operation Alice a /= Missing b"), "Division by zero");
+        assert_eq!(world.scoreboard.score_of("Missing", "b"), Some(0));
+        assert_eq!(world.scoreboard.score_of("Alice", "a"), Some(3));
+        world.save_world().unwrap(); drop(world);
+        let reopened = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context).unwrap();
+        assert_eq!((reopened.scoreboard.score_of("Alice", "a"), reopened.scoreboard.score_of("Bob", "b")), (Some(3), Some(8)));
+        drop(reopened); std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn scoreboard_root_dispatch_uses_production_command_path() {
