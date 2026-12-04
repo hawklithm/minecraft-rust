@@ -10156,6 +10156,19 @@ impl BlockWorld {
         });
     }
 
+    /// Send an Overworld chunk update only to connections watching that chunk.
+    pub fn broadcast_chunk(&mut self, packet_id: u32, payload: Vec<u8>, chunk: (i32, i32)) {
+        self.append_broadcast(BroadcastEntry {
+            packet_id,
+            payload,
+            origin: Some((f64::from(chunk.0) * 16.0, 0.0, f64::from(chunk.1) * 16.0)),
+            dimension: Some(crate::storage::DimensionKey::Overworld),
+            range: f64::INFINITY,
+            except: None,
+            only: None,
+        });
+    }
+
     /// E146：实体包带出生点/实体位置与 tracking range（格）；只有范围内的
     /// 接收者会收到（`EntityType.client_tracking_range * 16`）。
     pub fn broadcast_entity(
@@ -26697,6 +26710,37 @@ mod broadcast_tests {
         crate::connection::queue_player_entity_tracking(&mut world,2,1);
         assert!(world.take_broadcast(2).iter().any(|(id,_)| *id==crate::game_packets_data::CB_REMOVE_ENTITIES));
         assert!(!world.is_entity_seen_by(subject,2));
+    }
+
+    #[test]
+    fn simulation_light_updates_reach_only_current_overworld_chunk_watchers() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd, TheNether};
+        let mut world = BlockWorld::new(42);
+        for (key, dimension, chunk) in [
+            (1, Overworld, (-2, 3)), (2, TheEnd, (-2, 3)),
+            (3, TheNether, (-2, 3)), (4, Overworld, (-1, 3)),
+            (5, Overworld, (-2, 3)),
+        ] {
+            world.register_broadcast_listener(key);
+            world.test_set_player_dimension(key, dimension);
+            world.set_player_tracked_chunks(key, &[chunk].into_iter().collect());
+        }
+        world.pending_light_updates.push((-2, 3, Default::default()));
+        crate::connection::apply_world_simulation_step(&mut world, &WorldSimulationStep::default());
+        // A queued packet must also be filtered when the listener changes worlds.
+        world.test_set_player_dimension(5, TheEnd);
+        let has_light_update = |packets: &[(u32, Vec<u8>)]| packets.iter().any(|(id, payload)| {
+            if *id != crate::game_packets_data::CB_LIGHT_UPDATE { return false; }
+            let mut offset = 0;
+            let x = read_varint(payload, &mut offset) as i32;
+            let z = read_varint(payload, &mut offset) as i32;
+            (x, z) == (-2, 3)
+        });
+        let packets = world.take_broadcast(1);
+        assert!(has_light_update(&packets));
+        for key in 2..=5 {
+            assert!(!has_light_update(&world.take_broadcast(key)), "listener {key}");
+        }
     }
 
     #[test]

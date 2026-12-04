@@ -7336,7 +7336,7 @@ pub(crate) fn apply_world_simulation_step(
         crate::protocol::write_varint(&mut payload, cx as u32);
         crate::protocol::write_varint(&mut payload, cz as u32);
         crate::chunk_packet::write_light_data(&mut payload, &data);
-        world.broadcast(CB_LIGHT_UPDATE, payload);
+        world.broadcast_chunk(CB_LIGHT_UPDATE, payload, (cx, cz));
     }
     world.sim_phase_timings.light_us = world
         .sim_phase_timings.light_us
