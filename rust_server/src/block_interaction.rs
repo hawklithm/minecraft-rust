@@ -1368,6 +1368,8 @@ pub struct BlockWorld {
     pub anvil_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
     /// `EnchantmentMenu.enchantSlots`: item + lapis, private to this player.
     pub enchanting_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
+    /// `GrindstoneMenu.repairSlots`: two inputs, private to this player.
+    pub grindstone_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
     /// Last offers computed for this player's open enchantment menu.
     pub enchanting_offers: std::collections::BTreeMap<u64, EnchantingOffers>,
     /// `Player.enchantmentSeed` (`XpSeed`), retained while no menu is open.
@@ -1774,6 +1776,7 @@ impl BlockWorld {
             next_player_save_generation: 0,
             selected_trades: std::collections::BTreeMap::new(),
             enchanting_sessions: std::collections::BTreeMap::new(),
+            grindstone_sessions: std::collections::BTreeMap::new(),
             enchanting_offers: std::collections::BTreeMap::new(),
             enchantment_seeds: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
@@ -2301,6 +2304,7 @@ impl BlockWorld {
         self.enchanting_sessions.remove(&key);
         self.enchanting_offers.remove(&key);
         self.enchantment_seeds.remove(&key);
+        self.grindstone_sessions.remove(&key);
         self.selected_trades.remove(&key);
         self.trading_with.remove(&key);
         self.pending_damage.retain(|damage| damage.victim != key);
@@ -4465,6 +4469,241 @@ impl BlockWorld {
             .unwrap_or(crate::inventory::Stack::EMPTY);
         if item_before != item_after {
             self.refresh_enchanting_offers(key);
+        }
+        let state = if applied {
+            match self.menus.get_mut(&key) {
+                Some(menu) => { menu.state_id = (menu.state_id + 1) & 0x7fff; menu.state_id }
+                None => state_id,
+            }
+        } else { state_id };
+        let prediction_ok = crate::containers::prediction_matches_with_context(
+            &click.changed_hashed,
+            &click.carried_hashed,
+            &updates,
+            &carried,
+            self.component_context.as_ref(),
+        );
+        Some(PlayerMenuOutcome {
+            state_id: state,
+            updates,
+            carried,
+            dropped,
+            awarded_recipes: Vec::new(),
+            applied,
+            prediction_ok,
+            stale_state,
+        })
+    }
+
+    /// `GrindstoneMenu.computeResult`/`mergeItems`/`removeNonCursesFrom`.
+    /// Returns the derived result and the experience the take awards.
+    pub fn grindstone_result_preview(
+        &self,
+        input: crate::inventory::Stack,
+        additional: crate::inventory::Stack,
+    ) -> (crate::inventory::Stack, i32) {
+        if input.is_empty() && additional.is_empty() { return (crate::inventory::Stack::EMPTY, 0); }
+        if input.count > 1 || additional.count > 1 { return (crate::inventory::Stack::EMPTY, 0); }
+        // `getExperienceAmount` reads the two input stacks, not the result.
+        let xp = self.grindstone_experience(&input) + self.grindstone_experience(&additional);
+        let both = !input.is_empty() && !additional.is_empty();
+        let result = if !both {
+            let item = if !input.is_empty() { input } else { additional };
+            if !crate::enchantments::has_any_enchantments(&item) {
+                return (crate::inventory::Stack::EMPTY, 0);
+            }
+            self.grindstone_strip_curses(item)
+        } else {
+            let Some(merged) = self.grindstone_merge(&input, &additional) else {
+                return (crate::inventory::Stack::EMPTY, 0);
+            };
+            merged
+        };
+        if result.is_empty() { return (crate::inventory::Stack::EMPTY, 0); }
+        (result, xp)
+    }
+
+    fn grindstone_merge(
+        &self,
+        input: &crate::inventory::Stack,
+        additional: &crate::inventory::Stack,
+    ) -> Option<crate::inventory::Stack> {
+        if input.item != additional.item { return None; }
+        let max_damage = input.max_damage().max(additional.max_damage());
+        let remaining = (input.max_damage().saturating_sub(input.damage()))
+            .saturating_add(additional.max_damage().saturating_sub(additional.damage()))
+            .saturating_add((max_damage * 5) / 100);
+        let damageable = input.is_damageable();
+        let count = if damageable {
+            1
+        } else {
+            if input.max_stack_size() < 2 || input != additional { return None; }
+            2
+        };
+        let mut result = input.with_count(count);
+        if damageable {
+            let mut patch = crate::inventory::component_patch(&result);
+            patch.set(component_core::component_ids::MAX_DAMAGE,
+                component_core::Value::Int(max_damage as i32));
+            result = crate::inventory::Stack::with_patch(result.item?, count, patch);
+            result.set_damage_value(max_damage.saturating_sub(remaining));
+        }
+        // `mergeEnchantsFrom`: upgrade with the other item's levels, but a curse
+        // is only copied when the target does not already carry it.
+        let (component, mut levels) = crate::enchantments::crafting_enchantments(&result);
+        let (_, source) = crate::enchantments::crafting_enchantments(additional);
+        for (id, level) in source {
+            let path = self.enchantment_path(id);
+            let curse = path.as_deref().is_some_and(crate::enchantments::is_curse);
+            if curse && levels.get(&id).copied().unwrap_or(0) != 0 { continue; }
+            let entry = levels.entry(id).or_insert(0);
+            *entry = (*entry).max(level);
+        }
+        let mut patch = crate::inventory::component_patch(&result);
+        patch.set(component, component_core::Value::Enchantments(levels));
+        result = crate::inventory::Stack::with_patch(result.item?, result.count, patch);
+        Some(self.grindstone_strip_curses(result))
+    }
+
+    /// `removeNonCursesFrom`: drop every non-curse enchantment, demote an
+    /// emptied enchanted book back to a book, and recompute `REPAIR_COST`.
+    fn grindstone_strip_curses(&self, mut item: crate::inventory::Stack) -> crate::inventory::Stack {
+        let (component, levels) = crate::enchantments::crafting_enchantments(&item);
+        let kept: std::collections::BTreeMap<u32, u32> = levels.into_iter()
+            .filter(|(id, _)| self.enchantment_path(*id).as_deref().is_some_and(crate::enchantments::is_curse))
+            .collect();
+        let is_enchanted_book = crate::items::item_registry()
+            .name_of(item.item.unwrap_or(0) as usize) == Some("enchanted_book");
+        if is_enchanted_book && kept.is_empty() {
+            if let Some(book) = crate::items::item_registry().id_of("book") {
+                item = crate::inventory::Stack::of(book as u32, 1);
+            }
+        }
+        let mut patch = crate::inventory::component_patch(&item);
+        patch.set(component, component_core::Value::Enchantments(kept.clone()));
+        let Some(id) = item.item else { return item };
+        item = crate::inventory::Stack::with_patch(id, item.count, patch);
+        let mut repair_cost = 0i32;
+        for _ in 0..kept.len() {
+            repair_cost = repair_cost.saturating_mul(2).saturating_add(1);
+        }
+        item.set_repair_cost(repair_cost);
+        item
+    }
+
+    /// `GrindstoneMenu.getExperienceFromItem`: the sum of `getMinCost(level)`
+    /// over the non-curse enchantments.
+    fn grindstone_experience(&self, item: &crate::inventory::Stack) -> i32 {
+        let (_, levels) = crate::enchantments::crafting_enchantments(item);
+        levels.into_iter()
+            .filter(|(id, _)| self.enchantment_path(*id).as_deref().is_some_and(|path| !crate::enchantments::is_curse(path)))
+            .map(|(id, level)| crate::enchantments::min_cost_of_registry_id(
+                id, level, self.component_context.as_ref()))
+            .sum()
+    }
+
+    fn enchantment_path(&self, registry_id: u32) -> Option<String> {
+        let name = self.component_context
+            .name_by_registry("minecraft:enchantment", registry_id)
+            .map(|name| name.strip_prefix("minecraft:").unwrap_or(name).to_string())
+            .or_else(|| crate::enchantments::ENCHANTMENTS.by_id(registry_id as usize)
+                .map(|enchantment| enchantment.path.to_string()))?;
+        Some(name)
+    }
+
+    /// Apply one click to the open `GrindstoneMenu`.
+    pub fn click_grindstone(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let (container_id, state_id) = {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::Grindstone { return None; }
+            (menu.container_id, menu.state_id)
+        };
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::GRINDSTONE_SLOTS as i16 + 36,
+            kind: Some(crate::containers::MenuKind::Grindstone),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let inputs_before = self.grindstone_sessions.get(&key).cloned()
+            .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+        let result_before = self.grindstone_result_preview(inputs_before[0].clone(), inputs_before[1].clone());
+        let result_initial = result_before.0.clone();
+        let (updates, carried, dropped, applied, awarded_xp) = {
+            let menu = self.menus.get_mut(&key)?;
+            let inv = self.inventories.entry(key).or_default();
+            let inputs = self.grindstone_sessions.entry(key)
+                .or_insert([crate::inventory::Stack::EMPTY; 2]);
+            let mut drag = std::mem::take(&mut menu.quick_craft);
+            let mut view = GrindstoneMenuView { inputs, result: result_initial.clone(), inv };
+            let effect = crate::containers::apply_click_with_drag(
+                &mut view, &mut menu.carried, &mut drag, click);
+            menu.quick_craft = drag;
+            let mut changed = effect.changed;
+            let took_result = changed.contains(&crate::containers::GRINDSTONE_RESULT_SLOT)
+                && !result_before.0.is_empty();
+            let inv = self.inventories.get(&key).expect("inventory entry");
+            let slots = [crate::inventory::Stack::EMPTY, crate::inventory::Stack::EMPTY,
+                crate::inventory::Stack::EMPTY];
+            let updates: Vec<(i16, crate::inventory::Stack)> = changed.iter()
+                .map(|&slot| (slot, crate::containers::read_menu_slot(
+                    crate::containers::MenuKind::Grindstone,
+                    &slots,
+                    inv,
+                    slot,
+                )))
+                .collect();
+            let applied = !changed.is_empty() || !effect.dropped.is_empty();
+            if applied {
+                if let Some(inv) = self.inventories.get_mut(&key) { inv.dirty = true; }
+            }
+            let awarded_xp = if took_result { result_before.1 } else { 0 };
+            (updates, menu.carried.clone(), effect.dropped, applied, awarded_xp)
+        };
+        // Recompute the derived result from the authoritative post-click inputs
+        // and fold it into the slot updates (`createResult` + `broadcastChanges`).
+        let inputs_after = self.grindstone_sessions.get(&key).cloned()
+            .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+        let result_after = self.grindstone_result_preview(
+            inputs_after[0].clone(), inputs_after[1].clone()).0;
+        let mut updates = updates;
+        if applied {
+            let changed_slots: Vec<i16> = updates.iter().map(|(slot, _)| *slot).collect();
+            for (slot, stack) in [
+                (crate::containers::GRINDSTONE_INPUT_SLOT, inputs_after[0].clone()),
+                (crate::containers::GRINDSTONE_ADDITIONAL_SLOT, inputs_after[1].clone()),
+            ] {
+                if changed_slots.contains(&slot) {
+                    if let Some(entry) = updates.iter_mut().find(|(s, _)| *s == slot) {
+                        entry.1 = stack;
+                    }
+                }
+            }
+            if !updates.iter().any(|(slot, _)| *slot == crate::containers::GRINDSTONE_RESULT_SLOT) {
+                updates.push((crate::containers::GRINDSTONE_RESULT_SLOT, result_after.clone()));
+            } else if let Some(entry) = updates.iter_mut()
+                .find(|(slot, _)| *slot == crate::containers::GRINDSTONE_RESULT_SLOT) {
+                entry.1 = result_after.clone();
+            }
+        }
+        self.spawn_menu_drops(key, &dropped);
+        if awarded_xp > 0 {
+            // `ExperienceOrb.award`: half the value, plus `nextInt(half)`.
+            let half = (awarded_xp + 1) / 2;
+            let bonus = if half > 0 { (self.next_item_random() * f64::from(half)) as i32 } else { 0 };
+            let pos = self.menus.get(&key).map(|menu| (
+                f64::from(menu.pos.0) + 0.5,
+                f64::from(menu.pos.1) + 0.5,
+                f64::from(menu.pos.2) + 0.5,
+            )).unwrap_or((0.0, 64.0, 0.0));
+            self.award_experience_at(pos, half + bonus);
         }
         let state = if applied {
             match self.menus.get_mut(&key) {
@@ -7730,6 +7969,9 @@ impl BlockWorld {
             // empty (cost 0, clue/level -1) until the item slot changes.
             self.enchanting_sessions.insert(key, [crate::inventory::Stack::EMPTY; 2]);
             self.enchanting_offers.insert(key, EnchantingOffers::default());
+        } else if kind == crate::containers::MenuKind::Grindstone {
+            // `GrindstoneMenu` owns a fresh two-slot repair container.
+            self.grindstone_sessions.insert(key, [crate::inventory::Stack::EMPTY; 2]);
         } else if kind.is_furnace() {
             // R04.2c: the BE belongs to the (dimension, BlockPos), and its
             // stove kind comes from the block at that position. Opening a
@@ -7892,6 +8134,11 @@ impl BlockWorld {
                 .cloned()
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2])
                 .to_vec()
+        } else if kind == crate::containers::MenuKind::Grindstone {
+            let inputs = self.grindstone_sessions.get(&key).cloned()
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            let result = self.grindstone_result_preview(inputs[0].clone(), inputs[1].clone()).0;
+            vec![inputs[0].clone(), inputs[1].clone(), result]
         } else {
             self.block_entities.slots_of(pos).unwrap_or_default()
         };
@@ -7938,6 +8185,7 @@ impl BlockWorld {
             || kind == crate::containers::MenuKind::Stonecutter
             || kind == crate::containers::MenuKind::Anvil
             || kind == crate::containers::MenuKind::Enchanting
+            || kind == crate::containers::MenuKind::Grindstone
         {
             // The grid, stonecutter ingredient, and anvil inputs belong to this player only;
             // so no other connection can change them behind this one's back.
@@ -8457,6 +8705,11 @@ impl BlockWorld {
         if menu.kind == crate::containers::MenuKind::Enchanting {
             self.enchanting_offers.remove(&key);
             let slots = self.enchanting_sessions.remove(&key)
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            for stack in slots { self.return_menu_stack(key, &stack, at); }
+        }
+        if menu.kind == crate::containers::MenuKind::Grindstone {
+            let slots = self.grindstone_sessions.remove(&key)
                 .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
             for stack in slots { self.return_menu_stack(key, &stack, at); }
         }
@@ -28175,6 +28428,77 @@ mod player_shift_input_tests {
     }
 
     #[test]
+    fn grindstone_merges_durability_strips_enchantments_and_awards_experience() {
+        let mut world = BlockWorld::new(5153);
+        let key = 514;
+        let pos = (0, 64, 0);
+        world.set_block(pos, crate::worldgen::block_id("grindstone").unwrap());
+        let sword = ect_item("diamond_sword");
+        let sharpness = crate::enchantments::ENCHANTMENTS.id_of("sharpness").unwrap() as u32;
+        let enchanted = |damage: u32, level: u32| {
+            let mut stack = crate::inventory::Stack::damaged(sword, 1, damage);
+            let mut patch = crate::inventory::component_patch(&stack);
+            patch.set(component_core::component_ids::ENCHANTMENTS,
+                component_core::Value::Enchantments([(sharpness, level)].into_iter().collect()));
+            stack = crate::inventory::Stack::with_patch(sword, 1, patch);
+            stack
+        };
+        let first = enchanted(400, 3);
+        let second = enchanted(600, 2);
+        let max = first.max_damage();
+        world.join_inventory(key).set_slot(0, first.clone());
+        world.join_inventory(key).set_slot(1, second.clone());
+        world.open_container(key, pos, crate::containers::MenuKind::Grindstone);
+        // Hotbar 0/1 map to menu slots 30/31 in `GrindstoneMenu`.
+        for slot in [30, 0, 31, 1] {
+            let click = ect_click(&world, key, slot, crate::containers::INPUT_PICKUP);
+            world.click_grindstone(key, &click).expect("menu click");
+        }
+        assert_eq!(world.grindstone_sessions[&key][0], first);
+        assert_eq!(world.grindstone_sessions[&key][1], second);
+        let (preview, xp) = world.grindstone_result_preview(first.clone(), second.clone());
+        let expected_remaining = (max - 400) + (max - 600) + (max * 5 / 100);
+        assert_eq!(preview.damage(), max.saturating_sub(expected_remaining),
+            "mergeItems keeps both remainders plus 5% bonus");
+        assert!(!crate::enchantments::has_any_enchantments(&preview),
+            "removeNonCursesFrom strips every non-curse enchantment");
+        assert!(xp > 0, "sharpness contributes min cost experience");
+
+        // Taking the result clears both inputs and pays experience.
+        let levels_before = world.vitals.get(&key).map(|v| v.xp_total).unwrap_or(0);
+        let click = ect_click(&world, key, crate::containers::GRINDSTONE_RESULT_SLOT,
+            crate::containers::INPUT_PICKUP);
+        let outcome = world.click_grindstone(key, &click).expect("result click");
+        assert!(outcome.applied);
+        assert_eq!(world.grindstone_sessions[&key], [crate::inventory::Stack::EMPTY; 2]);
+        assert_eq!(outcome.carried.damage(), preview.damage());
+        let xp_after: i32 = world.xp_orbs.values().map(|orb| orb.value).sum();
+        assert!(xp_after > 0, "the take awards experience orbs");
+        let _ = levels_before;
+    }
+
+    #[test]
+    fn grindstone_single_enchanted_book_becomes_a_plain_book_when_stripped() {
+        let mut world = BlockWorld::new(5154);
+        let key = 515;
+        let pos = (0, 64, 0);
+        world.set_block(pos, crate::worldgen::block_id("grindstone").unwrap());
+        let book = ect_item("enchanted_book");
+        let sharpness = crate::enchantments::ENCHANTMENTS.id_of("sharpness").unwrap() as u32;
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::STORED_ENCHANTMENTS,
+            component_core::Value::Enchantments([(sharpness, 2)].into_iter().collect()));
+        let enchanted = crate::inventory::Stack::with_patch(book, 1, patch);
+        let (stripped, _) = world.grindstone_result_preview(enchanted, crate::inventory::Stack::EMPTY);
+        assert_eq!(crate::items::item_registry().name_of(stripped.item.unwrap() as usize),
+            Some("book"), "an emptied enchanted book transmutes back to a book");
+        assert!(!crate::enchantments::has_any_enchantments(&stripped));
+        // A plain item with no enchantments yields nothing.
+        let stone = crate::inventory::Stack::of(crate::worldgen::block_id("stone").unwrap(), 1);
+        assert!(world.grindstone_result_preview(stone, crate::inventory::Stack::EMPTY).0.is_empty());
+    }
+
+    #[test]
     fn enchanted_book_conversion_and_seed_survive_a_cold_reopen() {
         let dir = std::env::temp_dir().join(format!(
             "re_minecraft_enchanting_seed_{}_{}",
@@ -29156,6 +29480,115 @@ mod creative_mode_authority_tests {
 struct StonecutterMenuView<'a> {
     rt: &'a mut crate::crafting::StonecutterRuntime,
     inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+/// `GrindstoneMenu`: INPUT(0), ADDITIONAL(1), RESULT(2) then 36 player slots.
+struct GrindstoneMenuView<'a> {
+    inputs: &'a mut [crate::inventory::Stack; 2],
+    result: crate::inventory::Stack,
+    inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+impl GrindstoneMenuView<'_> {
+    fn inventory_slot(menu_slot: i16) -> Option<usize> {
+        match menu_slot {
+            3..=29 => Some((menu_slot + 6) as usize),
+            30..=38 => Some((menu_slot - 30) as usize),
+            _ => None,
+        }
+    }
+
+    fn menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+        match inv_slot {
+            9..=35 => Some(inv_slot as i16 - 6),
+            0..=8 => Some(inv_slot as i16 + 30),
+            _ => None,
+        }
+    }
+}
+
+impl crate::containers::SlotAccess for GrindstoneMenuView<'_> {
+    fn slot_count(&self) -> i16 { crate::containers::GRINDSTONE_SLOTS as i16 + 36 }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        match menu_slot {
+            crate::containers::GRINDSTONE_INPUT_SLOT => self.inputs[0].clone(),
+            crate::containers::GRINDSTONE_ADDITIONAL_SLOT => self.inputs[1].clone(),
+            crate::containers::GRINDSTONE_RESULT_SLOT => self.result.clone(),
+            _ => Self::inventory_slot(menu_slot)
+                .map(|i| self.inv.slot(i))
+                .unwrap_or(crate::inventory::Stack::EMPTY),
+        }
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        match menu_slot {
+            crate::containers::GRINDSTONE_INPUT_SLOT => self.inputs[0] = stack,
+            crate::containers::GRINDSTONE_ADDITIONAL_SLOT => self.inputs[1] = stack,
+            // The result is derived; a direct write would create items.
+            crate::containers::GRINDSTONE_RESULT_SLOT => {}
+            _ => {
+                if let Some(i) = Self::inventory_slot(menu_slot) {
+                    self.inv.set_slot(i, stack);
+                }
+            }
+        }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() { return false; }
+        match menu_slot {
+            // `GrindstoneMenu` inputs only accept damageable/enchanted items.
+            crate::containers::GRINDSTONE_INPUT_SLOT | crate::containers::GRINDSTONE_ADDITIONAL_SLOT =>
+                stack.is_damageable() || crate::enchantments::has_any_enchantments(stack),
+            crate::containers::GRINDSTONE_RESULT_SLOT => false,
+            _ => true,
+        }
+    }
+
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        if menu_slot < 0 || menu_slot >= self.slot_count() { return false; }
+        if menu_slot == crate::containers::GRINDSTONE_RESULT_SLOT { return !self.result.is_empty(); }
+        true
+    }
+
+    fn is_result_slot(&self, menu_slot: i16) -> bool {
+        menu_slot == crate::containers::GRINDSTONE_RESULT_SLOT
+    }
+
+    fn take_result(&mut self, menu_slot: i16, carried: &mut crate::inventory::Stack) -> Vec<i16> {
+        if menu_slot != crate::containers::GRINDSTONE_RESULT_SLOT { return Vec::new(); }
+        if self.result.is_empty() { return Vec::new(); }
+        // `Slot#onTake`: the player takes the result and both inputs clear.
+        *carried = self.result.clone();
+        self.inputs[0] = crate::inventory::Stack::EMPTY;
+        self.inputs[1] = crate::inventory::Stack::EMPTY;
+        vec![
+            crate::containers::GRINDSTONE_INPUT_SLOT,
+            crate::containers::GRINDSTONE_ADDITIONAL_SLOT,
+            crate::containers::GRINDSTONE_RESULT_SLOT,
+        ]
+    }
+
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let player = 3..self.slot_count();
+        match from {
+            crate::containers::GRINDSTONE_INPUT_SLOT
+            | crate::containers::GRINDSTONE_ADDITIONAL_SLOT
+            | crate::containers::GRINDSTONE_RESULT_SLOT => player.collect(),
+            3..=38 => vec![
+                crate::containers::GRINDSTONE_INPUT_SLOT,
+                crate::containers::GRINDSTONE_ADDITIONAL_SLOT,
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> { Self::menu_slot_of_inventory(inv_slot) }
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack { self.inv.slot(inv_slot) }
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
+    }
 }
 
 /// `EnchantmentMenu`: ITEM(0), LAPIS(1), then the standard 36 player slots.

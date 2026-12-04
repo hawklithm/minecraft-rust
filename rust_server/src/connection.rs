@@ -5014,6 +5014,45 @@ async fn configuration_stage(
 
                     // `EnchantmentMenu`: item/lapis slots plus the three
                     // derived offers (`enchantment` MenuType 13).
+                    let grindstone_menu = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.open_menu(player_key)
+                            .filter(|m| m.kind == crate::containers::MenuKind::Grindstone)
+                            .map(|m| m.container_id)
+                    };
+                    if let Some(container_id) = grindstone_menu {
+                        let outcome = {
+                            let mut world =
+                                state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.click_grindstone(player_key, &click)
+                        };
+                        let Some(outcome) = outcome else {
+                            continue;
+                        };
+                        for (slot, stack) in &outcome.updates {
+                            let payload = crate::inventory::encode_set_slot(
+                                container_id,
+                                outcome.state_id,
+                                *slot as i32,
+                                stack,
+                            );
+                            let _ =
+                                conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                        }
+                        if outcome.applied || outcome.needs_full_resync() {
+                            {
+                                let mut world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(inv) = world.inventories.get_mut(&player_key) {
+                                    inv.dirty = true;
+                                }
+                            }
+                            sync_menu(conn, &state, player_key).await;
+                            sync_inventory(conn, &state, player_key).await;
+                        }
+                        continue;
+                    }
+
                     let enchanting_menu = {
                         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         world.open_menu(player_key)

@@ -82,6 +82,13 @@ pub const MENU_ENCHANTMENT: u32 = 13;
 pub const ENCHANTING_SLOTS: usize = 2;
 pub const ENCHANTING_ITEM_SLOT: i16 = 0;
 pub const ENCHANTING_LAPIS_SLOT: i16 = 1;
+/// `MenuType.GRINDSTONE` registry id (`anvil` = 8, `grindstone` = 15).
+pub const MENU_GRINDSTONE: u32 = 15;
+/// `GrindstoneMenu`: INPUT(0) + ADDITIONAL(1) + RESULT(2).
+pub const GRINDSTONE_SLOTS: usize = 3;
+pub const GRINDSTONE_INPUT_SLOT: i16 = 0;
+pub const GRINDSTONE_ADDITIONAL_SLOT: i16 = 1;
+pub const GRINDSTONE_RESULT_SLOT: i16 = 2;
 /// `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
 pub const FURNACE_SLOTS: usize = 3;
 /// `AbstractFurnaceMenu` data slots (`ContainerData` indices).
@@ -137,6 +144,8 @@ pub enum MenuKind {
     Stonecutter,
     /// `EnchantmentMenu`: item + lapis, with three derived offers.
     Enchanting,
+    /// `GrindstoneMenu`: two inputs and a derived result.
+    Grindstone,
 }
 
 impl MenuKind {
@@ -155,6 +164,7 @@ impl MenuKind {
             // `StonecutterMenu`: INPUT(0) + RESULT(1).
             MenuKind::Stonecutter => STONECUTTER_SLOTS,
             MenuKind::Enchanting => ENCHANTING_SLOTS,
+            MenuKind::Grindstone => GRINDSTONE_SLOTS,
         }
     }
 
@@ -172,6 +182,7 @@ impl MenuKind {
             MenuKind::Anvil => MENU_ANVIL,
             MenuKind::Stonecutter => MENU_STONECUTTER,
             MenuKind::Enchanting => MENU_ENCHANTMENT,
+            MenuKind::Grindstone => MENU_GRINDSTONE,
         }
     }
 
@@ -189,6 +200,7 @@ impl MenuKind {
             MenuKind::Anvil => "Repair & Name",
             MenuKind::Stonecutter => "Stonecutter",
             MenuKind::Enchanting => "Enchant",
+            MenuKind::Grindstone => "Repair & Disenchant",
         }
     }
 
@@ -211,6 +223,7 @@ impl MenuKind {
             // persistent block entity. `open_container` handles it specially.
             MenuKind::Anvil => ContainerKind::Chest,
             MenuKind::Enchanting => ContainerKind::Chest,
+            MenuKind::Grindstone => ContainerKind::Chest,
         }
     }
 
@@ -227,6 +240,7 @@ impl MenuKind {
             "anvil" | "chipped_anvil" | "damaged_anvil" => Some(MenuKind::Anvil),
             "stonecutter" => Some(MenuKind::Stonecutter),
             "enchanting_table" => Some(MenuKind::Enchanting),
+            "grindstone" => Some(MenuKind::Grindstone),
             _ => None,
         }
     }

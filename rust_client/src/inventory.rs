@@ -29,6 +29,8 @@ pub const FURNACE_MENU_TYPES: [u32; 3] = [10, 14, 22]; // blast furnace, furnace
 pub const BREWING_MENU_TYPE: u32 = 11;
 /// `MenuType.ENCHANTMENT` registry id (14th registration).
 pub const ENCHANTMENT_MENU_TYPE: u32 = 13;
+/// `MenuType.GRINDSTONE` registry id (`anvil` = 8).
+pub const GRINDSTONE_MENU_TYPE: u32 = 15;
 /// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
 pub const SLOT_OUTSIDE: i16 = -999;
 /// `ContainerInput` ids.
@@ -238,6 +240,7 @@ impl Window {
             10 | 14 | 22 => 3, // Blast furnace / furnace / smoker
             BREWING_MENU_TYPE => 5,
             ENCHANTMENT_MENU_TYPE => 2, // Enchantment: item + lapis
+            GRINDSTONE_MENU_TYPE => 3, // Grindstone: two inputs + result
             16 => 5,
             19 => 3,  // Merchant: two inputs + result
             24 => 2,  // Stonecutter: input + selected result
@@ -483,6 +486,7 @@ impl InventoryState {
             BREWING_MENU_TYPE | 16 => 5 + 36,
             24 => 2 + 36,
             ENCHANTMENT_MENU_TYPE => 2 + 36,
+            GRINDSTONE_MENU_TYPE => 3 + 36,
             _ => 36,
         };
         self.window = Some(Window {
@@ -942,6 +946,11 @@ impl WindowLayout {
             13 => {
                 add(0, 15.0, 47.0); // item to enchant
                 add(1, 35.0, 47.0); // lapis lazuli
+            }
+            15 => {
+                add(0, 49.0, 19.0); // input
+                add(1, 49.0, 40.0); // additional input
+                add(2, 129.0, 34.0); // result
             }
             _ => {
                 for slot in 0..container {

@@ -227,6 +227,54 @@ fn compatible(left: &str, right: &str) -> bool {
     !exclusive(left, right) && !exclusive(right, left)
 }
 
+/// `EnchantmentTags.CURSE` (`#minecraft:curse`): the two curse enchantments.
+pub fn is_curse(path: &str) -> bool {
+    matches!(path, "binding_curse" | "vanishing_curse")
+}
+
+/// `EnchantmentHelper.hasAnyEnchantments`: a non-empty `ENCHANTMENTS` or
+/// `STORED_ENCHANTMENTS` component.
+pub fn has_any_enchantments(stack: &crate::inventory::Stack) -> bool {
+    let levels = |id: u32| match stack.effective_value(id) {
+        Some(component_core::Value::Enchantments(levels)) => levels.clone(),
+        _ => Default::default(),
+    };
+    !levels(component_core::component_ids::ENCHANTMENTS).is_empty()
+        || !levels(component_core::component_ids::STORED_ENCHANTMENTS).is_empty()
+}
+
+/// The enchantment map a grindstone merges or strips: `ENCHANTMENTS` for a
+/// normal item and `STORED_ENCHANTMENTS` for an enchanted book.
+pub fn crafting_enchantments(stack: &crate::inventory::Stack)
+    -> (u32, std::collections::BTreeMap<u32, u32>) {
+    let stored = component_core::component_ids::STORED_ENCHANTMENTS;
+    if let Some(component_core::Value::Enchantments(levels)) = stack.effective_value(stored) {
+        if !levels.is_empty() { return (stored, levels.clone()); }
+    }
+    let plain = component_core::component_ids::ENCHANTMENTS;
+    match stack.effective_value(plain) {
+        Some(component_core::Value::Enchantments(levels)) => (plain, levels.clone()),
+        _ => (plain, Default::default()),
+    }
+}
+
+/// `Enchantment.getMinCost(level)` for a runtime registry id, used by the
+/// grindstone's experience award. Unknown ids contribute nothing.
+pub fn min_cost_of_registry_id(registry_id: u32, level: u32,
+    context: &component_core::registry_context::RegistryContext) -> i32 {
+    let path = match context.name_by_registry("minecraft:enchantment", registry_id) {
+        Some(name) => name.strip_prefix("minecraft:").unwrap_or(name).to_string(),
+        None => match ENCHANTMENTS.by_id(registry_id as usize) {
+            Some(enchantment) => enchantment.path.to_string(),
+            None => return 0,
+        },
+    };
+    ENCHANTMENTS.id_of(&path)
+        .and_then(|id| ENCHANTMENTS.by_id(id))
+        .map(|enchantment| enchantment.min_cost.value_at_level(level.min(u32::from(u8::MAX)) as u8) as i32)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone)]
 pub struct EnchantmentRegistry {
     registry: Registry<Enchantment>,
