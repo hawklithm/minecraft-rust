@@ -489,6 +489,45 @@ mod tests {
     }
 
     #[test]
+    fn local_give_command_grants_target_and_persists_inventory() {
+        use md5::Digest;
+        let world = TestWorld::new();
+        let mut settings = config(&world);
+        settings.world_preset = rust_server::WorldPreset::Flat;
+        settings.allow_commands = true;
+        let mut server = IntegratedServerController::start(settings).unwrap();
+        wait_ready(&mut server);
+        let stream = server.take_host_stream().expect("host socket");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (result, live) = crate::client::LiveClient::connect_local(stream, "GiveOwner").await;
+            assert!(result.finish_configuration);
+            let mut live = live.expect("host joined");
+            let (id, payload) = crate::chat::encode_submission("/give @s minecraft:diamond 3", 0, 0).unwrap();
+            live.send_game_packet(id, &payload).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::Packet { id, payload } = event {
+                            if id == crate::packet_ids::CB_SYSTEM_CHAT
+                                && String::from_utf8_lossy(&payload).contains("Gave diamond x3") { return; }
+                        }
+                    }
+                }
+            }).await.expect("give command response");
+        });
+        wait_stopped(&mut server).expect("save player inventory");
+        let mut hash = md5::Md5::new();
+        hash.update(b"OfflinePlayer:GiveOwner");
+        let mut uuid: [u8; 16] = hash.finalize().into();
+        uuid[6] = (uuid[6] & 0x0f) | 0x30;
+        uuid[8] = (uuid[8] & 0x3f) | 0x80;
+        let mut storage = rust_server::WorldStorage::try_open_with_seed(&world.0, 42).unwrap();
+        let player = storage.load_player_uuid_checked(&uuid).unwrap().expect("saved owner");
+        assert_eq!(player.inventory.total_items(), 3);
+    }
+
+    #[test]
     fn normal_live_client_admission_saves_uuid_player_and_reopens_world() {
         use md5::Digest;
 

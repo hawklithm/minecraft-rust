@@ -9059,6 +9059,16 @@ fn dispatch_command(
         let parts = command.split_whitespace().skip(1).collect::<Vec<_>>();
         return Some(gamemode_command(state, player.map(|(uuid, _)| uuid), &parts));
     }
+    if command.split_whitespace().next() == Some("give") {
+        let parts = command.split_whitespace().skip(1).collect::<Vec<_>>();
+        // Keep the historical console probe syntax while routing standard
+        // target-first commands and every player command through the real path.
+        let legacy_console = player.is_none() && (parts.len() == 1
+            || (parts.len() == 2 && parts[1].parse::<u32>().is_ok()));
+        if !legacy_console {
+            return Some(give_command(state, player.map(|(uuid, _)| uuid), &parts));
+        }
+    }
 
     match player {
         None => Some(run_command_unchecked(state, command)),
@@ -9096,9 +9106,24 @@ fn gamemode_command(state: &Arc<ServerState>, source: Option<[u8; 16]>, parts: &
     };
     if parts.len() > 2 { return "Too many arguments".into(); }
     let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
+    let targets = match resolve_command_players(&world, source, parts.get(1).copied().unwrap_or("@s")) {
+        Ok(targets) => targets, Err(error) => return error,
+    };
+    let mut changed = 0;
+    for key in targets {
+        if world.player_vitals(key).is_some_and(|vitals| vitals.game_mode != mode) {
+            world.set_player_game_mode(key, mode);
+            changed += 1;
+        }
+    }
+    if changed == 0 { "No players changed game mode".into() }
+    else { format!("Set game mode to {} for {changed} player(s)", mode.name()) }
+}
+
+fn resolve_command_players(world: &crate::block_interaction::BlockWorld, source: Option<[u8; 16]>, target: &str) -> Result<Vec<u64>, String> {
     let source_key = source.and_then(|uuid| world.player_uuids.iter()
-        .find_map(|(&key, &candidate)| (candidate == uuid).then_some(key)));
-    let target = parts.get(1).copied().unwrap_or("@s");
+        .find_map(|(&key, &candidate)| (candidate == uuid
+            && world.player_names.contains_key(&key) && world.inventories.contains_key(&key)).then_some(key)));
     let online = world.player_names.iter()
         .filter(|(key, _)| world.inventories.contains_key(key))
         .map(|(&key, name)| (key, name.clone())).collect::<Vec<_>>();
@@ -9113,18 +9138,56 @@ fn gamemode_command(state: &Arc<ServerState>, source: Option<[u8; 16]>, parts: &
         }).into_iter().collect(),
         name if !name.starts_with('@') => online.iter().filter_map(|(key, player)|
             player.eq_ignore_ascii_case(name).then_some(*key)).collect(),
-        _ => return "Unsupported player selector".into(),
+        _ => return Err("Unsupported player selector".into()),
     };
-    if targets.is_empty() { return "No matching player".into(); }
-    let mut changed = 0;
-    for key in targets {
-        if world.player_vitals(key).is_some_and(|vitals| vitals.game_mode != mode) {
-            world.set_player_game_mode(key, mode);
-            changed += 1;
+    if targets.is_empty() { Err("No matching player".into()) } else { Ok(targets) }
+
+}
+
+fn give_command(state: &Arc<ServerState>, source: Option<[u8; 16]>, parts: &[&str]) -> String {
+    if !(2..=3).contains(&parts.len()) { return "Usage: give <targets> <item> [count]".into(); }
+    let name = parts[1].strip_prefix("minecraft:").unwrap_or(parts[1]);
+    let Some(item) = crate::block_interaction::item_id_of(name).map(|id| id as u32) else {
+        return format!("Unknown item: {}", parts[1]);
+    };
+    let prototype = crate::inventory::Stack::of(item, 1);
+    if prototype.is_empty() { return format!("Cannot give item: {}", parts[1]); }
+    let count = match parts.get(2) {
+        None => 1,
+        Some(value) => match value.parse::<u32>() {
+            Ok(value) if value > 0 && value <= i32::MAX as u32 => value,
+            _ => return "Count must be a positive integer".into(),
+        },
+    };
+    let max_stack = prototype.max_stack_size();
+    if max_stack == 0 || count > max_stack.saturating_mul(100) {
+        return format!("Cannot give more than {} of this item", max_stack.saturating_mul(100));
+    }
+    let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
+    let targets = match resolve_command_players(&world, source, parts[0]) {
+        Ok(targets) => targets, Err(error) => return error,
+    };
+    // If a detached/test player cannot spawn a remainder, reject before any
+    // mutation instead of silently destroying items.
+    for key in &targets {
+        if !world.players.contains_key(key) && world.inventories[key].space_for(&prototype) < count {
+            return "Player position unavailable for overflow".into();
         }
     }
-    if changed == 0 { "No players changed game mode".into() }
-    else { format!("Set game mode to {} for {changed} player(s)", mode.name()) }
+    for &key in &targets {
+        let mut remaining = count;
+        while remaining > 0 {
+            let batch = remaining.min(max_stack);
+            remaining -= batch;
+            let left = world.inventories.get_mut(&key).expect("resolved online inventory").add(item, batch);
+            if left > 0 {
+                let dropped = world.drop_from_player(key, crate::inventory::Stack::of(item, left), false, false)
+                    .expect("resolved player position was checked");
+                if let Some(entity) = world.dropped_items.get_mut(&dropped) { entity.pickup_delay = 0; }
+            }
+        }
+    }
+    format!("Gave {name} x{count} to {} player(s)", targets.len())
 }
 
 fn is_stop_command(command: &str) -> bool {
@@ -9186,6 +9249,44 @@ mod dispatch_player_command_tests {
         assert_eq!(run_command(&state, "gamemode survival"), "No matching player");
         assert!(run_command(&state, "gamemode survival @a").contains("2 player"));
         assert!(dispatch_command(&state, CommandSource::Player { uuid: [0x22; 16], name: "Alice" }, "gamemode creative").unwrap().contains("permission"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn give_targets_players_validates_counts_and_preserves_overflow() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            for (key, name, uuid) in [(1, "Gamemaster", [0x11; 16]), (2, "Alice", [0x22; 16])] {
+                world.register_player_name(key, name);
+                world.player_uuids.insert(key, uuid);
+                world.set_player_pos(key, (key as f64, 65.0, 0.0));
+                world.join_inventory(key);
+            }
+        }
+        let source = CommandSource::Player { uuid: [0x11; 16], name: "Gamemaster" };
+        assert!(dispatch_command(&state, source, "give @s minecraft:diamond 3").unwrap().contains("x3"));
+        {
+            let mut world = state.world.lock().unwrap();
+            assert_eq!(world.inventories[&1].total_items(), 3);
+            assert_eq!(world.inventories[&2].total_items(), 0);
+            let dirt = crate::block_interaction::item_id_of("dirt").unwrap() as u32;
+            for slot in 0..crate::inventory::MAIN_SLOT_COUNT {
+                world.inventories.get_mut(&2).unwrap().set_slot(slot, crate::inventory::Stack::of(dirt, 64));
+            }
+        }
+        assert!(dispatch_command(&state, source, "give Alice diamond 70").unwrap().contains("x70"));
+        {
+            let world = state.world.lock().unwrap();
+            let mut drops: Vec<_> = world.dropped_items.values().map(|item| (item.stack.count(), item.pickup_delay)).collect();
+            drops.sort_unstable();
+            assert_eq!(drops, vec![(6, 0), (64, 0)]);
+        }
+        assert!(dispatch_command(&state, source, "give Alice diamond 6401").unwrap().contains("more than"));
+        assert!(dispatch_command(&state, source, "give Alice diamond 0").unwrap().contains("positive"));
+        assert!(dispatch_command(&state, source, "give Alice diamond[bad=1]").unwrap().contains("Unknown item"));
+        assert!(dispatch_command(&state, CommandSource::Player { uuid: [0x22; 16], name: "Alice" }, "give @s diamond")
+            .unwrap().contains("permission"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9254,11 +9355,11 @@ mod dispatch_player_command_tests {
             Some("0 player(s) online"),
             "Native ListPlayersCommand has no root permission predicate",
         );
-        assert!(player_command_allowed(None, "sim"),
-            "unclassified roots retain legacy behavior pending Native permission evidence");
+        assert!(!player_command_allowed(None, "sim"),
+            "unregistered internal probes are unavailable to players");
 
         assert_eq!(
-            dispatch_command(&state, CommandSource::Player { uuid: gamemaster, name: "Gamemaster" }, "give stone 2")
+            dispatch_command(&state, CommandSource::Player { uuid: gamemaster, name: "Gamemaster" }, "give Viewer stone 2")
                 .as_deref(),
             Some("Gave stone x2 to 1 player(s)"),
         );
