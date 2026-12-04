@@ -739,6 +739,85 @@ pub const PLAYER_EYE_HEIGHT: f64 = 1.6200000047683716;
 /// attribute runtime does not yet model this attribute or its modifiers.
 pub const PLAYER_BLOCK_INTERACTION_RANGE: f64 = 4.5;
 
+/// Native `Player#getDefaultDimensions` standing box (`EntityDimensions`):
+/// 0.6 wide, 1.8 tall, centred on the reported position.
+pub fn player_aabb(pos: (f64, f64, f64)) -> crate::core::Aabb {
+    crate::core::Aabb::new(
+        pos.0 - 0.3,
+        pos.1,
+        pos.2 - 0.3,
+        pos.0 + 0.3,
+        pos.1 + 1.8,
+        pos.2 + 0.3,
+    )
+}
+
+/// A mob's box from its `EntityType` dimensions (`EntityType.width`/`height`),
+/// centred on its reported position.
+pub fn mob_aabb(pos: (f64, f64, f64), entity_type: u32) -> crate::core::Aabb {
+    let (width, height) = crate::entity_types::ENTITY_TYPES
+        .by_id(entity_type as usize)
+        .map(|kind| (f64::from(kind.width), f64::from(kind.height)))
+        .unwrap_or((0.6, 1.8));
+    let half = width / 2.0;
+    crate::core::Aabb::new(
+        pos.0 - half,
+        pos.1,
+        pos.2 - half,
+        pos.0 + half,
+        pos.1 + height,
+        pos.2 + half,
+    )
+}
+
+/// `Minecart#getBoundingBox`: 0.98 wide, 0.7 tall, centred on the cart.
+pub fn minecart_aabb(pos: (f64, f64, f64)) -> crate::core::Aabb {
+    crate::core::Aabb::new(
+        pos.0 - 0.49,
+        pos.1,
+        pos.2 - 0.49,
+        pos.0 + 0.49,
+        pos.1 + 0.7,
+        pos.2 + 0.49,
+    )
+}
+
+/// `ItemEntity#getBoundingBox`: 0.25 x 0.25 x 0.25 centred on the entity.
+pub fn item_entity_aabb(pos: (f64, f64, f64)) -> crate::core::Aabb {
+    crate::core::Aabb::new(
+        pos.0 - 0.125,
+        pos.1,
+        pos.2 - 0.125,
+        pos.0 + 0.125,
+        pos.1 + 0.25,
+        pos.2 + 0.125,
+    )
+}
+
+/// `ExperienceOrb#getBoundingBox`: 0.5 x 0.5 x 0.5 centred on the entity.
+pub fn xp_orb_aabb(pos: (f64, f64, f64)) -> crate::core::Aabb {
+    crate::core::Aabb::new(
+        pos.0 - 0.25,
+        pos.1,
+        pos.2 - 0.25,
+        pos.0 + 0.25,
+        pos.1 + 0.5,
+        pos.2 + 0.25,
+    )
+}
+
+/// `AbstractArrow#getBoundingBox`: 0.5 x 0.5 x 0.5 centred on the arrow.
+pub fn arrow_aabb(pos: (f64, f64, f64)) -> crate::core::Aabb {
+    crate::core::Aabb::new(
+        pos.0 - 0.25,
+        pos.1,
+        pos.2 - 0.25,
+        pos.0 + 0.25,
+        pos.1 + 0.5,
+        pos.2 + 0.25,
+    )
+}
+
 /// Resolve an item registry id by
 /// path (for tests and the connection layer).
 pub fn item_id_of(name: &str) -> Option<usize> {
@@ -4748,6 +4827,138 @@ impl BlockWorld {
 
     pub fn take_game_events(&mut self) -> Vec<(u8, f32)> {
         std::mem::take(&mut self.pending_game_events)
+    }
+
+    /// MC30-02: the entity facts `SB_ATTACK` admission needs, mirroring the
+    /// target lookup in `ServerGamePacketListenerImpl#handleAttack`.
+    ///
+    /// Returns `(class, bounds, block_position)` or `None` when no tracked
+    /// entity carries that id (vanilla's `target == null` early return).
+    pub fn attack_target_facts(
+        &self,
+        player_key: u64,
+        target_id: u32,
+    ) -> Option<(
+        crate::attack_admission::AttackTargetClass,
+        crate::core::Aabb,
+        (i32, i32, i32),
+    )> {
+        // `target == this.player` is the invalid-entity branch, not a missing id.
+        if self.player_entity_ids.get(&player_key).copied() == Some(target_id) {
+            let pos = self.players.get(&player_key).copied().unwrap_or((0.0, 64.0, 0.0));
+            return Some((
+                crate::attack_admission::AttackTargetClass::SelfEntity,
+                player_aabb(pos),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+            ));
+        }
+        if let Some(mob) = self.mobs.get(&target_id) {
+            let pos = mob.pos();
+            return Some((
+                crate::attack_admission::AttackTargetClass::Mob,
+                mob_aabb(pos, mob.entity_type),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+            ));
+        }
+        if let Some(cart) = self.minecarts.get(&target_id) {
+            let pos = cart.pos();
+            return Some((
+                crate::attack_admission::AttackTargetClass::Other,
+                minecart_aabb(pos),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+            ));
+        }
+        if let Some(item) = self.dropped_items.get(&target_id) {
+            return Some((
+                crate::attack_admission::AttackTargetClass::ItemEntity,
+                item_entity_aabb(item.pos),
+                (
+                    item.pos.0.floor() as i32,
+                    item.pos.1.floor() as i32,
+                    item.pos.2.floor() as i32,
+                ),
+            ));
+        }
+        if let Some(orb) = self.xp_orbs.get(&target_id) {
+            let pos = (orb.x, orb.y, orb.z);
+            return Some((
+                crate::attack_admission::AttackTargetClass::ExperienceOrb,
+                xp_orb_aabb(pos),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+            ));
+        }
+        if let Some(arrow) = self.projectiles.get(&target_id) {
+            let pos = (arrow.x, arrow.y, arrow.z);
+            // `AbstractArrow#isAttackable` is false while the arrow is still in
+            // a block; a flying arrow can be attacked (and bounced).
+            return Some((
+                crate::attack_admission::AttackTargetClass::Arrow {
+                    attackable: !arrow.in_ground,
+                },
+                arrow_aabb(pos),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+            ));
+        }
+        None
+    }
+
+    /// `ServerPlayer#isWithinAttackRange` for the player's main hand.
+    pub fn player_within_attack_range(
+        &self,
+        player_key: u64,
+        target_id: u32,
+        buffer: f64,
+    ) -> bool {
+        let Some((_, bounds, _)) = self.attack_target_facts(player_key, target_id) else {
+            return false;
+        };
+        let pos = self.players.get(&player_key).copied().unwrap_or((0.0, 64.0, 0.0));
+        let eye = (pos.0, pos.1 + PLAYER_EYE_HEIGHT, pos.2);
+        let creative = self
+            .vitals
+            .get(&player_key)
+            .map(|v| v.game_mode == crate::vitals::GameMode::Creative)
+            .unwrap_or(false);
+        // No weapon `ATTACK_RANGE` component is modelled yet, so every item
+        // uses `AttackRange.defaultFor(player)` off ENTITY_INTERACTION_RANGE.
+        crate::attack_admission::is_within_attack_range(
+            eye,
+            &bounds,
+            buffer,
+            creative,
+            None,
+            crate::attack_admission::DEFAULT_ENTITY_INTERACTION_RANGE,
+        )
+    }
+
+    /// `Player#cannotAttackWithItem(mainHand, 5)` for the player's main hand.
+    pub fn player_cannot_attack_with_item(&self, player_key: u64) -> bool {
+        let held = self.held_item_name(player_key);
+        let minimum = self
+            .inventories
+            .get(&player_key)
+            .and_then(|inv| {
+                match inv
+                    .held()
+                    .effective_value(component_core::component_ids::MINIMUM_ATTACK_CHARGE)
+                {
+                    Some(component_core::Value::Float(bits)) => {
+                        Some(f32::from_bits(bits.to_bits()))
+                    }
+                    _ => None,
+                }
+            })
+            .unwrap_or(0.0);
+        if minimum <= 0.0 {
+            return false;
+        }
+        let delay = crate::damage::attack_delay_ticks(held);
+        let ticks = self
+            .attack_ticks
+            .get(&player_key)
+            .copied()
+            .unwrap_or(delay.ceil() as u32);
+        crate::attack_admission::cannot_attack_with_item(minimum, ticks, delay, 5)
     }
 
     /// MC30-02: server-side fall damage from the client-reported
