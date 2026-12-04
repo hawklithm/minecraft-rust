@@ -315,8 +315,8 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
     if world.player_vitals(attacker).is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator)
         || world.player_cannot_attack_with_item(attacker) { return; }
     let Some(stack) = world.inventories.get(&attacker).map(|inventory| inventory.held()) else { return };
-    if !matches!(stack.effective_value(component_core::component_ids::PIERCING_WEAPON),
-        Some(component_core::Value::PiercingWeapon(_))) { return; }
+    let Some(component_core::Value::PiercingWeapon(weapon)) =
+        stack.effective_value(component_core::component_ids::PIERCING_WEAPON) else { return };
     let (Some(&entity_id), Some(&position)) = (world.player_entity_ids.get(&attacker), world.players.get(&attacker)) else { return };
     let targets = crate::piercing::living_targets(world, attacker);
     let base = world.player_attack_damage(attacker);
@@ -330,7 +330,10 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
         direct_entity: Some(entity_id as i32), cause_kind: crate::damage::DamageEntityKind::Player,
         ..crate::damage::DamageSource::of_type(damage_type)
     };
+    let mut hit_something = false;
     for target in targets {
+        // Native reports a hit when knockback is requested even if damage is rejected.
+        hit_something |= weapon.deals_knockback;
         let (sharp, smite, bane) = world.inventories.get(&attacker)
             .map(|inventory| crate::enchantments::damage_enchantment_levels(&inventory.held())).unwrap_or((0, 0, 0));
         let target_path = match target {
@@ -348,12 +351,14 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
                 let Some(&id) = world.player_entity_ids.get(&key) else { continue };
                 let Some(&pos) = world.players.get(&key) else { continue };
                 if let Some(outcome) = world.hurt_player(key, amount, &source) {
+                    hit_something = true;
                     finish_melee_hit(world, attacker, outcome.health_lost);
                     publish_player_melee_hit(world, key, id, pos, &source, &outcome);
                 }
             }
             crate::piercing::Target::Mob(id) => {
                 if let Some(hit) = world.hurt_mob(id, amount, &source) {
+                    hit_something = true;
                     finish_melee_hit(world, attacker, hit.outcome.health_lost);
                     world.broadcast_entity(CB_DAMAGE_EVENT, crate::damage::encode_damage_event(id as i32, &source, source.position), hit.pos, 160.0);
                     if hit.outcome.took_full_damage {
@@ -378,6 +383,10 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
         }
     }
     world.reset_attack_ticks(attacker);
+    if hit_something {
+        if let Some(sound) = &weapon.hit_sound { world.play_piercing_sound(attacker, sound, false); }
+    }
+    if let Some(sound) = &weapon.sound { world.play_piercing_sound(attacker, sound, true); }
     world.broadcast_entity(CB_ANIMATE, crate::block_interaction::encode_animate(entity_id, 0), position, 160.0);
 }
 
@@ -5484,6 +5493,55 @@ mod piercing_sb_attack_gate_tests {
         let mut payload = Vec::new();
         crate::protocol::write_varint(&mut payload, id);
         payload
+    }
+
+    #[test]
+    fn stab_component_sounds_reach_expected_listeners_on_miss_and_hit() {
+        let mut world = BlockWorld::new(9);
+        world.get_or_generate(0, 0);
+        for x in 5..=10 { for y in 99..=103 { for z in 6..=15 {
+            world.set_block((x, y, z), crate::worldgen::AIR);
+        } } }
+        let (attacker, listener, distant) = (21, 22, 23);
+        for (key, pos) in [(attacker, (8.0, 100.0, 8.0)), (listener, (9.0, 100.0, 11.0)), (distant, (40.0, 100.0, 8.0))] {
+            world.set_player_pos(key, pos);
+            world.join_vitals(key);
+            world.join_inventory(key);
+            world.join_player_entity(key);
+            world.register_broadcast_listener(key);
+        }
+        world.set_player_rot(attacker, 0.0, 0.0);
+        let sound = |name: &str| component_core::SoundEventHolder::Direct(component_core::SoundEventData {
+            location: name.into(), fixed_range_bits: None,
+        });
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::PIERCING_WEAPON,
+            component_core::Value::PiercingWeapon(component_core::PiercingWeapon {
+                deals_knockback: false, dismounts: false,
+                sound: Some(sound("minecraft:test.stab")), hit_sound: Some(sound("minecraft:test.hit")),
+            }));
+        let spear = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+        let stack = Stack::with_patch(spear, 1, patch);
+        world.inventories.get_mut(&attacker).unwrap().set_slot(0, stack);
+        let sounds = |world: &mut BlockWorld, key| world.take_broadcast(key).into_iter()
+            .filter(|(id, _)| *id == crate::game_packets_data::CB_SOUND)
+            .map(|(_, bytes)| bytes).collect::<Vec<_>>();
+        super::perform_stab(&mut world, attacker);
+        assert!(sounds(&mut world, attacker).is_empty());
+        let miss = sounds(&mut world, listener);
+        assert_eq!(miss.len(), 1);
+        assert!(miss[0].windows(b"minecraft:test.stab".len()).any(|w| w == b"minecraft:test.stab"));
+        assert!(sounds(&mut world, distant).is_empty());
+        world.set_player_pos(listener, (8.0, 100.0, 11.0));
+        world.attack_ticks.insert(attacker, 100);
+        super::perform_stab(&mut world, attacker);
+        let own = sounds(&mut world, attacker);
+        let heard = sounds(&mut world, listener);
+        assert_eq!((own.len(), heard.len()), (1, 2));
+        assert!(own[0].windows(b"minecraft:test.hit".len()).any(|w| w == b"minecraft:test.hit"));
+        assert_eq!(own[0], heard[0]);
+        assert!(heard[1].windows(b"minecraft:test.stab".len()).any(|w| w == b"minecraft:test.stab"));
+        assert!(sounds(&mut world, distant).is_empty());
     }
 
     #[test]

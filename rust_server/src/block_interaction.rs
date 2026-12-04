@@ -2623,6 +2623,22 @@ impl BlockWorld {
         }
     }
 
+    pub(crate) fn play_piercing_sound(&mut self, key: u64, holder: &component_core::SoundEventHolder, exclude_attacker: bool) {
+        let Some(position) = self.players.get(&key).copied() else { return };
+        let seed = self.sound_seed_generator.next_long();
+        let Some((payload, range)) = crate::game_packets_extra::encode_consumable_sound_holder(
+            holder, &self.component_context, 7, position, 1.0, 1.0, seed,
+        ) else { return };
+        let recipients: Vec<u64> = self.broadcast_cursors.keys().copied().filter(|viewer| {
+            if exclude_attacker && *viewer == key { return false; }
+            self.players.get(viewer).is_some_and(|pos| {
+                (position.0 - pos.0).powi(2) + (position.1 - pos.1).powi(2)
+                    + (position.2 - pos.2).powi(2) < range * range
+            })
+        }).collect();
+        for viewer in recipients { self.send_to(viewer, crate::game_packets_data::CB_SOUND, payload.clone()); }
+    }
+
     fn play_consumable_sound(&mut self, key: u64, holder: &component_core::SoundEventHolder) {
         let Some(position) = self.players.get(&key).copied() else { return };
         // Native calls Level.playSound(null, entity.blockPosition(), ...): use
