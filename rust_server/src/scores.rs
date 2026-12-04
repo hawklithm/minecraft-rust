@@ -233,6 +233,10 @@ const DISPLAY_SLOT_NAMES: [&str; 19] = ["list", "sidebar", "below_name", "sideba
     "sidebar.team.blue", "sidebar.team.green", "sidebar.team.aqua", "sidebar.team.red",
     "sidebar.team.light_purple", "sidebar.team.yellow", "sidebar.team.white"];
 
+pub fn display_slot_id(name: &str) -> Option<u8> {
+    DISPLAY_SLOT_NAMES.iter().position(|slot| *slot == name).map(|slot| slot as u8)
+}
+
 /// Retain the full Native scoreboard document while updating supported team fields.
 #[derive(Debug, Clone)]
 pub struct TeamSavedData {
@@ -320,6 +324,33 @@ impl TeamSavedData {
             }
         }
         Ok((Self { root: document, present, unrepresentable }, board))
+    }
+
+    pub fn forget_objective(&mut self, name: &str) {
+        use crate::nbt::Tag;
+        if let Some(mut data) = self.root.get_compound("data").cloned() {
+            for (list, field) in [("Objectives", "Name"), ("PlayerScores", "Objective")] {
+                if let Some(entries) = data.get_list(list) {
+                    let retained = entries.iter().filter(|entry| !matches!(entry,
+                        Tag::Compound(record) if record.get_string(field) == Some(name))).cloned().collect();
+                    data.put_list(list, retained);
+                }
+            }
+            self.root.put_compound("data", data);
+        }
+    }
+
+    pub fn forget_scores(&mut self, holder: &str, objective: Option<&str>) {
+        use crate::nbt::Tag;
+        if let Some(mut data) = self.root.get_compound("data").cloned() {
+            if let Some(entries) = data.get_list("PlayerScores") {
+                let retained = entries.iter().filter(|entry| !matches!(entry,
+                    Tag::Compound(record) if record.get_string("Name") == Some(holder)
+                        && objective.is_none_or(|name| record.get_string("Objective") == Some(name)))).cloned().collect();
+                data.put_list("PlayerScores", retained);
+                self.root.put_compound("data", data);
+            }
+        }
     }
 
     pub fn forget_team(&mut self, name: &str) {

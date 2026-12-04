@@ -9559,6 +9559,75 @@ pub fn run_command(state: &Arc<ServerState>, cmd: &str) -> String {
     dispatch_command(state, CommandSource::Trusted, cmd).unwrap_or_default()
 }
 
+fn scoreboard_command(world: &mut crate::block_interaction::BlockWorld, args: &[&str]) -> String {
+    use crate::game_packets_data::{CB_RESET_SCORE, CB_SET_DISPLAY_OBJECTIVE, CB_SET_OBJECTIVE, CB_SET_SCORE};
+    match args {
+        ["objectives", "add", name, criterion] | ["objectives", "add", name, criterion, _] => {
+            if name.is_empty() || name.chars().count() > 16 { return "Invalid objective name".into(); }
+            let display = args.get(4).copied().unwrap_or(name);
+            if let Err(error) = world.scoreboard.add_objective(name, criterion) { return error; }
+            world.scoreboard.objective_displays.insert((*name).into(), display.into());
+            world.broadcast(CB_SET_OBJECTIVE, crate::game_packets_extra::encode_set_objective(name, 0, display, u32::from(*criterion == "health")));
+            format!("Added objective {name}")
+        }
+        ["objectives", "remove", name] => {
+            if world.scoreboard.objectives.remove(*name).is_none() { return "Unknown objective".into(); }
+            world.scoreboard.objective_displays.remove(*name);
+            for scores in world.scoreboard.scores.values_mut() { scores.remove(*name); }
+            world.scoreboard.scores.retain(|_, scores| !scores.is_empty());
+            let slots: Vec<u8> = world.scoreboard.displays.iter().filter_map(|(&slot, objective)| (objective == name).then_some(slot)).collect();
+            for slot in slots {
+                world.scoreboard.displays.remove(&slot);
+                world.broadcast(CB_SET_DISPLAY_OBJECTIVE, crate::game_packets_extra::encode_set_display_objective(slot as u32, ""));
+            }
+            world.team_saved_data.forget_objective(name);
+            world.broadcast(CB_SET_OBJECTIVE, crate::game_packets_extra::encode_set_objective(name, 1, "", 0));
+            format!("Removed objective {name}")
+        }
+        ["objectives", "list"] => {
+            let mut names: Vec<_> = world.scoreboard.objectives.keys().cloned().collect(); names.sort(); names.join(", ")
+        }
+        ["objectives", "setdisplay", slot] | ["objectives", "setdisplay", slot, _] => {
+            let Some(index) = crate::scores::display_slot_id(slot) else { return "Unknown display slot".into() };
+            let objective = args.get(3).copied();
+            if let Some(name) = objective {
+                if !world.scoreboard.objectives.contains_key(name) { return "Unknown objective".into(); }
+                world.scoreboard.displays.insert(index, name.into());
+            } else { world.scoreboard.displays.remove(&index); }
+            world.broadcast(CB_SET_DISPLAY_OBJECTIVE, crate::game_packets_extra::encode_set_display_objective(index as u32, objective.unwrap_or("")));
+            format!("Display {slot} = {}", objective.unwrap_or(""))
+        }
+        ["players", "set" | "add" | "remove", holder, objective, raw] => {
+            if holder.starts_with('@') { return "Score selectors are not supported yet".into(); }
+            let Some(criterion) = world.scoreboard.objectives.get(*objective) else { return "Unknown objective".into() };
+            if crate::scores::is_read_only(criterion) { return "Objective is read-only".into(); }
+            let Ok(value) = raw.parse::<i32>() else { return "Invalid score".into() };
+            if args[1] != "set" && value < 0 { return "Score delta must be nonnegative".into(); }
+            let old = world.scoreboard.score_of(holder, objective).unwrap_or(0);
+            let result = match args[1] { "set" => value, "add" => old.wrapping_add(value), _ => old.wrapping_sub(value) };
+            world.scoreboard.set_score(holder, objective, result);
+            world.broadcast(CB_SET_SCORE, crate::game_packets_extra::encode_set_score(holder, objective, result));
+            format!("Score {holder} {objective} = {result}")
+        }
+        ["players", "get", holder, objective] => {
+            if holder.starts_with('@') { return "Score selectors are not supported yet".into(); }
+            match world.scoreboard.score_of(holder, objective) { Some(value) => format!("Score {holder} {objective} = {value}"), None => "Score not found".into() }
+        }
+        ["players", "reset", holder] | ["players", "reset", holder, _] => {
+            if holder.starts_with('@') { return "Score selectors are not supported yet".into(); }
+            let objective = args.get(3).copied();
+            if let Some(name) = objective {
+                if !world.scoreboard.objectives.contains_key(name) { return "Unknown objective".into(); }
+                world.scoreboard.reset_score(holder, name);
+            } else { world.scoreboard.scores.remove(*holder); }
+            world.team_saved_data.forget_scores(holder, objective);
+            world.broadcast(CB_RESET_SCORE, crate::game_packets_extra::encode_reset_score(holder, objective));
+            format!("Reset scores for {holder}")
+        }
+        _ => "Usage: scoreboard objectives|players ...".into(),
+    }
+}
+
 fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
     // R07.0: low-disturbance timing — only surfaces a command that itself took
     // >=1 s (normal commands are <30 ms). Diagnoses whether a RCON
@@ -11253,6 +11322,10 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
             format!("sound_entity {name} on entity {entity_id} (vol {volume}, pitch {pitch})")
         }
         // E110: `objectives add <name> <criterion> [display]` — CB 108 method 0.
+        "scoreboard" => {
+            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            scoreboard_command(&mut world, &parts[1..])
+        }
         "objectives" => {
             let sub = parts.get(1).copied().unwrap_or("");
             if sub == "add" {
@@ -12780,6 +12853,50 @@ mod r07_chunk_generation_tests {
     use super::*;
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
+
+    #[test]
+    fn scoreboard_root_dispatch_uses_production_command_path() {
+        let state = isolated_state();
+        assert_eq!(super::run_command(&state, "scoreboard objectives add points dummy"), "Added objective points");
+        assert_eq!(super::run_command(&state, "scoreboard players set Alice points 8"), "Score Alice points = 8");
+        assert_eq!(super::run_command(&state, "scoreboard players get Alice points"), "Score Alice points = 8");
+    }
+
+    #[test]
+    fn scoreboard_commands_update_broadcast_and_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!("mc_score_command_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let context = std::sync::Arc::new(component_core::registry_context::RegistryContext::default());
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context.clone()).unwrap();
+        world.register_broadcast_listener(1);
+        let run = |world: &mut crate::block_interaction::BlockWorld, text: &str| {
+            super::scoreboard_command(world, &text.split_whitespace().collect::<Vec<_>>())
+        };
+        assert_eq!(run(&mut world, "objectives add points dummy"), "Added objective points");
+        assert_eq!(run(&mut world, "players set Alice points 4"), "Score Alice points = 4");
+        assert_eq!(run(&mut world, "players add Alice points 6"), "Score Alice points = 10");
+        assert_eq!(run(&mut world, "players remove Alice points 3"), "Score Alice points = 7");
+        assert_eq!(run(&mut world, "objectives setdisplay sidebar points"), "Display sidebar = points");
+        assert_eq!(run(&mut world, "objectives add hp health"), "Added objective hp");
+        assert_eq!(run(&mut world, "players set Alice hp 3"), "Objective is read-only");
+        assert_eq!(run(&mut world, "players set @a points 3"), "Score selectors are not supported yet");
+        let ids = world.take_broadcast(1).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids.iter().filter(|&&id| id == crate::game_packets_data::CB_SET_SCORE).count(), 3);
+        world.save_world().unwrap(); drop(world);
+        let mut world = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context.clone()).unwrap();
+        assert_eq!(run(&mut world, "players get Alice points"), "Score Alice points = 7");
+        assert_eq!(world.scoreboard.displays.get(&1).map(String::as_str), Some("points"));
+        assert_eq!(run(&mut world, "players reset Alice points"), "Reset scores for Alice");
+        assert_eq!(run(&mut world, "objectives remove points"), "Removed objective points");
+        assert!(world.scoreboard.displays.is_empty());
+        assert_eq!(run(&mut world, "objectives add points dummy"), "Added objective points");
+        assert_eq!(run(&mut world, "players get Alice points"), "Score not found");
+        world.save_world().unwrap(); drop(world);
+        let reopened = crate::block_interaction::BlockWorld::try_with_storage_context(42, &dir, context).unwrap();
+        assert_eq!(reopened.scoreboard.score_of("Alice", "points"), None);
+        assert!(reopened.scoreboard.displays.is_empty());
+        drop(reopened); std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn team_commands_control_real_player_and_arrow_admission() {
