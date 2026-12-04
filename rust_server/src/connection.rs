@@ -3528,12 +3528,12 @@ async fn configuration_stage(
                                 .id_of("player")
                                 .map(|id| entity_range(id as u32))
                                 .unwrap_or(128.0);
-                            let now_visible = world.entity_visible_to(viewer, (p.x, p.y, p.z), player_range)
+                            let now_visible = world.entity_visible_in_dimension(viewer, world.player_dimension(player_key), (p.x, p.y, p.z), player_range)
                                 && world.player_entity_ids.get(&player_key).copied()
                                     .map(|id| world.player_entity_broadcast_to(id, viewer))
                                     .unwrap_or(false);
                             let was_visible = previous_pos
-                                .map(|old| world.entity_visible_to(viewer, old, player_range)
+                                .map(|old| world.entity_visible_in_dimension(viewer, world.player_dimension(player_key), old, player_range)
                                     && world.player_entity_ids.get(&player_key).copied()
                                         .map(|id| world.player_entity_broadcast_to(id, viewer))
                                         .unwrap_or(false))
@@ -6521,7 +6521,7 @@ fn queue_entity_tracking(
 
 /// E153/E156: update one moving player's visibility for one already-connected
 /// viewer. Called from both the normal tracker tick and the movement handler.
-fn queue_player_entity_tracking(
+pub(crate) fn queue_player_entity_tracking(
     world: &mut crate::block_interaction::BlockWorld,
     viewer_key: u64,
     subject_key: u64,
@@ -6538,7 +6538,7 @@ fn queue_player_entity_tracking(
         .id_of("player")
         .map(|id| entity_range(id as u32))
         .unwrap_or(128.0);
-    let visible = world.entity_visible_to(viewer_key, origin, player_range)
+    let visible = world.entity_visible_in_dimension(viewer_key, world.player_dimension(subject_key), origin, player_range)
         && world.player_entity_broadcast_to(id, viewer_key);
     let seen = world.is_entity_seen_by(id, viewer_key);
     let subject_chunk = (

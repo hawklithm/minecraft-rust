@@ -869,6 +869,8 @@ pub struct BroadcastEntry {
     pub payload: Vec<u8>,
     /// 实体包的锚点位置；`None` = 所有人可见（方块/时间/天气）。
     pub origin: Option<(f64, f64, f64)>,
+    /// World-owned positional events are filtered by the emitting dimension.
+    pub dimension: Option<crate::storage::DimensionKey>,
     /// 可见半径（格）；`origin = None` 时忽略。
     pub range: f64,
     /// E147：vanilla `PlayerList.broadcast(except, ...)` 的 `except`
@@ -1434,7 +1436,8 @@ pub struct BlockWorld {
     /// streaming and entity/block visibility. Reverse index makes a chunk's
     /// watcher set explicit, like `ServerChunkCache` tracking.
     pub player_tracked_chunks: std::collections::BTreeMap<u64, std::collections::BTreeSet<(i32, i32)>>,
-    pub chunk_tracking_players: std::collections::BTreeMap<(i32, i32), std::collections::BTreeSet<u64>>,
+    pub chunk_tracking_players: std::collections::BTreeMap<(crate::storage::DimensionKey, i32, i32), std::collections::BTreeSet<u64>>,
+    player_tracked_chunk_dimensions: std::collections::BTreeMap<u64, crate::storage::DimensionKey>,
     /// E149: 矿车步骤的未发送缓冲（vanilla `ServerEntity` 的 `lerpSteps`
     /// 在 `update_interval` 到期时整批发出）。
     pub minecart_pending_steps:
@@ -1764,6 +1767,7 @@ impl BlockWorld {
             overflowed_broadcast_listeners: std::collections::BTreeSet::new(),
             player_tracked_chunks: std::collections::BTreeMap::new(),
             chunk_tracking_players: std::collections::BTreeMap::new(),
+            player_tracked_chunk_dimensions: std::collections::BTreeMap::new(),
             minecart_pending_steps: std::collections::BTreeMap::new(),
             minecart_sync_ticks: std::collections::BTreeMap::new(),
             entity_seen_by: std::collections::BTreeMap::new(),
@@ -1823,6 +1827,7 @@ impl BlockWorld {
         let Some((&subject_key, _)) = self.player_entity_ids.iter().find(|(_, id)| **id == entity_id) else {
             return true;
         };
+        if self.player_dimension(subject_key) != self.player_dimension(viewer_key) { return false; }
         let viewer_spectator = self.player_vitals(viewer_key)
             .map(|v| v.game_mode == crate::vitals::GameMode::Spectator)
             .unwrap_or(false);
@@ -9962,13 +9967,13 @@ impl BlockWorld {
     pub fn drop_broadcast_listener(&mut self, key: u64) {
         self.broadcast_cursors.remove(&key);
         self.overflowed_broadcast_listeners.remove(&key);
+        let dimension = self.player_tracked_chunk_dimensions.remove(&key).unwrap_or_default();
         if let Some(chunks) = self.player_tracked_chunks.remove(&key) {
-            for chunk in chunks {
+            for (x,z) in chunks {
+                let chunk=(dimension,x,z);
                 if let Some(players) = self.chunk_tracking_players.get_mut(&chunk) {
                     players.remove(&key);
-                    if players.is_empty() {
-                        self.chunk_tracking_players.remove(&chunk);
-                    }
+                    if players.is_empty() { self.chunk_tracking_players.remove(&chunk); }
                 }
             }
         }
@@ -9992,26 +9997,34 @@ impl BlockWorld {
         key: u64,
         chunks: &std::collections::BTreeSet<(i32, i32)>,
     ) {
-        let old = self.player_tracked_chunks.get(&key).cloned().unwrap_or_default();
-        for chunk in old.difference(chunks) {
-            if let Some(players) = self.chunk_tracking_players.get_mut(chunk) {
+        let dimension=self.player_dimension(key);
+        let old_dimension=self.player_tracked_chunk_dimensions.get(&key).copied().unwrap_or(dimension);
+        let old=self.player_tracked_chunks.get(&key).cloned().unwrap_or_default();
+        for &(x,z) in &old {
+            if old_dimension == dimension && chunks.contains(&(x,z)) { continue; }
+            let index=(old_dimension,x,z);
+            if let Some(players)=self.chunk_tracking_players.get_mut(&index) {
                 players.remove(&key);
-                if players.is_empty() {
-                    self.chunk_tracking_players.remove(chunk);
-                }
+                if players.is_empty() { self.chunk_tracking_players.remove(&index); }
             }
         }
-        for chunk in chunks.difference(&old) {
-            self.chunk_tracking_players.entry(*chunk).or_default().insert(key);
+        for &(x,z) in chunks {
+            if old_dimension == dimension && old.contains(&(x,z)) { continue; }
+            self.chunk_tracking_players.entry((dimension,x,z)).or_default().insert(key);
         }
-        self.player_tracked_chunks.insert(key, chunks.clone());
+        self.player_tracked_chunks.insert(key,chunks.clone());
+        self.player_tracked_chunk_dimensions.insert(key,dimension);
     }
 
-    /// E156: missing membership means legacy/unregistered listener; registered
-    /// listeners are visible only for chunks in their exact watcher set.
-    fn is_chunk_tracked_by(&self, key: u64, chunk: (i32, i32)) -> bool {
+    /// Legacy in-memory fixtures without a prepared session are Overworld.
+    pub(crate) fn player_dimension(&self, key: u64) -> crate::storage::DimensionKey {
+        self.player_dimensions.get(&key).copied().unwrap_or_default()
+    }
+
+    fn is_chunk_tracked_in_dimension(&self, key: u64, dimension: crate::storage::DimensionKey, chunk: (i32,i32)) -> bool {
+        if self.player_dimension(key) != dimension { return false; }
         match self.player_tracked_chunks.get(&key) {
-            Some(chunks) => chunks.contains(&chunk),
+            Some(chunks) => self.player_tracked_chunk_dimensions.get(&key).copied() == Some(dimension) && chunks.contains(&chunk),
             None => true,
         }
     }
@@ -10019,8 +10032,13 @@ impl BlockWorld {
     /// E149/E150：一个连接当前是否应看到以 `origin` 为锚点、半径 `range`
     /// 的实体（chunk 视图 + 距离；位置未知时只做视图过滤）。
     pub fn entity_visible_to(&self, key: u64, origin: (f64, f64, f64), range: f64) -> bool {
+        self.entity_visible_in_dimension(key, crate::storage::DimensionKey::Overworld, origin, range)
+    }
+
+    pub(crate) fn entity_visible_in_dimension(&self, key: u64, dimension: crate::storage::DimensionKey,
+        origin: (f64, f64, f64), range: f64) -> bool {
         let chunk = ((origin.0 / 16.0).floor() as i32, (origin.2 / 16.0).floor() as i32);
-        if !self.is_chunk_tracked_by(key, chunk) {
+        if !self.is_chunk_tracked_in_dimension(key, dimension, chunk) {
             return false;
         }
         match self.players.get(&key) {
@@ -10095,6 +10113,7 @@ impl BlockWorld {
             packet_id,
             payload,
             origin: None,
+            dimension: None,
             range: 0.0,
             except: None,
             only: None,
@@ -10107,6 +10126,7 @@ impl BlockWorld {
             packet_id,
             payload,
             origin: None,
+            dimension: None,
             range: 0.0,
             except: None,
             only: Some(key),
@@ -10120,6 +10140,7 @@ impl BlockWorld {
             packet_id,
             payload,
             origin: Some((pos.0 as f64, pos.1 as f64, pos.2 as f64)),
+            dimension: Some(crate::storage::DimensionKey::Overworld),
             range: f64::INFINITY,
             except: None,
             only: None,
@@ -10145,6 +10166,7 @@ impl BlockWorld {
             packet_id,
             payload,
             origin: Some(origin),
+            dimension: Some(crate::storage::DimensionKey::Overworld),
             range,
             except: None,
             only: None,
@@ -10165,6 +10187,7 @@ impl BlockWorld {
             packet_id,
             payload,
             origin: Some(origin),
+            dimension: Some(crate::storage::DimensionKey::Overworld),
             range,
             except,
             only: None,
@@ -10388,7 +10411,8 @@ impl BlockWorld {
                 };
                 // E156: entity and block updates share the exact chunk watcher index.
                 let chunk = ((origin.0 / 16.0).floor() as i32, (origin.2 / 16.0).floor() as i32);
-                if !self.is_chunk_tracked_by(key, chunk) {
+                let dimension=e.dimension.unwrap_or_default();
+                if !self.is_chunk_tracked_in_dimension(key, dimension, chunk) {
                     return false;
                 }
                 // E146: 接收者位置未知时只做视图过滤，不做距离过滤。
@@ -26639,6 +26663,70 @@ mod broadcast_tests {
     }
 
     #[test]
+    fn player_pairing_reconciles_after_dimension_changes_at_identical_coordinates() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd};
+        let mut world=BlockWorld::new(42);
+        for key in [1,2] {
+            world.register_broadcast_listener(key); world.set_player_pos(key,(8.0,64.0,8.0));
+            world.join_player_entity(key); world.join_vitals(key);
+            world.register_player_name(key,if key==1 { "one" } else { "two" });
+            world.player_uuids.insert(key,[key as u8;16]);
+        }
+        world.player_dimensions.insert(1,Overworld); world.player_dimensions.insert(2,TheEnd);
+        world.set_player_tracked_chunks(1,&[(0,0)].into_iter().collect());
+        world.set_player_tracked_chunks(2,&[(0,0)].into_iter().collect());
+        let subject=world.player_entity_ids[&1];
+        crate::connection::queue_player_entity_tracking(&mut world,2,1);
+        assert!(world.take_broadcast(2).is_empty()); assert!(!world.is_entity_seen_by(subject,2));
+        world.player_dimensions.insert(1,TheEnd);
+        world.set_player_tracked_chunks(1,&[(0,0)].into_iter().collect());
+        crate::connection::queue_player_entity_tracking(&mut world,2,1);
+        assert!(world.take_broadcast(2).iter().any(|(id,_)| *id==crate::game_packets_data::CB_ADD_ENTITY));
+        assert!(world.is_entity_seen_by(subject,2));
+        world.player_dimensions.insert(1,Overworld);
+        world.set_player_tracked_chunks(1,&[(0,0)].into_iter().collect());
+        crate::connection::queue_player_entity_tracking(&mut world,2,1);
+        assert!(world.take_broadcast(2).iter().any(|(id,_)| *id==crate::game_packets_data::CB_REMOVE_ENTITIES));
+        assert!(!world.is_entity_seen_by(subject,2));
+    }
+
+    #[test]
+    fn dimension_qualified_watchers_and_events_do_not_cross_worlds() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
+        let mut world=BlockWorld::new(42);
+        for key in 1..=3 { world.register_broadcast_listener(key); world.set_player_pos(key,(8.0,64.0,8.0)); world.join_player_entity(key); }
+        world.player_dimensions.insert(2,TheEnd); world.player_dimensions.insert(3,TheNether);
+        let chunk=[(0,0)].into_iter().collect();
+        for key in 1..=3 { world.set_player_tracked_chunks(key,&chunk); }
+        assert_eq!(world.chunk_tracking_players[&(Overworld,0,0)],[1].into_iter().collect());
+        assert_eq!(world.chunk_tracking_players[&(TheEnd,0,0)],[2].into_iter().collect());
+        assert_eq!(world.chunk_tracking_players[&(TheNether,0,0)],[3].into_iter().collect());
+        let player1=world.player_entity_ids[&1]; let player2=world.player_entity_ids[&2];
+        assert!(!world.player_entity_broadcast_to(player1,2));
+        assert!(!world.player_entity_broadcast_to(player2,1));
+        assert!(!world.entity_visible_to(2,(8.0,64.0,8.0),128.0));
+        assert!(world.entity_visible_in_dimension(2,TheEnd,(8.0,64.0,8.0),128.0));
+        world.broadcast_block(200,vec![1],(8,64,8));
+        world.broadcast_entity(201,vec![2],(8.0,64.0,8.0),128.0);
+        world.broadcast(202,vec![3]);
+        assert_eq!(world.take_broadcast(1),vec![(200,vec![1]),(201,vec![2]),(202,vec![3])]);
+        assert_eq!(world.take_broadcast(2),vec![(202,vec![3])]);
+        assert_eq!(world.take_broadcast(3),vec![(202,vec![3])]);
+        // A queued Overworld event cannot leak after a dimension change.
+        world.broadcast_block(203,vec![4],(8,64,8));
+        world.player_dimensions.insert(1,TheEnd);
+        assert!(!world.entity_visible_in_dimension(1,TheEnd,(8.0,64.0,8.0),128.0),"old watcher set is not valid in a new dimension");
+        assert!(world.take_broadcast(1).is_empty());
+        world.set_player_tracked_chunks(1,&chunk);
+        assert!(!world.chunk_tracking_players.contains_key(&(Overworld,0,0)));
+        assert_eq!(world.chunk_tracking_players[&(TheEnd,0,0)],[1,2].into_iter().collect());
+        assert!(world.player_entity_broadcast_to(player2,1));
+        assert!(world.entity_visible_in_dimension(1,TheEnd,(8.0,64.0,8.0),128.0));
+        world.drop_broadcast_listener(1);
+        assert_eq!(world.chunk_tracking_players[&(TheEnd,0,0)],[2].into_iter().collect());
+    }
+
+    #[test]
     fn exact_chunk_watchers_drive_entity_and_block_visibility() {
         let mut w = BlockWorld::new(361);
         w.register_broadcast_listener(1);
@@ -26648,8 +26736,8 @@ mod broadcast_tests {
         w.set_player_tracked_chunks(2, &[ (2, 0) ].into_iter().collect());
         w.set_player_pos(1, (0.0, 64.0, 0.0));
 
-        assert_eq!(w.chunk_tracking_players[&(0, 0)], [1].into_iter().collect());
-        assert_eq!(w.chunk_tracking_players[&(2, 0)], [1, 2].into_iter().collect());
+        assert_eq!(w.chunk_tracking_players[&(crate::storage::DimensionKey::Overworld, 0, 0)], [1].into_iter().collect());
+        assert_eq!(w.chunk_tracking_players[&(crate::storage::DimensionKey::Overworld, 2, 0)], [1, 2].into_iter().collect());
         assert!(w.entity_visible_to(1, (32.0, 64.0, 0.0), 128.0));
         assert!(!w.entity_visible_to(1, (16.0, 64.0, 0.0), 128.0));
         w.broadcast_entity(1, vec![9], (32.0, 64.0, 0.0), 128.0);
@@ -26659,12 +26747,12 @@ mod broadcast_tests {
         // Changing the exact set removes former memberships in both indexes.
         let moved = [(3, 0)].into_iter().collect();
         w.set_player_tracked_chunks(1, &moved);
-        assert!(!w.chunk_tracking_players.contains_key(&(0, 0)));
-        assert_eq!(w.chunk_tracking_players[&(2, 0)], [2].into_iter().collect());
-        assert_eq!(w.chunk_tracking_players[&(3, 0)], [1].into_iter().collect());
+        assert!(!w.chunk_tracking_players.contains_key(&(crate::storage::DimensionKey::Overworld, 0, 0)));
+        assert_eq!(w.chunk_tracking_players[&(crate::storage::DimensionKey::Overworld, 2, 0)], [2].into_iter().collect());
+        assert_eq!(w.chunk_tracking_players[&(crate::storage::DimensionKey::Overworld, 3, 0)], [1].into_iter().collect());
         w.drop_broadcast_listener(1);
         assert!(!w.player_tracked_chunks.contains_key(&1));
-        assert!(!w.chunk_tracking_players.contains_key(&(3, 0)));
+        assert!(!w.chunk_tracking_players.contains_key(&(crate::storage::DimensionKey::Overworld, 3, 0)));
     }
 
     #[test]

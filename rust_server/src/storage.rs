@@ -233,7 +233,7 @@ fn select_overworld_region_root(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Dimension keys supported by the Native dimension-region storage seam.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DimensionKey {
     Overworld,
     TheNether,
