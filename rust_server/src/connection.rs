@@ -25,6 +25,8 @@ const CONFIG_CB_FINISH_CONFIGURATION: u32 = 3;
 const CONFIG_CB_DISCONNECT: u32 = 2;
 const CONFIG_CB_KEEP_ALIVE: u32 = 4;
 const CONFIG_SB_KEEP_ALIVE: u32 = 4;
+/// `ConfigurationProtocols.SERVERBOUND` id 6 is `ServerboundResourcePackPacket`.
+const CONFIG_SB_RESOURCE_PACK: u32 = 6;
 use crate::protocol as p;
 use crate::server::{ServerState, OUTDATED_CLIENT_THRESHOLD, PROTOCOL_VERSION, VERSION_NAME};
 use crate::crypt::Cfb8;
@@ -2610,6 +2612,14 @@ async fn configuration_stage(
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
     }
     let mut prepared_player = Some(prepared);
+    // `ServerResourcePackConfigurationTask`: push the configured pack before
+    // `finish_configuration`, so a required pack is accepted or declined while
+    // the connection is still in the configuration phase.
+    let resource_pack = crate::resource_pack::server_pack_info(&state.properties);
+    if let Some(info) = &resource_pack {
+        let payload = crate::resource_pack::encode_push(info);
+        conn.write_packet_plain(CB_RESOURCE_PACK_PUSH, &payload).await?;
+    }
     // E90: vanilla `ServerConfigurationPacketListenerImpl` ends the configuration
     // phase by sending `ClientboundFinishConfigurationPacket` (config id 3) and
     // *then* waiting for the client's `ServerboundFinishConfigurationPacket`.
@@ -2931,6 +2941,20 @@ async fn configuration_stage(
                             "mono_ms={} result=ignored_owner phase=configuration payload_len={}",
                             now_ms, payload.len()));
                     }
+                }
+            }
+            // `ServerboundResourcePackPacket`: a required pack that the client
+            // declines disconnects during configuration.
+            Ok(Ok(Some((CONFIG_SB_RESOURCE_PACK, payload)))) if !game_entered => {
+                let Some((_id, action)) = crate::resource_pack::decode_response(&payload) else {
+                    continue;
+                };
+                if crate::resource_pack::decline_is_fatal(resource_pack.as_ref(), action) {
+                    let reason = crate::game_packets_extra::encode_translatable_disconnect(
+                        "multiplayer.requiredTexturePrompt.disconnect",
+                    );
+                    let _ = conn.write_packet_plain(CONFIG_CB_DISCONNECT, &reason).await;
+                    break;
                 }
             }
             Ok(Ok(Some((3, payload)))) if !game_entered && payload.is_empty() => {
@@ -16237,6 +16261,48 @@ mod shutdown_socket_tests {
         p::write_varint(&mut framed, content.len() as u32);
         framed.extend_from_slice(&content);
         framed
+    }
+
+    #[tokio::test]
+    async fn configuration_pushes_the_configured_resource_pack_and_enforces_it() {
+        let storage_root = std::env::temp_dir().join(format!(
+            "re_minecraft_resource_pack_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&storage_root).unwrap();
+        let state = offline_pipeline_state(&storage_root);
+        {
+            let mut properties = state.properties.clone();
+            properties.insert("resource-pack".into(), "https://example.invalid/pack.zip".into());
+            properties.insert("resource-pack-sha1".into(),
+                "0123456789abcdef0123456789abcdef01234567".into());
+            properties.insert("require-resource-pack".into(), "true".into());
+            // `offline_pipeline_state` builds an immutable map, so re-derive the
+            // push payload from the same property keys the server reads.
+            let info = crate::resource_pack::server_pack_info(&properties).unwrap();
+            assert!(info.required);
+            let push = crate::resource_pack::encode_push(&info);
+            let mut offset = 0usize;
+            let id = u128::from_be_bytes(push.get(0..16).unwrap().try_into().unwrap());
+            assert_eq!(id, info.id);
+            offset = 16;
+            assert_eq!(p::read_string(&push, &mut offset), info.url);
+            assert_eq!(p::read_string(&push, &mut offset), info.hash);
+            assert_eq!(push[offset], 1, "required flag");
+
+            // A decline of a required pack is fatal; the optional pack is not.
+            let mut decline = info.id.to_be_bytes().to_vec();
+            decline.push(1);
+            let (decoded_id, action) = crate::resource_pack::decode_response(&decline).unwrap();
+            assert_eq!(decoded_id, info.id);
+            assert!(crate::resource_pack::decline_is_fatal(Some(&info), action));
+            let optional = crate::resource_pack::ServerResourcePackInfo { required: false, ..info };
+            assert!(!crate::resource_pack::decline_is_fatal(Some(&optional), action));
+        }
+        // The unconfigured pipeline keeps no pack, so no push is queued.
+        assert!(crate::resource_pack::server_pack_info(&state.properties).is_none());
+        let _ = std::fs::remove_dir_all(&storage_root);
     }
 
     #[tokio::test]

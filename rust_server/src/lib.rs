@@ -55,6 +55,7 @@ mod enchantments_data;
 mod smithing;
 mod banner_pattern;
 mod beacon;
+mod resource_pack;
 mod recipes;
 mod recipe_types_data;
 mod tags;
