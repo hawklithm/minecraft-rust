@@ -2833,10 +2833,13 @@ async fn configuration_stage(
                 }
                 // P2 (E64): ChunkMap.move() — stream the chunks that entered
                 // the player's tracking view and forget those that left.
+                let dimension = state.player_session_dimension(lease).ok_or_else(||
+                    std::io::Error::other("player session lost dimension ownership before chunk streaming"))?;
                 sync_chunk_view(
                     conn,
                     &state,
                     player_key,
+                    dimension,
                     &mut sent_chunks,
                     &mut view_center,
                     &mut chunk_generation,
@@ -3105,7 +3108,9 @@ async fn configuration_stage(
                 let _ = conn
                     .write_packet_plain(crate::game_packets_data::CB_RECIPE_BOOK_ADD, &recipes)
                     .await;
-                send_chunk_batch(conn, &state).await?;
+                let dimension = state.player_session_dimension(lease).ok_or_else(||
+                    std::io::Error::other("player session lost dimension ownership before initial chunks"))?;
+                send_chunk_batch(conn, &state, dimension).await?;
                 // P2 (E64): seed the tracked view with the two initial batches.
                 sent_chunks = crate::chunk_streaming::view_for(
                     (0, 0),
@@ -5317,10 +5322,14 @@ async fn sync_chunk_view(
     conn: &mut GameConnection,
     state: &Arc<ServerState>,
     player_key: u64,
+    dimension: crate::storage::DimensionKey,
     sent: &mut std::collections::BTreeSet<(i32, i32)>,
     center: &mut Option<(i32, i32)>,
     generation: &mut Option<ChunkGenerationTask>,
 ) -> Result<(), std::io::Error> {
+    if dimension != crate::storage::DimensionKey::Overworld {
+        return Err(std::io::Error::other("dimension-specific player tracking and generation are not ready"));
+    }
     use crate::chunk_streaming as cs;
     use crate::worldgen::{
         ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START, ID_LEVEL_CHUNK_WITH_LIGHT,
@@ -5470,7 +5479,7 @@ async fn sync_chunk_view(
             let payload_started = perf.then(std::time::Instant::now);
             let mut payloads = Vec::with_capacity(add.len());
             for &(cx, cz) in &add {
-                payloads.push(chunk_payload(&mut world, cx, cz).map_err(std::io::Error::other)?);
+                payloads.push(dimension_chunk_payload(&mut world, dimension, cx, cz).map_err(std::io::Error::other)?);
             }
             payload_build_us = payload_started.map_or(0, |started| started.elapsed().as_micros());
             payload_lock_hold_us = lock_hold_started.map_or(0, |started| started.elapsed().as_micros());
@@ -5501,7 +5510,7 @@ async fn sync_chunk_view(
             biome_lock_wait_us = biome_lock_wait_started.map_or(0, |started| started.elapsed().as_micros());
             let lock_hold_started = perf.then(std::time::Instant::now);
             let build_started = perf.then(std::time::Instant::now);
-            let biomes = chunks_biomes_payload(&mut world, &add).map_err(std::io::Error::other)?;
+            let biomes = dimension_biomes_payload(&mut world, dimension, &add).map_err(std::io::Error::other)?;
             biome_build_us = build_started.map_or(0, |started| started.elapsed().as_micros());
             biome_lock_hold_us = lock_hold_started.map_or(0, |started| started.elapsed().as_micros());
             biomes
@@ -5536,7 +5545,11 @@ async fn sync_chunk_view(
     Ok(())
 }
 
-async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -> Result<(), std::io::Error> {
+async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>,
+    dimension: crate::storage::DimensionKey) -> Result<(), std::io::Error> {
+    if dimension != crate::storage::DimensionKey::Overworld {
+        return Err(std::io::Error::other("dimension-specific initial player streaming is not ready"));
+    }
     use crate::worldgen::{
         ID_CHUNK_BATCH_FINISHED, ID_CHUNK_BATCH_START,
         ID_LEVEL_CHUNK_WITH_LIGHT,
@@ -5572,17 +5585,17 @@ async fn send_chunk_batch(conn: &mut GameConnection, state: &Arc<ServerState>) -
         world.settle_light_before_chunk_send();
         initial_light_settle_us = light_started.map_or(0, |started| started.elapsed().as_micros());
         let payload_started = perf.then(std::time::Instant::now);
-        let center = chunk_payload(&mut world, 0, 0).map_err(std::io::Error::other)?;
+        let center = dimension_chunk_payload(&mut world, dimension, 0, 0).map_err(std::io::Error::other)?;
         // S3 (E57): the surrounding spawn region, one batch.
         let mut region = Vec::with_capacity(keys.len().saturating_sub(1));
         for &(cx, cz) in keys.iter().filter(|key| **key != (0, 0)) {
-            region.push(chunk_payload(&mut world, cx, cz).map_err(std::io::Error::other)?);
+            region.push(dimension_chunk_payload(&mut world, dimension, cx, cz).map_err(std::io::Error::other)?);
         }
         initial_payload_build_us = payload_started.map_or(0, |started| started.elapsed().as_micros());
         // E139: `ClientboundChunksBiomesPacket` for the same chunks (vanilla
         // sends biome data alongside the initial chunk load).
         let biome_started = perf.then(std::time::Instant::now);
-        let biomes = chunks_biomes_payload(&mut world, &keys).map_err(std::io::Error::other)?;
+        let biomes = dimension_biomes_payload(&mut world, dimension, &keys).map_err(std::io::Error::other)?;
         initial_biome_build_us = biome_started.map_or(0, |started| started.elapsed().as_micros());
         initial_lock_hold_us = lock_hold_started.map_or(0, |started| started.elapsed().as_micros());
         (center, region, biomes, keys.len())
@@ -8574,6 +8587,38 @@ mod bow_connection_entry_tests {
     }
 }
 
+/// Encode a chunk from its owning dimension. Non-Overworld chunks must
+/// already have been loaded or generated through WorldSet; never substitute an
+/// Overworld chunk or silently drop unmodeled block entities.
+fn dimension_chunk_payload(worlds: &mut crate::world_set::WorldSet, dimension: crate::storage::DimensionKey,
+    cx: i32, cz: i32) -> Result<Vec<u8>, String> {
+    use crate::storage::DimensionKey;
+    if dimension == DimensionKey::Overworld { return chunk_payload(worlds.legacy_overworld_mut(), cx, cz); }
+    let chunk = worlds.load_chunk_checked(dimension, cx, cz)?
+        .ok_or_else(|| format!("{} chunk ({cx},{cz}) is not prepared", dimension.as_resource_location()))?;
+    if !chunk.block_entities.is_empty() {
+        return Err(format!("{} chunk ({cx},{cz}) has unsupported block-entity synchronization", dimension.as_resource_location()));
+    }
+    let profile = match dimension { DimensionKey::TheNether => crate::terrain::DimensionProfile::THE_NETHER,
+        DimensionKey::TheEnd => crate::terrain::DimensionProfile::THE_END, DimensionKey::Overworld => unreachable!() };
+    if chunk.sections.len() != profile.sections() as usize || chunk.sections.first().map(|s| s.y as i32 * 16) != Some(profile.min_y) {
+        return Err(format!("{} chunk ({cx},{cz}) has wrong geometry",dimension.as_resource_location()));
+    }
+    Ok(chunk.level_chunk_payload_with_profile(profile))
+}
+
+fn dimension_biomes_payload(worlds: &mut crate::world_set::WorldSet, dimension: crate::storage::DimensionKey,
+    keys: &[(i32,i32)]) -> Result<Vec<u8>, String> {
+    if dimension == crate::storage::DimensionKey::Overworld { return chunks_biomes_payload(worlds.legacy_overworld_mut(), keys); }
+    let mut entries = Vec::with_capacity(keys.len());
+    for &(cx,cz) in keys {
+        let chunk=worlds.load_chunk_checked(dimension,cx,cz)?
+            .ok_or_else(|| format!("{} chunk ({cx},{cz}) is not prepared",dimension.as_resource_location()))?;
+        entries.push((cx,cz,chunk.biome_data_buffer()));
+    }
+    Ok(crate::game_packets_extra::encode_chunks_biomes(&entries))
+}
+
 /// E104: `level_chunk_payload` with the world's per-position state overlay
 /// applied (`wall_torch[facing=east]` survives a chunk reload).
 ///
@@ -8607,6 +8652,55 @@ fn chunk_payload(
             &block_entities,
         )
     })
+}
+
+#[cfg(test)]
+mod dimension_chunk_payload_tests {
+    use super::*;
+    use crate::storage::DimensionKey;
+
+    fn dimension_chunk(marker: u32, biome: u32) -> crate::worldgen::WorldChunk {
+        let mut sections: Vec<_> = (0..16).map(crate::worldgen::WorldSection::empty).collect();
+        sections[4].set(1,0,1,marker);
+        for section in &mut sections { section.biomes.fill(biome); }
+        let heightmaps=crate::worldgen::compute_heightmaps_for_min_y(&sections,0,&std::collections::HashMap::new());
+        crate::worldgen::WorldChunk { x:0,z:0,seed:42,sections,heightmaps,block_entities:Vec::new(),
+            generated_fluid_postprocess:Vec::new(),native_last_update:0,native_inhabited_time:0,
+            native_light_on:false,native_block_ticks:Some(Vec::new()),native_fluid_ticks:Some(Vec::new()),native_structures:None }
+    }
+
+    #[test]
+    fn network_chunk_and_biomes_are_selected_from_the_requested_dimension() {
+        let root=std::env::temp_dir().join(format!("re_minecraft_dimension_packets_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut worlds=crate::world_set::WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        worlds.legacy_overworld_mut().set_block((1,64,1),crate::worldgen::STONE);
+        let nether=dimension_chunk(crate::worldgen::block_id("netherrack").unwrap(),crate::biome_registry::id("nether_wastes"));
+        let end=dimension_chunk(crate::worldgen::block_id("end_stone").unwrap(),crate::biome_registry::id("the_end"));
+        worlds.save_chunk(DimensionKey::TheNether,&nether).unwrap();
+        worlds.save_chunk(DimensionKey::TheEnd,&end).unwrap();
+        let overworld_packet=dimension_chunk_payload(&mut worlds,DimensionKey::Overworld,0,0).unwrap();
+        let nether_packet=dimension_chunk_payload(&mut worlds,DimensionKey::TheNether,0,0).unwrap();
+        let end_packet=dimension_chunk_payload(&mut worlds,DimensionKey::TheEnd,0,0).unwrap();
+        assert_ne!(nether_packet,end_packet); assert_ne!(overworld_packet,nether_packet);
+        for (packet,sky) in [(&nether_packet,false),(&end_packet,true)] {
+            let mut off=8;
+            let _=crate::chunk_packet::read_heightmaps(packet,&mut off);
+            off+=crate::protocol::read_varint(packet,&mut off) as usize;
+            assert_eq!(crate::protocol::read_varint(packet,&mut off),0);
+            let light=crate::chunk_packet::read_light_data(packet,&mut off);
+            assert_eq!(!light.sky_updates.is_empty(),sky); assert_eq!(off,packet.len());
+        }
+        let nether_biomes=dimension_biomes_payload(&mut worlds,DimensionKey::TheNether,&[(0,0)]).unwrap();
+        let end_biomes=dimension_biomes_payload(&mut worlds,DimensionKey::TheEnd,&[(0,0)]).unwrap();
+        assert_ne!(nether_biomes,end_biomes);
+        assert!(dimension_chunk_payload(&mut worlds,DimensionKey::TheEnd,2,2).is_err());
+        assert!(dimension_biomes_payload(&mut worlds,DimensionKey::TheEnd,&[(2,2)]).is_err());
+        drop(worlds);
+        let temp=std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved=std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved,temp); assert!(resolved.starts_with(temp)); std::fs::remove_dir_all(resolved).unwrap();
+    }
 }
 
 /// Build only the supported chest entries for one chunk's initial/re-entry
@@ -14253,6 +14347,21 @@ mod r07_chunk_generation_tests {
     }
 
     #[tokio::test]
+    async fn non_overworld_player_stream_fails_before_sending_or_mutating_view() {
+        let (client, mut conn)=socket_pair().await;
+        let state=isolated_state();
+        let mut sent=std::collections::BTreeSet::from([(0,0)]);
+        let mut center=Some((0,0)); let mut job=None;
+        let result=sync_chunk_view(&mut conn,&state,1,crate::storage::DimensionKey::TheEnd,
+            &mut sent,&mut center,&mut job).await;
+        assert!(result.is_err());
+        assert_eq!(sent,std::collections::BTreeSet::from([(0,0)])); assert_eq!(center,Some((0,0))); assert!(job.is_none());
+        assert!(send_chunk_batch(&mut conn,&state,crate::storage::DimensionKey::TheNether).await.is_err());
+        let mut byte=[0u8;1];
+        assert_eq!(client.try_read(&mut byte).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
     async fn native_cold_view_generation_consumes_the_validated_worldgen_plan() {
         let (client, mut conn) = socket_pair().await;
         let state = isolated_state();
@@ -14266,7 +14375,7 @@ mod r07_chunk_generation_tests {
         }
 
         let mut generation = None;
-        sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut generation)
+        sync_chunk_view(&mut conn, &state, 1, crate::storage::DimensionKey::Overworld, &mut sent, &mut center, &mut generation)
             .await.unwrap();
         let job = generation.as_mut().unwrap();
         assert_eq!(job.cold, std::collections::BTreeSet::from([(0, 0)]));
@@ -14284,7 +14393,7 @@ mod r07_chunk_generation_tests {
             }
             ids
         });
-        sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut generation)
+        sync_chunk_view(&mut conn, &state, 1, crate::storage::DimensionKey::Overworld, &mut sent, &mut center, &mut generation)
             .await.unwrap();
         assert!(generation.is_none());
         assert_eq!(sent, desired);
@@ -14332,7 +14441,7 @@ mod r07_chunk_generation_tests {
         sent.remove(&(0, 0));
         let mut center = Some((0, 0));
         let mut generation = None;
-        let error = sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut generation)
+        let error = sync_chunk_view(&mut conn, &state, 1, crate::storage::DimensionKey::Overworld, &mut sent, &mut center, &mut generation)
             .await
             .expect_err("invalid region data must reach the network handler");
         assert!(error.to_string().contains("region"), "unexpected error: {error}");
@@ -14367,7 +14476,7 @@ mod r07_chunk_generation_tests {
         sent.remove(&(0,0));
         let mut center = Some((0, 0));
         tokio::time::timeout(std::time::Duration::from_millis(50),
-            sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job))
+            sync_chunk_view(&mut conn, &state, 1, crate::storage::DimensionKey::Overworld, &mut sent, &mut center, &mut job))
             .await.expect("view synchronization waited for the held generation job").unwrap();
         assert!(job.as_ref().is_some_and(|job| !job.is_finished()));
         let mut frame = Vec::new();
@@ -14504,7 +14613,7 @@ mod r07_chunk_generation_tests {
         })));
         let mut center = Some((0, 0));
         tokio::time::timeout(std::time::Duration::from_millis(50),
-            sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job))
+            sync_chunk_view(&mut conn, &state, 1, crate::storage::DimensionKey::Overworld, &mut sent, &mut center, &mut job))
             .await.expect("leaving-view cleanup waited for generation").unwrap();
         {
             let world = state.world.lock().unwrap();
@@ -14542,7 +14651,7 @@ mod r07_chunk_generation_tests {
         conn.stream.shutdown().await.unwrap();
         let mut center = Some((0,0));
         let mut job = None;
-        assert!(sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job).await.is_err());
+        assert!(sync_chunk_view(&mut conn, &state, 1, crate::storage::DimensionKey::Overworld, &mut sent, &mut center, &mut job).await.is_err());
         let world = state.world.lock().unwrap();
         assert!(!world.entity_visible_to(1, (62.0,62.0,8.0),128.0));
         assert!(!world.entity_visible_to(1, (12.0,62.0,8.0),128.0));
@@ -14558,7 +14667,7 @@ mod r07_chunk_generation_tests {
         let mut sent = crate::chunk_streaming::view_for((0, 0), crate::chunk_streaming::VIEW_RADIUS);
         let expected = sent.clone();
         let mut center = Some((0, 0));
-        sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job).await.unwrap();
+        sync_chunk_view(&mut conn, &state, 1, crate::storage::DimensionKey::Overworld, &mut sent, &mut center, &mut job).await.unwrap();
         assert!(job.is_none());
         assert_eq!(center, Some((0, 0)));
         assert_eq!(sent, expected);
@@ -14608,7 +14717,7 @@ mod r07_chunk_generation_tests {
             ids
         });
         tokio::time::timeout(std::time::Duration::from_secs(2),
-            sync_chunk_view(&mut conn, &state, 1, &mut sent, &mut center, &mut job)).await.unwrap().unwrap();
+            sync_chunk_view(&mut conn, &state, 1, crate::storage::DimensionKey::Overworld, &mut sent, &mut center, &mut job)).await.unwrap().unwrap();
         assert!(sent.contains(&(0,0)), "cached entering chunk remained blocked by unrelated generation");
         assert!(job.is_none());
         assert!(state.world.lock().unwrap().entity_visible_to(1, (8.5,64.0,8.5),128.0));
