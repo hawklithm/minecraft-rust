@@ -8111,7 +8111,8 @@ impl BlockWorld {
         } else if let Some(sequence) = sequence.as_deref() {
             sequences.get(sequence, world_seed)
         } else { &mut level_random };
-        let filled = crate::loot_tables::fill_chest_with_random(json, &crate::loot_tables::LootContext::default(), random, &slots)?;
+        let context = crate::loot_tables::LootContext { registry_context: Some(self.component_context.clone()), ..Default::default() };
+        let filled = crate::loot_tables::fill_chest_with_random(json, &context, random, &slots)?;
         if !self.block_entities.set_slots(pos, &filled) { return Err("container disappeared during loot materialization".into()); }
         if seed == 0 {
             if sequence.is_some() { self.random_sequences = sequences; } else { self.loot_rng = level_random; }
@@ -13300,6 +13301,7 @@ fn block_drops_with_neighbors(
         above,
         below,
         block_entity,
+        registry_context: None,
     };
     let evaluation = crate::loot_tables::evaluate_with_random_status(json, &ctx, rng);
     if !evaluation.complete {
@@ -13353,6 +13355,7 @@ fn block_drops_with_neighbors_checked(
         above,
         below,
         block_entity,
+        registry_context: None,
     };
     let evaluation = crate::loot_tables::evaluate_with_random_status(json, &context, rng);
     if !evaluation.complete {
@@ -15679,6 +15682,49 @@ mod tests {
         drop(world);
         let mut cold = BlockWorld::with_storage(42, &root);
         cold.get_or_generate(0,0);
+        assert_eq!(cold.block_entities.slots_of(pos).unwrap(), expected);
+        drop(cold);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn pinned_chest_preserves_random_enchanted_book_after_reload() {
+        let registry = std::sync::Arc::new(crate::inventory::native_component_context());
+        let context = crate::loot_tables::LootContext { registry_context: Some(registry.clone()), ..Default::default() };
+        let (table, seed) = ["minecraft:chests/abandoned_mineshaft", "minecraft:chests/simple_dungeon",
+            "minecraft:chests/desert_pyramid", "minecraft:chests/pillager_outpost",
+            "minecraft:chests/underwater_ruin_big", "minecraft:chests/woodland_mansion",
+            "minecraft:chests/trial_chambers/reward_rare", "minecraft:chests/trial_chambers/reward_ominous_rare"]
+            .into_iter().find_map(|table| {
+                let json = crate::loot_tables::builtin_chest_table(table)?;
+                (1..=1000).find(|&seed| {
+                    let mut rng = crate::loot_tables::SeededChestRandom(crate::core::LegacyRandom::new(seed));
+                    let result = crate::loot_tables::evaluate_chest_with_random_status(json, &context, &mut rng);
+                    result.complete && result.drops.iter().any(|(name, _)| name == "enchanted_book")
+                }).map(|seed| (table, seed))
+            }).expect("a pinned chest table must generate an enchanted book");
+        let root = std::env::temp_dir().join(format!("re_minecraft_enchanted_loot_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let pos = (8, 100, 8);
+        let mut world = BlockWorld::with_storage_context(42, &root, registry.clone());
+        world.set_block(pos, crate::worldgen::block_id("chest").unwrap());
+        let entity = world.chunks.get_mut(&(0, 0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x, entity.y, entity.z) == pos).unwrap();
+        entity.data.put_string("LootTable", table);
+        entity.data.put_long("LootTableSeed", seed);
+        world.materialize_container_loot(pos).unwrap();
+        let expected = world.block_entities.slots_of(pos).unwrap();
+        let id = crate::items::item_registry().id_of("enchanted_book").unwrap() as u32;
+        assert!(expected.iter().any(|item| item.item == Some(id) && matches!(
+            item.effective_value(component_core::component_ids::STORED_ENCHANTMENTS),
+            Some(component_core::Value::Enchantments(levels)) if !levels.is_empty())));
+        world.save_world().unwrap();
+        drop(world);
+        let mut cold = BlockWorld::with_storage_context(42, &root, registry.clone());
+        cold.get_or_generate(0, 0);
         assert_eq!(cold.block_entities.slots_of(pos).unwrap(), expected);
         drop(cold);
         let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();

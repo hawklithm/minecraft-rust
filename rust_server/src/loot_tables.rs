@@ -140,6 +140,7 @@ pub struct LootContext {
     pub above: Option<BlockProbe>,
     pub below: Option<BlockProbe>,
     pub block_entity: Option<BlockEntityComponents>,
+    pub registry_context: Option<std::sync::Arc<component_core::registry_context::RegistryContext>>,
 }
 
 #[derive(Debug, Clone)]
@@ -544,6 +545,9 @@ struct TypedFunction {
     #[serde(default)] condition: Option<Condition>,
     #[serde(default)] count: Option<NumProvider>,
     #[serde(default)] damage: Option<JsonValue>,
+    #[serde(default)] options: Option<JsonValue>,
+    #[serde(default)] only_compatible: Option<bool>,
+    #[serde(default)] include_additional_cost_component: Option<bool>,
     #[serde(default)] id: Option<String>,
     #[serde(default)] functions: Vec<Function>,
     #[serde(default)] enchantment: Option<String>,
@@ -618,6 +622,19 @@ fn loot_float(value: &JsonValue, rng: &mut (impl LootRandom + ?Sized), state: &m
     }
 }
 
+// Resolved from the pinned 26.3 server data pack, including nested item tags.
+#[derive(Deserialize)]
+struct LootEnchantmentData {
+    random_loot: Vec<String>,
+    enchantments: std::collections::BTreeMap<String, LootEnchantment>,
+}
+#[derive(Deserialize)]
+struct LootEnchantment { max_level: u8, items: Vec<String> }
+static LOOT_ENCHANTMENTS: std::sync::LazyLock<LootEnchantmentData> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!("../data/enchantment_loot_26_3.json"))
+        .expect("valid pinned enchantment loot data")
+});
+
 impl Function {
     fn apply_all(functions: &[Function], items: &mut [RawItem], ctx: &LootContext, rng: &mut (impl LootRandom + ?Sized), state: &mut EvalState) {
         for function in functions {
@@ -632,7 +649,7 @@ impl Function {
             Self::apply_all(functions, std::slice::from_mut(item), ctx, rng, state);
             return;
         }
-        let Function::Typed(TypedFunction { kind, condition, functions, source, include, exclude, block, properties, damage, add, id, extra, .. }) = self else {
+        let Function::Typed(TypedFunction { kind, condition, functions, source, include, exclude, block, properties, damage, add, id, options, only_compatible, include_additional_cost_component, extra, .. }) = self else {
             unreachable!()
         };
         if !extra.is_empty() {
@@ -644,6 +661,49 @@ impl Function {
             if !supported || !matched { return; }
         }
         match kind.rsplit(':').next().unwrap_or(kind) {
+            "enchant_randomly" => {
+                // The optional additional-cost context is not implemented by this consumer.
+                if include_additional_cost_component.unwrap_or(false) { state.unsupported(); return; }
+                let data = &*LOOT_ENCHANTMENTS;
+                let Some(registry) = ctx.registry_context.as_ref() else { state.unsupported(); return };
+                let parse_name = |value: &str| -> Option<String> {
+                    let name = value.strip_prefix("minecraft:").unwrap_or(value);
+                    if name.contains(':') || name.starts_with('#') || !data.enchantments.contains_key(name) { None }
+                    else { Some(name.to_string()) }
+                };
+                let names: Option<Vec<String>> = match options {
+                    None => registry.entries("minecraft:enchantment").map(|entries| entries.iter().map(|e| e.name.strip_prefix("minecraft:").unwrap_or(&e.name).to_string()).collect()),
+                    Some(JsonValue::String(tag)) if tag == "#minecraft:on_random_loot" => Some(data.random_loot.clone()),
+                    Some(JsonValue::String(name)) => parse_name(name).map(|name| vec![name]),
+                    Some(JsonValue::Array(values)) => values.iter().map(|value| value.as_str().and_then(parse_name)).collect(),
+                    _ => None,
+                };
+                let Some(names) = names else { state.unsupported(); return };
+                let book = item.name == "book";
+                let compatible = !book && only_compatible.unwrap_or(true);
+                let mut candidates = Vec::new();
+                for name in names {
+                    let Some(definition) = data.enchantments.get(&name) else { state.unsupported(); return };
+                    let Some(id) = registry.id_by_registry("minecraft:enchantment", &format!("minecraft:{name}")) else { state.unsupported(); return };
+                    if !compatible || definition.items.iter().any(|candidate| candidate == &item.name) {
+                        candidates.push((id, definition.max_level));
+                    }
+                }
+                if candidates.is_empty() { return; }
+                let (id, max_level) = candidates[rng.next_int_bounded(candidates.len() as i32) as usize];
+                let level = if max_level <= 1 { 1 } else { rng.next_int_bounded(max_level as i32) as u32 + 1 };
+                if book { item.name = "enchanted_book".to_string(); item.count = 1; item.components = Default::default(); }
+                let component = if item.name == "enchanted_book" { component_core::component_ids::STORED_ENCHANTMENTS } else { component_core::component_ids::ENCHANTMENTS };
+                let Some(item_id) = crate::items::item_registry().id_of(&item.name) else { state.unsupported(); return };
+                let stack = crate::inventory::Stack::with_patch(item_id as u32, item.count.max(0) as u32, item.components.clone());
+                let mut levels = match stack.effective_value(component) {
+                    Some(component_core::Value::Enchantments(levels)) => levels.clone(),
+                    None => return,
+                    _ => { state.unsupported(); return }
+                };
+                levels.insert(id, level);
+                item.components.set(component, component_core::Value::Enchantments(levels));
+            }
             "set_potion" => {
                 let Some(potion) = id.as_deref().and_then(crate::brewing::potion_id) else { state.unsupported(); return };
                 let Some(item_id) = crate::items::item_registry().id_of(&item.name) else { state.unsupported(); return };
@@ -1113,6 +1173,43 @@ mod tests {
 
     fn item(name: &str) -> String {
         format!(r#"{{"type":"minecraft:item","name":"minecraft:{name}"}}"#)
+    }
+
+    #[test]
+    fn random_enchantment_uses_pinned_options_and_converts_books() {
+        let json = r#"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:book","modifier":{"type":"minecraft:enchant_randomly","options":["minecraft:sharpness","minecraft:soul_speed"]}}]}]}"#;
+        let ctx = LootContext { registry_context: Some(std::sync::Arc::new(crate::inventory::native_component_context())), ..Default::default() };
+        let mut rng = ScriptedRandom { ints: VecDeque::from([0, 3]), ..Default::default() };
+        let result = evaluate_chest_with_random_status(json, &ctx, &mut rng);
+        assert!(result.complete);
+        assert_eq!(result.drops, vec![("enchanted_book".to_string(), 1)]);
+        let id = crate::items::item_registry().id_of("enchanted_book").unwrap() as u32;
+        let stack = crate::inventory::Stack::with_patch(id, 1, result.component_patches[0].clone());
+        let Some(component_core::Value::Enchantments(levels)) = stack.effective_value(component_core::component_ids::STORED_ENCHANTMENTS) else { panic!("missing stored enchantment") };
+        assert_eq!(levels.get(&(ctx.registry_context.as_ref().unwrap().id_by_registry("minecraft:enchantment", "minecraft:sharpness").unwrap())), Some(&4));
+        assert_eq!(rng.bounds, vec![2, 5]);
+    }
+
+    #[test]
+    fn random_enchantment_filters_compatibility_and_checks_pinned_data() {
+        for (id, _, enchantment) in crate::enchantments::ENCHANTMENTS.iter() {
+            let data = LOOT_ENCHANTMENTS.enchantments.get(enchantment.path).unwrap();
+            assert_eq!(data.max_level, enchantment.max_level, "{}", enchantment.path);
+            assert_eq!(crate::enchantments::ENCHANTMENTS.id_of(enchantment.path), Some(id));
+        }
+        let json = r#"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_sword","modifier":{"type":"minecraft:enchant_randomly","options":["minecraft:sharpness","minecraft:soul_speed"]}}]}]}"#;
+        let ctx = LootContext { registry_context: Some(std::sync::Arc::new(crate::inventory::native_component_context())), ..Default::default() };
+        let mut rng = ScriptedRandom::default();
+        let result = evaluate_chest_with_random_status(json, &ctx, &mut rng);
+        assert!(result.complete);
+        assert_eq!(rng.bounds, vec![1, 5]);
+        let id = crate::items::item_registry().id_of("iron_sword").unwrap() as u32;
+        let stack = crate::inventory::Stack::with_patch(id, 1, result.component_patches[0].clone());
+        let Some(component_core::Value::Enchantments(levels)) = stack.effective_value(component_core::component_ids::ENCHANTMENTS) else { panic!("missing enchantment") };
+        assert_eq!(levels.len(), 1);
+        assert_eq!(levels.get(&(ctx.registry_context.as_ref().unwrap().id_by_registry("minecraft:enchantment", "minecraft:sharpness").unwrap())), Some(&1));
+        let unsupported = json.replace("minecraft:soul_speed", "#minecraft:unknown");
+        assert!(!evaluate_chest_with_random_status(&unsupported, &ctx, &mut ScriptedRandom::default()).complete);
     }
 
     #[test]
