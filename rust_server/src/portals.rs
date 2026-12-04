@@ -27,6 +27,8 @@ impl Axis {
     fn name(self) -> &'static str {
         match self { Axis::X => "x", Axis::Z => "z" }
     }
+    /// Public axis name for callers outside this module.
+    pub fn axis_name(self) -> &'static str { self.name() }
 }
 
 /// 通过 `PortalShape` 找到的完整空框。

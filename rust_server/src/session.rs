@@ -1030,6 +1030,27 @@ impl AdmissionRegistry {
             .map(|session| session.dimension)
     }
 
+    /// `Entity.changeDimension`: rebind the active session's dimension. The
+    /// token must still own both the runtime key and the UUID entry, so a stale
+    /// connection can never move a replacement session.
+    pub fn set_dimension_for(
+        &mut self,
+        lease: &PlayerSessionLease,
+        dimension: crate::storage::DimensionKey,
+    ) -> Result<(), String> {
+        if !self.owns_runtime_key(lease) {
+            return Err("stale session cannot change dimension".into());
+        }
+        let Some(session) = self.active_by_uuid.get_mut(&lease.uuid) else {
+            return Err("inactive session cannot change dimension".into());
+        };
+        if session.token != lease.token {
+            return Err("stale session cannot change dimension".into());
+        }
+        session.dimension = dimension;
+        Ok(())
+    }
+
     /// Remove only state owned by this connection token. Returns whether the
     /// online UUID entry was removed; callers remove its profile under the same
     /// outer admission lock and signal `done` after World cleanup completes.

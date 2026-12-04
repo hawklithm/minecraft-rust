@@ -1380,6 +1380,12 @@ pub struct BlockWorld {
     pub beacon_sessions: std::collections::BTreeMap<u64, crate::inventory::Stack>,
     /// `BeaconBlockEntity` `primary_effect`/`secondary_effect` per beacon block.
     pub beacon_effects: std::collections::BTreeMap<Pos, (Option<String>, Option<String>)>,
+    /// `Entity.portalProcess` per player (the nether-portal transition timer).
+    pub player_portal_processes: std::collections::BTreeMap<u64, crate::dimension_travel::PortalProcess>,
+    /// `Entity.portalCooldown` per player.
+    pub player_portal_cooldowns: std::collections::BTreeMap<u64, i32>,
+    /// Queued `Entity.changeDimension` transfers, consumed by the connection.
+    pub pending_dimension_travel: std::collections::BTreeMap<u64, crate::dimension_travel::PendingTravel>,
     /// Last offers computed for this player's open enchantment menu.
     pub enchanting_offers: std::collections::BTreeMap<u64, EnchantingOffers>,
     /// `Player.enchantmentSeed` (`XpSeed`), retained while no menu is open.
@@ -1792,6 +1798,9 @@ impl BlockWorld {
             loom_patterns: std::collections::BTreeMap::new(),
             beacon_sessions: std::collections::BTreeMap::new(),
             beacon_effects: std::collections::BTreeMap::new(),
+            player_portal_processes: std::collections::BTreeMap::new(),
+            player_portal_cooldowns: std::collections::BTreeMap::new(),
+            pending_dimension_travel: std::collections::BTreeMap::new(),
             enchanting_offers: std::collections::BTreeMap::new(),
             enchantment_seeds: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
@@ -3396,6 +3405,9 @@ impl BlockWorld {
             // `Entity.baseTick` refreshes fluid interaction before the
             // ServerPlayer post-super work (effects and FoodData).
             self.tick_player_fluid_interactions();
+            // `Entity.handlePortal` runs from `baseTick` after the fluid pass;
+            // a completed timer queues the dimension transition.
+            self.tick_player_portals();
             // `LivingEntity#baseTick` 的越界伤害（`ServerLevel.players` 每个实体
             // 每 tick 判定一次）。
             self.tick_all_border_damage();
@@ -7371,6 +7383,118 @@ impl BlockWorld {
     pub fn death_global_position(&self, key: u64) -> Option<(String, (i32, i32, i32))> {
         self.last_death_pos.get(&key).copied().map(|pos| (
             self.last_death_dimension.get(&key).cloned().unwrap_or_else(|| "minecraft:overworld".to_string()), pos))
+    }
+
+    /// `ServerPlayer.changeDimension` bookkeeping: move the player record to
+    /// the destination dimension and position, resetting the transient
+    /// per-dimension trackers the way the native entity replacement does.
+    pub(crate) fn commit_dimension_travel(
+        &mut self,
+        key: u64,
+        to: crate::storage::DimensionKey,
+        position: (f64, f64, f64),
+        yaw: f32,
+    ) {
+        if !self.players.contains_key(&key) { return; }
+        self.players.insert(key, position);
+        self.player_dimensions.insert(key, to);
+        self.player_on_ground.insert(key, false);
+        self.player_fall_distance.insert(key, 0.0);
+        self.player_known_movement.remove(&key);
+        self.player_portal_processes.remove(&key);
+        self.player_portal_cooldowns.insert(
+            key, crate::dimension_travel::DIMENSION_CHANGING_DELAY);
+        let (_, pitch) = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
+        self.set_player_rot(key, yaw, pitch);
+        // The chunk view and tracked-chunk set belong to the old dimension.
+        self.set_player_tracked_chunks(key, &std::collections::BTreeSet::new());
+        self.player_tracked_chunk_dimensions.insert(key, to);
+    }
+
+    /// `Entity.changeDimension` request: the destination and the entry portal.
+    /// The exit portal is resolved by the connection, which owns the
+    /// per-dimension runtimes.
+    fn queue_dimension_travel(&mut self, key: u64, entry: Pos, axis: crate::portals::Axis) {
+        use crate::dimension_travel as travel;
+        let from = self.player_dimension(key);
+        let to = travel::nether_portal_target(from);
+        let Some(&entity) = self.players.get(&key) else { return };
+        self.pending_dimension_travel.insert(key, travel::PendingTravel {
+            from,
+            to,
+            entry_portal: entry,
+            entry_axis: axis,
+            entity: (entity.0 as i64, entity.1 as i64, entity.2 as i64),
+        });
+    }
+
+    /// `NetherPortalBlock.entityInside` for one player: record the portal the
+    /// player overlaps this tick. A portal on cooldown only refreshes it.
+    fn player_portal_inside(&mut self, key: u64, pos: (f64, f64, f64)) -> Option<Pos> {
+        let portal = crate::worldgen::block_id("nether_portal")?;
+        // The block containing the player's feet, then the one above.
+        let base = (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32);
+        for dy in 0..2 {
+            let cell = (base.0, base.1 + dy, base.2);
+            if self.block(cell) != Some(portal) { continue; }
+            if self.player_portal_cooldowns.get(&key).copied().unwrap_or(0) > 0 {
+                self.player_portal_cooldowns.insert(
+                    key, crate::dimension_travel::DIMENSION_CHANGING_DELAY);
+                return Some(cell);
+            }
+            match self.player_portal_processes.get_mut(&key) {
+                Some(process) if process.entry_position == cell => {
+                    if !process.is_inside_portal_this_tick() {
+                        process.set_inside_portal_this_tick(true);
+                    }
+                }
+                Some(process) => {
+                    process.update_entry_position(cell);
+                    process.set_inside_portal_this_tick(true);
+                }
+                None => {
+                    self.player_portal_processes.insert(
+                        key, crate::dimension_travel::PortalProcess::new(cell));
+                }
+            }
+            return Some(cell);
+        }
+        None
+    }
+
+    /// `Entity.handlePortal` for every player. A completed timer becomes a
+    /// queued dimension transfer consumed by the connection.
+    pub(crate) fn tick_player_portals(&mut self) {
+        if self.player_entity_ids.is_empty() { return; }
+        let keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
+        for key in keys {
+            let Some(&pos) = self.players.get(&key) else { continue };
+            let inside = self.player_portal_inside(key, pos).is_some();
+            if !inside {
+                // Outside: `processPortalTeleportation` decays by 4 and clears
+                // an expired process.
+                if let Some(process) = self.player_portal_processes.get_mut(&key) {
+                    process.process(false, 0);
+                    if process.has_expired() { self.player_portal_processes.remove(&key); }
+                }
+                continue;
+            }
+            let invulnerable = self.vitals.get(&key)
+                .is_some_and(|vitals| vitals.abilities.invulnerable);
+            let delay = crate::dimension_travel::portal_transition_time(true, invulnerable);
+            let completed = self.player_portal_processes.get_mut(&key)
+                .is_some_and(|process| process.process(true, delay));
+            if !completed { continue; }
+            let Some(process) = self.player_portal_processes.remove(&key) else { continue };
+            let entry = process.entry_position;
+            let axis = match crate::state_props::state_value(self.state_at(entry), "axis") {
+                Some("z") => crate::portals::Axis::Z,
+                _ => crate::portals::Axis::X,
+            };
+            self.player_portal_cooldowns.insert(
+                key, crate::dimension_travel::DIMENSION_CHANGING_DELAY);
+            self.queue_dimension_travel(key, entry, axis);
+        }
     }
 
     /// vanilla `die()` -> death screen -> `respawn` (CB 75).
@@ -29043,6 +29167,80 @@ mod player_shift_input_tests {
         // refreshes the duration also decrements it once.
         assert_eq!(effect.details.duration, (9 + 2) * 20 - 1, "level 1 duration");
         assert!(effect.details.ambient && effect.details.particles);
+    }
+
+    #[test]
+    fn standing_in_a_nether_portal_queues_a_dimension_travel_request() {
+        let mut world = BlockWorld::new(5190);
+        world.get_or_generate(0, 0);
+        let key = 550;
+        let portal = crate::worldgen::block_id("nether_portal").unwrap();
+        let obsidian = crate::worldgen::block_id("obsidian").unwrap();
+        // A 2x3 X-axis portal with its interior at y=64..66, x=8..9, z=8.
+        for y in 63..67 {
+            world.set_block((7, y, 8), obsidian);
+            world.set_block((10, y, 8), obsidian);
+        }
+        for x in 7..11 {
+            world.set_block((x, 63, 8), obsidian);
+            world.set_block((x, 67, 8), obsidian);
+        }
+        for y in 64..67 {
+            for x in 8..10 {
+                world.set_block_with_props((x, y, 8), portal, &[("axis", "x")]);
+            }
+        }
+        world.player_entity_ids.insert(key, 950);
+        world.players.insert(key, (8.5, 64.0, 8.5));
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.vitals.insert(key, crate::vitals::Vitals::default());
+        // Survival: the transition takes 80 inside ticks.
+        for tick in 0..90 {
+            world.tick_player_portals();
+            if world.pending_dimension_travel.contains_key(&key) {
+                assert_eq!(tick, 80, "the survival delay is 80 ticks");
+                break;
+            }
+        }
+        let request = world.pending_dimension_travel.get(&key)
+            .expect("a completed timer queues the transfer").clone();
+        assert_eq!(request.from, crate::storage::DimensionKey::Overworld);
+        assert_eq!(request.to, crate::storage::DimensionKey::TheNether);
+        assert_eq!(request.entry_portal, (8, 64, 8));
+        assert_eq!(request.entry_axis, crate::portals::Axis::X);
+        assert_eq!(world.player_portal_cooldowns.get(&key),
+            Some(&crate::dimension_travel::DIMENSION_CHANGING_DELAY));
+        assert!(!world.player_portal_processes.contains_key(&key),
+            "the process is cleared once the transition fires");
+
+        // A portal on cooldown only refreshes the cooldown.
+        world.pending_dimension_travel.remove(&key);
+        world.tick_player_portals();
+        assert!(!world.pending_dimension_travel.contains_key(&key),
+            "a portal on cooldown does not travel again");
+    }
+
+    #[test]
+    fn leaving_the_portal_decays_and_clears_the_process() {
+        let mut world = BlockWorld::new(5191);
+        world.get_or_generate(0, 0);
+        let key = 551;
+        let portal = crate::worldgen::block_id("nether_portal").unwrap();
+        world.set_block_with_props((8, 64, 8), portal, &[("axis", "x")]);
+        world.player_entity_ids.insert(key, 951);
+        world.players.insert(key, (8.5, 64.0, 8.5));
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
+        world.vitals.insert(key, crate::vitals::Vitals::default());
+        for _ in 0..5 { world.tick_player_portals(); }
+        assert_eq!(world.player_portal_processes.get(&key).map(|p| p.portal_time()), Some(5));
+        // Step out of the portal: four outside ticks decay the timer to zero.
+        world.players.insert(key, (20.5, 64.0, 20.5));
+        world.tick_player_portals();
+        assert_eq!(world.player_portal_processes.get(&key).map(|p| p.portal_time()), Some(1));
+        world.tick_player_portals();
+        assert!(!world.player_portal_processes.contains_key(&key),
+            "an expired process is dropped");
+        assert!(!world.pending_dimension_travel.contains_key(&key));
     }
 
     #[test]

@@ -707,6 +707,16 @@ impl ServerState {
             .dimension_for(lease)
     }
 
+    /// `Entity.changeDimension`: rebind this token's active dimension.
+    pub fn set_player_session_dimension(
+        &self,
+        lease: &crate::session::PlayerSessionLease,
+        dimension: crate::storage::DimensionKey,
+    ) -> Result<(), String> {
+        self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner())
+            .set_dimension_for(lease, dimension)
+    }
+
     /// Token-own the complete World cleanup, online-list removal and done
     /// notification. A stale connection cannot remove a replacement session.
     pub fn finish_player_session<T>(

@@ -56,6 +56,7 @@ mod smithing;
 mod banner_pattern;
 mod beacon;
 mod resource_pack;
+mod dimension_travel;
 mod recipes;
 mod recipe_types_data;
 mod tags;

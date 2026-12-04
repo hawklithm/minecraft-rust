@@ -2845,6 +2845,18 @@ async fn configuration_stage(
                 // the player's tracking view and forget those that left.
                 let dimension = state.player_session_dimension(lease).ok_or_else(||
                     std::io::Error::other("player session lost dimension ownership before chunk streaming"))?;
+                // `Entity.handlePortal` completed a transition: perform the
+                // dimension move before this tick's chunk view is computed.
+                if let Some(request) = {
+                    let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    world.pending_dimension_travel.remove(&player_key)
+                } {
+                    perform_dimension_travel(
+                        conn, &state, lease, player_key, dimension, request,
+                        &mut sent_chunks, &mut view_center, &mut chunk_generation,
+                        &mut movement_session, &mut sim_player,
+                    ).await?;
+                }
                 sync_chunk_view(
                     conn,
                     &state,
@@ -5984,8 +5996,153 @@ fn update_sim_after_teleport_ack(sim_player: &mut Option<crate::simulation::SimP
     }
 }
 
+/// `NetherPortalBlock.getExitPortal` + `ServerPlayer.changeDimension`: resolve
+/// the destination runtime, reuse or build the exit portal, then send the
+/// native `respawn` + `player_position` pair and reset the chunk view.
+#[allow(clippy::too_many_arguments)]
+async fn perform_dimension_travel(
+    conn: &mut GameConnection,
+    state: &Arc<ServerState>,
+    lease: &crate::session::PlayerSessionLease,
+    player_key: u64,
+    current_dimension: crate::storage::DimensionKey,
+    request: crate::dimension_travel::PendingTravel,
+    sent_chunks: &mut std::collections::BTreeSet<(i32, i32)>,
+    view_center: &mut Option<(i32, i32)>,
+    chunk_generation: &mut Option<ChunkGenerationTask>,
+    movement_session: &mut crate::session::MovementSessionState,
+    sim_player: &mut Option<crate::simulation::SimPlayer>,
+) -> Result<(), std::io::Error> {
+    use crate::dimension_travel as travel;
+    if request.from != current_dimension {
+        return Err(std::io::Error::other(
+            "queued dimension travel does not match the session dimension"));
+    }
+    let to = request.to;
+    let entity = (
+        request.entity.0 as f64, request.entity.1 as f64, request.entity.2 as f64);
+    let approximate = travel::approximate_exit(request.from, to, entity);
+    let (position, yaw) = {
+        let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let (min_y, max_y) = match to {
+            crate::storage::DimensionKey::Overworld => {
+                (worlds.legacy_overworld().min_y(), worlds.legacy_overworld().max_y())
+            }
+            crate::storage::DimensionKey::TheNether => {
+                let profile = crate::terrain::DimensionProfile::THE_NETHER;
+                (profile.min_y, profile.min_y + profile.sections() as i32 * 16)
+            }
+            crate::storage::DimensionKey::TheEnd => {
+                let profile = crate::terrain::DimensionProfile::THE_END;
+                (profile.min_y, profile.min_y + profile.sections() as i32 * 16)
+            }
+        };
+        let radius = travel::search_radius(to == crate::storage::DimensionKey::TheNether);
+        let portal = crate::worldgen::block_id("nether_portal");
+        let mut found = None;
+        if let Some(portal) = portal {
+            'search: for dx in -radius..=radius {
+                for dz in -radius..=radius {
+                    let (Some(x), Some(z)) =
+                        (approximate.0.checked_add(dx), approximate.2.checked_add(dz))
+                    else { continue };
+                    for y in min_y..max_y {
+                        let present = match to {
+                            crate::storage::DimensionKey::Overworld =>
+                                worlds.legacy_overworld().block((x, y, z)),
+                            _ => worlds.nether_block((x, y, z)),
+                        };
+                        if present == Some(portal) { found = Some((x, y, z)); break 'search; }
+                    }
+                }
+            }
+        }
+        let exit = match found {
+            Some(corner) => corner,
+            None => {
+                let Some(y) = travel::fallback_y(approximate.1, min_y, max_y) else {
+                    return Ok(());
+                };
+                let corner = (approximate.0, y, approximate.2);
+                let (Some(obsidian), Some(portal)) =
+                    (crate::worldgen::block_id("obsidian"), crate::worldgen::block_id("nether_portal"))
+                else { return Ok(()) };
+                for (ox, oy, oz) in travel::frame_offsets(request.entry_axis) {
+                    let pos = (corner.0 + ox, corner.1 + oy, corner.2 + oz);
+                    match to {
+                        crate::storage::DimensionKey::Overworld => {
+                            worlds.legacy_overworld_mut().set_block(pos, obsidian);
+                        }
+                        _ => { let _ = worlds.set_nether_block(pos, obsidian); }
+                    }
+                }
+                let (dx, dz) = match request.entry_axis {
+                    crate::portals::Axis::X => (1, 0),
+                    crate::portals::Axis::Z => (0, 1),
+                };
+                for width in 0..travel::PORTAL_INTERIOR_WIDTH {
+                    for height in 0..travel::PORTAL_INTERIOR_HEIGHT {
+                        let pos = (corner.0 + width * dx, corner.1 + height, corner.2 + width * dz);
+                        match to {
+                            crate::storage::DimensionKey::Overworld => {
+                                worlds.legacy_overworld_mut().set_block_with_props(
+                                    pos, portal, &[("axis", request.entry_axis.axis_name())]);
+                            }
+                            _ => { let _ = worlds.set_nether_block(pos, portal); }
+                        }
+                    }
+                }
+                corner
+            }
+        };
+        let rectangle = travel::PortalRectangle {
+            min_corner: exit,
+            axis1_size: travel::PORTAL_INTERIOR_WIDTH,
+            axis2_size: travel::PORTAL_INTERIOR_HEIGHT,
+        };
+        let entry_rectangle = travel::PortalRectangle {
+            min_corner: request.entry_portal,
+            axis1_size: travel::PORTAL_INTERIOR_WIDTH,
+            axis2_size: travel::PORTAL_INTERIOR_HEIGHT,
+        };
+        let offset = travel::relative_portal_position(entity, entry_rectangle, request.entry_axis);
+        let resolved = travel::exit_transition(
+            rectangle, request.entry_axis, request.entry_axis, offset, 0.6, 1.8);
+        worlds.legacy_overworld_mut().commit_dimension_travel(player_key, to, resolved.0, resolved.1);
+        resolved
+    };
+    state.set_player_session_dimension(lease, to).map_err(std::io::Error::other)?;
+    let payload = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let seed = world.seed as i64;
+        let mode = world.player_vitals(player_key).map_or(0, |v| v.game_mode.id());
+        let metadata = crate::game_login::SpawnMetadata::for_dimension(&world.worldgen_plan, to);
+        let registry = &state.registry_snapshot.as_ref()
+            .map_err(|error| std::io::Error::other(error.clone()))?.context;
+        crate::game_login::encode_respawn_for_dimension(
+            seed, mode, None, crate::death::KEEP_NOTHING, metadata, to, registry,
+        ).map_err(std::io::Error::other)?
+    };
+    let _ = conn.write_packet_plain(CB_RESPAWN, &payload).await;
+    let shared_spawn = state.world.lock().unwrap_or_else(|e| e.into_inner()).shared_spawn();
+    let _ = conn.write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION,
+        &crate::game_login::encode_set_default_spawn_position(&shared_spawn)).await;
+    movement_session.restart_client_load_timer_after_respawn();
+    let pending = movement_session.begin_teleport(position, yaw, 0.0);
+    *sim_player = Some(crate::simulation::SimPlayer::new(
+        crate::core::Vec3::new(position.0, position.1, position.2)));
+    let position_payload = crate::death::encode_player_position(
+        pending.teleport_id, position, (0.0, 0.0, 0.0), yaw, 0.0, crate::death::RELATIVE_NONE);
+    let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &position_payload).await;
+    sent_chunks.clear();
+    *view_center = None;
+    *chunk_generation = None;
+    let _ = conn.write_packet_plain(CB_GAME_EVENT,
+        &crate::worldclock::encode_game_event(13, 0.0)).await;
+    Ok(())
+}
+
 /// Drain successful world intents under the mutex, then send after releasing
-/// it. Each ordered intent gets its own id; the final id owns acknowledgement.
 async fn flush_player_teleport_intents(
     conn: &mut GameConnection,
     state: &Arc<ServerState>,
