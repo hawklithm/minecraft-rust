@@ -1526,6 +1526,13 @@ impl BlockWorld {
         self.spawn_primed_tnt(pos, owner, fuse, play_sound)
     }
 
+    /// A non-explosion hit destroys the crystal and emits one block-type blast.
+    pub(crate) fn detonate_end_crystal(&mut self, target: u32, owner: Option<u32>) -> Option<crate::mob_ai::AiOutcome> {
+        let crystal = self.end_crystals.remove(&target)?;
+        self.end_crystals_dirty = true;
+        Some(crate::mob_ai::explode_end_crystal(self, target, crystal.pos, owner))
+    }
+
     fn place_end_crystal(&mut self, base: Pos) -> bool {
         if !matches!(self.block(base).map(block_name_of), Some("obsidian" | "bedrock")) { return false; }
         let Some(y) = base.1.checked_add(1) else { return false };
@@ -16039,10 +16046,17 @@ mod tests {
             assert_eq!(world.inventories[&key].held().count, 1);
             world.save_world().unwrap();
         }
-        let world = BlockWorld::with_storage(42, &root);
+        let mut world = BlockWorld::with_storage(42, &root);
         assert_eq!(world.end_crystals.len(), 1);
         assert_eq!(world.end_crystals.values().next().unwrap().pos, (8.5, 101.0, 8.5));
         assert!(!world.end_crystals.values().next().unwrap().show_bottom);
+        let crystal_id = *world.end_crystals.keys().next().unwrap();
+        world.get_or_generate(0,0);
+        world.detonate_end_crystal(crystal_id, None).unwrap();
+        world.save_world().unwrap();
+        drop(world);
+        let world = BlockWorld::with_storage(42, &root);
+        assert!(world.end_crystals.is_empty(), "destroyed crystal must stay removed after reload");
         drop(world);
         let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let resolved = std::fs::canonicalize(&root).unwrap();

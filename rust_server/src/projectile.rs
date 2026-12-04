@@ -136,6 +136,7 @@ pub struct ProjectileOutcome {
     pub removed: Vec<u32>,
     pub hits: Vec<ArrowHit>,
     pub player_hits: Vec<PlayerArrowHit>,
+    pub(crate) crystal_explosions: Vec<crate::mob_ai::AiOutcome>,
 }
 
 /// Native `Player.aiStep` asks `Level#getEntities` for entities intersecting
@@ -182,6 +183,7 @@ impl ProjectileOutcome {
         self.removed.extend(other.removed);
         self.hits.extend(other.hits);
         self.player_hits.extend(other.player_hits);
+        self.crystal_explosions.extend(other.crystal_explosions);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -190,6 +192,7 @@ impl ProjectileOutcome {
             && self.removed.is_empty()
             && self.hits.is_empty()
             && self.player_hits.is_empty()
+            && self.crystal_explosions.is_empty()
     }
 }
 
@@ -703,6 +706,12 @@ impl BlockWorld {
                                 });
                             }
                         }
+                        ArrowTarget::Crystal(crystal_id) => {
+                            let owner = a.owner.and_then(|key| self.player_entity_ids.get(&key).copied());
+                            if let Some(explosion) = self.detonate_end_crystal(crystal_id, owner) {
+                                out.crystal_explosions.push(explosion);
+                            }
+                        }
                         ArrowTarget::Player(victim_key) => {
                             let cause_entity = a.owner
                                 .and_then(|owner| self.player_entity_ids.get(&owner).copied())
@@ -822,6 +831,15 @@ impl BlockWorld {
                 }
             }
         }
+        for crystal in self.end_crystals.values() {
+            let bounds = crystal.bounds();
+            let inflate = ARROW_HIT_INFLATE;
+            if let Some(t) = segment_aabb_t((ox, oy, oz), end,
+                (bounds.min_x-inflate, bounds.min_y-inflate, bounds.min_z-inflate),
+                (bounds.max_x+inflate, bounds.max_y+inflate, bounds.max_z+inflate)) {
+                if nearest.is_none_or(|(best, _)| t < best) { nearest = Some((t, ArrowTarget::Crystal(crystal.id))); }
+            }
+        }
         if let Some((t, target)) = nearest.filter(|(t, _)| block_t.is_none_or(|block| *t < block)) {
             let pos = (ox + vx * t, oy + vy * t, oz + vz * t);
             let speed = (vx * vx + vy * vy + vz * vz).sqrt();
@@ -858,6 +876,7 @@ struct StepHit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArrowTarget {
+    Crystal(u32),
     Mob(u32),
     Player(u64),
 }
@@ -935,6 +954,41 @@ mod tests {
         arrow.y = arrow_pos.1;
         arrow.z = arrow_pos.2;
         w.tick_projectiles().removed.contains(&id)
+    }
+
+    #[test]
+    fn arrow_hits_nearest_crystal_and_explosion_removes_nearby_crystals_without_chain_blasts() {
+        let mut world = air_world();
+        for x in 4..=15 { world.set_block((x,100,8), crate::worldgen::AIR); }
+        let near = crate::end_crystal::EndCrystal { id: 5000, pos: (8.5,100.0,8.5), show_bottom:false };
+        let neighbor = crate::end_crystal::EndCrystal { id: 5001, pos: (12.5,100.0,8.5), show_bottom:false };
+        let distant = crate::end_crystal::EndCrystal { id: 5002, pos: (22.5,100.0,8.5), show_bottom:false };
+        for crystal in [&near,&neighbor,&distant] { world.end_crystals.insert(crystal.id,crystal.clone()); }
+        let arrow = world.shoot_arrow(None,(4.5,101.0,8.5),(8.0,0.0,0.0));
+        world.tick_projectiles();
+        let outcome = world.tick_projectiles();
+        assert!(outcome.removed.contains(&arrow));
+        assert_eq!(outcome.crystal_explosions.len(), 1);
+        assert_eq!(outcome.crystal_explosions[0].explosions.len(), 1);
+        assert!(outcome.crystal_explosions[0].removed.contains(&near.id));
+        assert!(outcome.crystal_explosions[0].removed.contains(&neighbor.id));
+        assert!(world.end_crystals.contains_key(&distant.id));
+        assert!(world.end_crystals_dirty);
+    }
+
+    #[test]
+    fn block_before_crystal_stops_arrow_without_detonation() {
+        let mut world = air_world();
+        for x in 4..=9 { world.set_block((x,100,8), crate::worldgen::AIR); }
+        world.set_block((6,100,8), crate::worldgen::STONE);
+        let crystal = crate::end_crystal::EndCrystal { id: 5000, pos: (9.5,100.0,8.5), show_bottom:false };
+        world.end_crystals.insert(crystal.id, crystal.clone());
+        let arrow = world.shoot_arrow(None,(4.5,100.5,8.5),(7.0,0.0,0.0));
+        world.tick_projectiles();
+        let outcome = world.tick_projectiles();
+        assert!(outcome.crystal_explosions.is_empty());
+        assert!(world.end_crystals.contains_key(&crystal.id));
+        assert!(world.projectiles.get(&arrow).unwrap().in_ground);
     }
 
     #[test]

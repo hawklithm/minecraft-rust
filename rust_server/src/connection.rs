@@ -149,10 +149,8 @@ mod player_water_movement_tests {
 }
 
 fn attack_end_crystal(world: &mut crate::block_interaction::BlockWorld, player_key: u64, player_id: u32, target: u32) -> bool {
-    let Some(crystal) = world.end_crystals.remove(&target) else { return false };
-    world.end_crystals_dirty = true;
+    let Some(outcome) = world.detonate_end_crystal(target, Some(player_id)) else { return false };
     world.reset_attack_ticks(player_key);
-    let outcome = crate::mob_ai::explode_end_crystal(world, target, crystal.pos, Some(player_id));
     queue_ai_outcome(world, &outcome);
     true
 }
@@ -6924,6 +6922,26 @@ mod creeper_explosion_delivery_tests {
     }
 
     #[test]
+    fn projectile_crystal_blast_publishes_arrow_and_crystal_removal() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.get_or_generate(0,0);
+        for x in 4..=10 { world.set_block((x,100,8), crate::worldgen::AIR); }
+        world.set_player_pos(10, (4.5,100.0,6.5)); world.join_vitals(10);
+        world.register_broadcast_listener(10); world.set_player_chunk_view(10,(0,0));
+        let crystal = crate::end_crystal::EndCrystal { id: 5000, pos: (8.5,100.0,8.5), show_bottom:false };
+        world.end_crystals.insert(crystal.id, crystal);
+        let arrow = world.shoot_arrow(None, (4.5,101.0,8.5), (7.0,0.0,0.0));
+        let spawn = world.tick_projectiles(); super::queue_projectile_outcome(&mut world, &spawn);
+        world.take_broadcast(10);
+        let outcome = world.tick_projectiles();
+        assert!(outcome.removed.contains(&arrow));
+        super::queue_projectile_outcome(&mut world, &outcome);
+        let packets = world.take_broadcast(10);
+        assert!(packets.iter().any(|(id,_)| *id == crate::game_packets_data::CB_EXPLODE));
+        assert!(packets.iter().filter(|(id,_)| *id == super::CB_REMOVE_ENTITIES).count() >= 2);
+    }
+
+    #[test]
     fn late_viewer_receives_primed_tnt_and_current_fuse() {
         let mut world = crate::block_interaction::BlockWorld::new(42);
         let pos = (8, 100, 8);
@@ -6951,6 +6969,7 @@ fn queue_projectile_outcome(
     world: &mut crate::block_interaction::BlockWorld,
     outcome: &crate::projectile::ProjectileOutcome,
 ) {
+    for explosion in &outcome.crystal_explosions { queue_ai_outcome(world, explosion); }
     for a in &outcome.spawned {
         let (vx, vy, vz) = a.velocity();
         let horiz = (vx * vx + vz * vz).sqrt();

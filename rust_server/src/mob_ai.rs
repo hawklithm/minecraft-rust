@@ -1075,6 +1075,15 @@ fn explode_impl(
             else { crate::damage::DamageEntityKind::None },
         ..crate::damage::DamageSource::of_type(if source_id.is_some() && owner_id.is_some() { "player_explosion" } else { "explosion" })
     };
+    // Explosion damage removes other end crystals without detonating them again.
+    let hit_crystals: Vec<_> = world.end_crystals.values().filter(|crystal|
+        Some(crystal.id) != source_id && d_at(center, crystal.pos) <= r as f64)
+        .map(|crystal| crystal.id).collect();
+    for id in hit_crystals {
+        world.end_crystals.remove(&id);
+        world.end_crystals_dirty = true;
+        outcome.removed.push(id);
+    }
     let mut impulses = BlastImpulses::default();
     for (key, pos, distance) in victims {
         let exposure = blast_exposure(world, center, crate::block_interaction::player_aabb(pos));
