@@ -576,7 +576,7 @@ impl MobAi {
                             if brain.fuse >= CREEPER_MAX_SWELL {
                                 let radius = CREEPER_EXPLOSION_RADIUS;
                                 let info = ExplosionInfo { id, pos: old_pos, radius, powered: false };
-                                explode_with_random(world, old_pos, radius, &mut outcome, || self.next_float());
+                                explode_with_random(world, old_pos, radius, Some(id), &mut outcome, || self.next_float());
                                 world.mobs.remove(&id);
                                 self.brains.remove(&id);
                                 outcome.removed.push(id);
@@ -928,7 +928,7 @@ fn is_blocking(world: &BlockWorld, pos: Pos) -> bool {
 }
 
 /// Creeper blast with resistance-aware rays. Entity collision shapes, mob
-/// damage, knockback and block drops remain incomplete.
+/// knockback and block drops remain incomplete.
 pub fn explode(
     world: &mut BlockWorld,
     center: (f64, f64, f64),
@@ -936,13 +936,14 @@ pub fn explode(
     outcome: &mut AiOutcome,
 ) {
     let mut random = MobAi::new(world.seed ^ world.clock.game_time as u64);
-    explode_with_random(world, center, radius, outcome, || random.next_float());
+    explode_with_random(world, center, radius, None, outcome, || random.next_float());
 }
 
 fn explode_with_random(
     world: &mut BlockWorld,
     center: (f64, f64, f64),
     radius: f32,
+    source_id: Option<u32>,
     outcome: &mut AiOutcome,
     mut next_float: impl FnMut() -> f32,
 ) {
@@ -954,13 +955,42 @@ fn explode_with_random(
         let distance = d_at(center, pos);
         (distance <= r as f64).then_some((key, pos, distance))
     }).collect();
+    let source = crate::damage::DamageSource {
+        position: Some(center), no_knockback: true,
+        direct_entity: source_id.map(|id| id as i32),
+        cause_entity: source_id.map(|id| id as i32),
+        cause_kind: if source_id.is_some() { crate::damage::DamageEntityKind::NonPlayerLiving }
+            else { crate::damage::DamageEntityKind::None },
+        ..crate::damage::DamageSource::of_type(if source_id.is_some() { "player_explosion" } else { "explosion" })
+    };
     for (key, pos, distance) in victims {
-        let exposure = player_blast_exposure(world, center, pos);
-        let source = crate::damage::DamageSource {
-            position: Some(center), no_knockback: true,
-            ..crate::damage::DamageSource::of_type("explosion")
-        };
+        let exposure = blast_exposure(world, center, crate::block_interaction::player_aabb(pos));
         world.hurt_player(key, explosion_damage(radius, distance, exposure) as f32, &source);
+    }
+    let mobs: Vec<_> = world.mobs.values().filter_map(|mob| {
+        let distance = d_at(center, mob.pos());
+        (Some(mob.id) != source_id && distance <= r as f64 && !world.is_mob_dying(mob.id))
+            .then_some((mob.id, mob.pos(), mob.entity_type, distance))
+    }).collect();
+    for (id, pos, entity_type, distance) in mobs {
+        let exposure = blast_exposure(world, center, crate::block_interaction::mob_aabb(pos, entity_type));
+        if let Some(hit) = world.hurt_mob(id, explosion_damage(radius, distance, exposure) as f32, &source) {
+            world.broadcast_entity(crate::game_packets_data::CB_DAMAGE_EVENT,
+                crate::damage::encode_damage_event(id as i32, &source, source.position), hit.pos, 160.0);
+            if hit.outcome.took_full_damage {
+                world.broadcast_entity(crate::game_packets_data::CB_HURT_ANIMATION,
+                    crate::damage::encode_hurt_animation(id as i32, hit.outcome.hurt_yaw), hit.pos, 160.0);
+            }
+            for (index, (item, count)) in hit.drops.iter().enumerate() {
+                let drop_id = world.take_entity_id();
+                let offset = 0.25 * (index as f64 % 4.0) - 0.375;
+                let pos = (hit.pos.0 + offset, hit.pos.1 + 0.25, hit.pos.2 - offset);
+                let mut dropped = crate::inventory::DroppedItem::new(drop_id, pos, *item, *count);
+                dropped.extended_lifetime = hit.extended_drops.contains(item);
+                world.dropped_items.insert(drop_id, dropped);
+                world.pending_item_spawns.push(drop_id);
+            }
+        }
     }
     if matches!(world.game_rules.get("minecraft:mob_griefing"),
         Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { return; }
@@ -1002,13 +1032,15 @@ fn explode_with_random(
 
 // Approximate native bounding-box sampling with block occupancy. Collision
 // shapes and native explosion knockback still require a full implementation.
-fn player_blast_exposure(world: &BlockWorld, center: (f64, f64, f64), pos: (f64, f64, f64)) -> f64 {
+fn blast_exposure(world: &BlockWorld, center: (f64, f64, f64), bounds: crate::core::Aabb) -> f64 {
     let mut visible = 0;
     let mut count = 0;
-    for x in [-0.3, 0.0, 0.3] {
-        for y in [0.0, 0.45, 0.9, 1.35, 1.8] {
-            for z in [-0.3, 0.0, 0.3] {
-                let start = (pos.0 + x, pos.1 + y, pos.2 + z);
+    for x in [0.0, 0.5, 1.0] {
+        for y in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            for z in [0.0, 0.5, 1.0] {
+                let start = (bounds.min_x + (bounds.max_x - bounds.min_x) * x,
+                    bounds.min_y + (bounds.max_y - bounds.min_y) * y,
+                    bounds.min_z + (bounds.max_z - bounds.min_z) * z);
                 let steps = (d_at(start, center) * 10.0).ceil().max(1.0) as usize;
                 let blocked = (0..steps).any(|step| {
                     let t = step as f64 / steps as f64;
@@ -1423,7 +1455,34 @@ mod tests {
         assert!(w.vitals[&1].health < 20.0);
         assert_eq!(w.vitals[&2].health, 20.0);
         assert!(w.pending_damage.iter().any(|event| event.victim == 1
-            && event.source.type_name == "explosion"));
+            && event.source.type_name == "player_explosion"
+            && event.source.cause_entity == Some(2003)));
+    }
+
+    #[test]
+    fn world_ai_explosion_kills_nearby_mob_and_queues_its_death_and_drops_once() {
+        let mut w = flat_world();
+        w.register_broadcast_listener(1);
+        w.apply_game_rule("mob_griefing", Some("false")).unwrap();
+        add_mob(&mut w, 2003, "creeper", 9.0, 62.0, 8.0);
+        add_mob(&mut w, 2004, "cow", 10.0, 62.0, 8.0);
+        add_mob(&mut w, 2005, "cow", 16.0, 62.0, 8.0);
+        let mut brain = MobBrain::new((9.0, 62.0, 8.0));
+        brain.fuse = CREEPER_MAX_SWELL - 1;
+        w.mob_ai.brains.insert(2003, brain);
+        let outcome = w.tick_ai();
+        assert_eq!(outcome.explosions.len(), 1);
+        assert!(w.is_mob_dying(2004));
+        assert!(!w.mob_vitals.contains_key(&2005), "out of range mob is not hurt");
+        assert!(!w.is_mob_dying(2003), "source is excluded from its own explosion");
+        assert_eq!(w.broadcast_log.iter().filter(|event|
+            event.packet_id == crate::game_packets_data::CB_ENTITY_EVENT
+            && event.payload == crate::death::encode_entity_event(2004, crate::death::ENTITY_EVENT_DEATH)).count(), 1);
+        assert!(w.broadcast_log.iter().any(|event| event.packet_id == crate::game_packets_data::CB_DAMAGE_EVENT));
+        assert!(!w.pending_item_spawns.is_empty(), "cow loot enters the normal item spawn path");
+        let count = w.pending_item_spawns.len();
+        w.tick_ai();
+        assert_eq!(w.pending_item_spawns.len(), count, "death cannot drop twice");
     }
 
     #[test]
@@ -1450,11 +1509,11 @@ mod tests {
         let mut w = flat_world();
         let center = (7.0, 63.0, 8.0);
         let player = (11.0, 62.0, 8.0);
-        assert_eq!(player_blast_exposure(&w, center, player), 1.0);
+        assert_eq!(blast_exposure(&w, center, crate::block_interaction::player_aabb(player)), 1.0);
         for y in 61..=65 { for z in 6..=10 {
             w.set_block_raw((9, y, z), crate::worldgen::STONE);
         } }
-        assert_eq!(player_blast_exposure(&w, center, player), 0.0);
+        assert_eq!(blast_exposure(&w, center, crate::block_interaction::player_aabb(player)), 0.0);
         w.set_player_pos(1, player);
         explode(&mut w, center, 3.0, &mut AiOutcome::default());
         assert_eq!(w.vitals[&1].health, 19.0);
@@ -1471,14 +1530,14 @@ mod tests {
         for y in 58..=70 { for z in 2..=14 { w.set_block_raw((9, y, z), bedrock); } }
         w.set_block_raw((10, 64, 8), dirt);
         w.set_block_raw((8, 64, 9), dirt);
-        explode_with_random(&mut w, (8.5, 64.5, 8.5), 3.0,
+        explode_with_random(&mut w, (8.5, 64.5, 8.5), 3.0, None,
             &mut AiOutcome::default(), || 0.5);
         assert_eq!(w.block((10, 64, 8)), Some(dirt), "bedrock shields the far side");
         assert_eq!(w.block((8, 64, 9)), Some(AIR), "exposed dirt is destroyed");
 
         let water = crate::worldgen::WATER;
         for y in 58..=70 { for z in 2..=14 { w.set_block_raw((9, y, z), water); } }
-        explode_with_random(&mut w, (8.5, 64.5, 8.5), 3.0,
+        explode_with_random(&mut w, (8.5, 64.5, 8.5), 3.0, None,
             &mut AiOutcome::default(), || 0.5);
         assert_eq!(w.block((10, 64, 8)), Some(dirt), "water also absorbs ray energy");
         assert_eq!(w.block((9, 64, 8)), Some(water));
