@@ -15691,6 +15691,46 @@ mod tests {
     }
 
     #[test]
+    fn end_city_treasure_generates_level_enchanted_gear_and_cold_reloads() {
+        let table = "minecraft:chests/end_city_treasure";
+        let json = crate::loot_tables::builtin_chest_table(table).unwrap();
+        let registry = std::sync::Arc::new(crate::inventory::native_component_context());
+        let context = crate::loot_tables::LootContext { registry_context: Some(registry.clone()), ..Default::default() };
+        let seed = (1..=300).find(|&seed| {
+            let mut rng = crate::loot_tables::SeededChestRandom(crate::core::LegacyRandom::new(seed));
+            let result = crate::loot_tables::evaluate_chest_with_random_status(json, &context, &mut rng);
+            result.complete && result.drops.iter().zip(&result.component_patches).any(|((name, count), patch)| {
+                let Some(id) = crate::items::item_registry().id_of(name) else { return false };
+                let stack = crate::inventory::Stack::with_patch(id as u32, *count, patch.clone());
+                matches!(stack.effective_value(component_core::component_ids::ENCHANTMENTS),
+                    Some(component_core::Value::Enchantments(levels)) if !levels.is_empty())
+            })
+        }).expect("actual End city treasure table must produce enchanted gear");
+        let root = std::env::temp_dir().join(format!("re_minecraft_end_treasure_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let pos = (8, 100, 8);
+        let mut world = BlockWorld::with_storage_context(42, &root, registry.clone());
+        world.set_block(pos, crate::worldgen::block_id("chest").unwrap());
+        let entity = world.chunks.get_mut(&(0, 0)).unwrap().block_entities.iter_mut()
+            .find(|entity| (entity.x, entity.y, entity.z) == pos).unwrap();
+        entity.data.put_string("LootTable", table);
+        entity.data.put_long("LootTableSeed", seed);
+        world.materialize_container_loot(pos).unwrap();
+        let expected = world.block_entities.slots_of(pos).unwrap();
+        assert!(expected.iter().any(|item| matches!(item.effective_value(component_core::component_ids::ENCHANTMENTS),
+            Some(component_core::Value::Enchantments(levels)) if !levels.is_empty())));
+        world.save_world().unwrap(); drop(world);
+        let mut cold = BlockWorld::with_storage_context(42, &root, registry);
+        cold.get_or_generate(0, 0);
+        assert_eq!(cold.block_entities.slots_of(pos).unwrap(), expected);
+        drop(cold);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
     fn pinned_chest_preserves_random_enchanted_book_after_reload() {
         let registry = std::sync::Arc::new(crate::inventory::native_component_context());
         let context = crate::loot_tables::LootContext { registry_context: Some(registry.clone()), ..Default::default() };

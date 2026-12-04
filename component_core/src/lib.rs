@@ -314,6 +314,7 @@ impl<'a> Cursor<'a> {
                 }
                 MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => { let n = self.varint()?;
                     if n > i32::MAX as u32 { return Err(Error::Invalid); } Value::Int(n as i32) },
+                ENCHANTABLE => { let n = self.varint()?; if n == 0 || n > i32::MAX as u32 { return Err(Error::Invalid); } Value::Int(n as i32) },
                 UNBREAKABLE | INTANGIBLE_PROJECTILE => Value::Unit,
                 FOOD => {
                     let nutrition = self.varint()? as i32;
@@ -582,6 +583,27 @@ pub fn write_stack(out: &mut Vec<u8>, stack: &WireStack) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn enchantable_native_codec_hash_and_prototypes() {
+        use crate::component_ids::ENCHANTABLE;
+        let context = crate::registry_context::RegistryContext::default();
+        let wire = [1, 0, ENCHANTABLE as u8, 10];
+        let patch = Cursor::new(&wire, 0).patch().unwrap();
+        assert_eq!(patch.added_value(ENCHANTABLE), Some(&Value::Int(10)));
+        let mut encoded = Vec::new(); write_patch(&mut encoded, &patch);
+        assert_eq!(encoded, wire);
+        let tag = crate::persistent::encode_patch(&patch, &context).unwrap();
+        let decoded = crate::persistent::decode_patch(&tag, &context).unwrap();
+        assert_eq!(decoded, patch);
+        assert_eq!(crate::value_hash::hash(ENCHANTABLE, &Value::Int(10), &context).unwrap(), 0xdeed7aaa);
+        assert!(Cursor::new(&[1, 0, ENCHANTABLE as u8, 0], 0).patch().is_err());
+        assert!(crate::value_hash::hash(ENCHANTABLE, &Value::Int(0), &context).is_err());
+        let id = crate::prototypes::ITEM_KEYS.iter().position(|name| *name == "minecraft:diamond_pickaxe").unwrap();
+        assert_eq!(crate::prototypes::item(id as u32).unwrap().added_value(ENCHANTABLE), Some(&Value::Int(10)));
+        let id = crate::prototypes::ITEM_KEYS.iter().position(|name| *name == "minecraft:stone").unwrap();
+        assert!(crate::prototypes::item(id as u32).unwrap().added_value(ENCHANTABLE).is_none());
+    }
+
     #[test]
     fn trim_component_uses_the_two_dynamic_holder_varints() {
         // DataComponentPatch: added=1, removed=0, component=58, then the two

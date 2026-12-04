@@ -546,6 +546,7 @@ struct TypedFunction {
     #[serde(default)] count: Option<NumProvider>,
     #[serde(default)] damage: Option<JsonValue>,
     #[serde(default)] options: Option<JsonValue>,
+    #[serde(default)] levels: Option<NumProvider>,
     #[serde(default)] only_compatible: Option<bool>,
     #[serde(default)] include_additional_cost_component: Option<bool>,
     #[serde(default)] id: Option<String>,
@@ -629,7 +630,7 @@ struct LootEnchantmentData {
     enchantments: std::collections::BTreeMap<String, LootEnchantment>,
 }
 #[derive(Deserialize)]
-struct LootEnchantment { max_level: u8, items: Vec<String> }
+struct LootEnchantment { max_level: u8, items: Vec<String>, primary_items: Vec<String>, exclusive: Vec<String> }
 static LOOT_ENCHANTMENTS: std::sync::LazyLock<LootEnchantmentData> = std::sync::LazyLock::new(|| {
     serde_json::from_str(include_str!("../data/enchantment_loot_26_3.json"))
         .expect("valid pinned enchantment loot data")
@@ -649,7 +650,7 @@ impl Function {
             Self::apply_all(functions, std::slice::from_mut(item), ctx, rng, state);
             return;
         }
-        let Function::Typed(TypedFunction { kind, condition, functions, source, include, exclude, block, properties, damage, add, id, options, only_compatible, include_additional_cost_component, extra, .. }) = self else {
+        let Function::Typed(TypedFunction { kind, condition, functions, source, include, exclude, block, properties, damage, add, id, options, levels, only_compatible, include_additional_cost_component, extra, .. }) = self else {
             unreachable!()
         };
         if !extra.is_empty() {
@@ -661,6 +662,81 @@ impl Function {
             if !supported || !matched { return; }
         }
         match kind.rsplit(':').next().unwrap_or(kind) {
+            "enchant_with_levels" => {
+                if include_additional_cost_component.unwrap_or(false) { state.unsupported(); return; }
+                let Some(registry) = ctx.registry_context.as_ref() else { state.unsupported(); return };
+                let data = &*LOOT_ENCHANTMENTS;
+                let parse_name = |value: &str| -> Option<String> {
+                    let name = value.strip_prefix("minecraft:").unwrap_or(value);
+                    if name.contains(':') || name.starts_with('#') || !data.enchantments.contains_key(name) { None }
+                    else { Some(name.to_string()) }
+                };
+                let names: Option<Vec<String>> = match options {
+                    None => registry.entries("minecraft:enchantment").map(|entries| entries.iter().map(|e| e.name.strip_prefix("minecraft:").unwrap_or(&e.name).to_string()).collect()),
+                    Some(JsonValue::String(tag)) if tag == "#minecraft:on_random_loot" => Some(data.random_loot.clone()),
+                    Some(JsonValue::String(name)) => parse_name(name).map(|name| vec![name]),
+                    Some(JsonValue::Array(values)) => values.iter().map(|value| value.as_str().and_then(parse_name)).collect(),
+                    _ => None,
+                };
+                let Some(names) = names else { state.unsupported(); return };
+                let Some(mut power) = levels.as_ref().and_then(|level| level.get(rng, state)) else { state.unsupported(); return };
+                let Some(item_id) = crate::items::item_registry().id_of(&item.name) else { state.unsupported(); return };
+                let stack = crate::inventory::Stack::with_patch(item_id as u32, item.count.max(0) as u32, item.components.clone());
+                let enchantability = match stack.effective_value(component_core::component_ids::ENCHANTABLE) {
+                    Some(component_core::Value::Int(value)) if *value > 0 => Some(*value),
+                    None => None,
+                    _ => { state.unsupported(); return }
+                };
+                let mut chosen = Vec::new();
+                if let Some(value) = enchantability {
+                    let bound = value / 4 + 1;
+                    power = power.saturating_add(1).saturating_add(rng.next_int_bounded(bound)).saturating_add(rng.next_int_bounded(bound));
+                    let perturbation = (rng.next_float() + rng.next_float() - 1.0) * 0.15;
+                    power = ((power as f32 + power as f32 * perturbation + 0.5).floor() as i32).max(1);
+                    let mut candidates = Vec::new();
+                    for name in names {
+                        let Some(info) = data.enchantments.get(&name) else { state.unsupported(); return };
+                        let Some(static_id) = crate::enchantments::ENCHANTMENTS.id_of(&name) else { state.unsupported(); return };
+                        let Some(enchantment) = crate::enchantments::ENCHANTMENTS.by_id(static_id) else { state.unsupported(); return };
+                        let Some(id) = registry.id_by_registry("minecraft:enchantment", &format!("minecraft:{name}")) else { state.unsupported(); return };
+                        if item.name != "book" && !info.primary_items.iter().any(|v| v == &item.name) { continue; }
+                        if let Some(level) = (1..=enchantment.max_level).rev().find(|&level|
+                            power >= enchantment.min_cost.value_at_level(level) as i32 && power <= enchantment.max_cost.value_at_level(level) as i32) {
+                            candidates.push((name, id, level, enchantment.weight as i32));
+                        }
+                    }
+                    if !candidates.is_empty() {
+                        loop {
+                            let total: i32 = candidates.iter().map(|entry| entry.3).sum();
+                            if total <= 0 { state.unsupported(); return; }
+                            let mut pick = rng.next_int_bounded(total);
+                            let mut index = 0;
+                            while pick >= candidates[index].3 { pick -= candidates[index].3; index += 1; }
+                            let selected = candidates[index].clone();
+                            chosen.push((selected.1, selected.2 as u32));
+                            if rng.next_int_bounded(50) > power { break; }
+                            let selected_info = &data.enchantments[&selected.0];
+                            candidates.retain(|candidate| candidate.0 != selected.0
+                                && !selected_info.exclusive.contains(&candidate.0)
+                                && !data.enchantments[&candidate.0].exclusive.contains(&selected.0));
+                            if candidates.is_empty() { break; }
+                            power /= 2;
+                        }
+                    }
+                }
+                if item.name == "book" { item.name = "enchanted_book".to_string(); item.count = 1; item.components = Default::default(); }
+                if chosen.is_empty() { return; }
+                let component = if item.name == "enchanted_book" { component_core::component_ids::STORED_ENCHANTMENTS } else { component_core::component_ids::ENCHANTMENTS };
+                let Some(id) = crate::items::item_registry().id_of(&item.name) else { state.unsupported(); return };
+                let stack = crate::inventory::Stack::with_patch(id as u32, item.count.max(0) as u32, item.components.clone());
+                let mut result = match stack.effective_value(component) {
+                    Some(component_core::Value::Enchantments(levels)) => levels.clone(),
+                    None => return,
+                    _ => { state.unsupported(); return }
+                };
+                result.extend(chosen);
+                item.components.set(component, component_core::Value::Enchantments(result));
+            }
             "enchant_randomly" => {
                 // The optional additional-cost context is not implemented by this consumer.
                 if include_additional_cost_component.unwrap_or(false) { state.unsupported(); return; }
@@ -1173,6 +1249,26 @@ mod tests {
 
     fn item(name: &str) -> String {
         format!(r#"{{"type":"minecraft:item","name":"minecraft:{name}"}}"#)
+    }
+
+    #[test]
+    fn enchant_with_levels_matches_native_book_sharpness_seed_vectors() {
+        let function: Function = serde_json::from_str(r#"{"type":"minecraft:enchant_with_levels","levels":30,"options":"minecraft:sharpness"}"#).unwrap();
+        let registry = std::sync::Arc::new(crate::inventory::native_component_context());
+        let sharp = registry.id_by_registry("minecraft:enchantment", "minecraft:sharpness").unwrap();
+        let ctx = LootContext { registry_context: Some(registry), ..Default::default() };
+        for (seed, level) in [(1,3),(2,3),(3,3),(4,4),(5,3)] {
+            let mut item = RawItem { name: "book".into(), count: 1, components: Default::default() };
+            let mut rng = SeededChestRandom(crate::core::LegacyRandom::new(seed));
+            let mut state = EvalState::new();
+            function.apply_to(&mut item, &ctx, &mut rng, &mut state);
+            assert!(state.complete);
+            assert_eq!(item.name, "enchanted_book");
+            let id = crate::items::item_registry().id_of(&item.name).unwrap() as u32;
+            let stack = crate::inventory::Stack::with_patch(id, 1, item.components);
+            let Some(component_core::Value::Enchantments(result)) = stack.effective_value(component_core::component_ids::STORED_ENCHANTMENTS) else { panic!("missing enchantments") };
+            assert_eq!(result.get(&sharp), Some(&level), "seed {seed}");
+        }
     }
 
     #[test]

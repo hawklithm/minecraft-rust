@@ -66,6 +66,7 @@ fn modeled(id: u32) -> bool {
         CUSTOM_DATA
             | MAX_STACK_SIZE
             | MAX_DAMAGE
+            | ENCHANTABLE
             | DAMAGE
             | UNBREAKABLE
         | INTANGIBLE_PROJECTILE
@@ -405,6 +406,7 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames, depth: usi
         value_hash::hash_at(id, value, context, depth)?;
     }
     Ok(match value {
+        Value::Int(n) if id == ENCHANTABLE => { let mut map = object(); put(&mut map, "value", Tag::Int(*n)); Tag::Compound(map) },
         Value::Int(n) => Tag::Int(*n),
         Value::Float(bits) => {
             let raw_bits = bits.to_bits();
@@ -497,6 +499,7 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames, depth: usi
 fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds, depth: usize) -> Result<Value, Error> {
     let value = match id {
         MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => Value::Int(number(tag)?),
+        ENCHANTABLE => Value::Int(number(fields(tag)?.get(&key("value")).ok_or(Error::Invalid)?)?),
         UNBREAKABLE | INTANGIBLE_PROJECTILE => {
             fields(tag)?;
             Value::Unit

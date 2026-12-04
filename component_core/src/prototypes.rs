@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 use crate::{Cursor, Patch, Value};
 mod data { include!("item_prototypes_data.rs"); }
+mod enchantability { include!("enchantability_26_3.rs"); }
 pub use data::ITEM_KEYS;
 static PROTOTYPES: OnceLock<Vec<Patch>> = OnceLock::new();
 
@@ -42,6 +43,11 @@ pub fn item(item: u32) -> Option<&'static Patch> {
             }));
             patches[id].set(ATTACK_RANGE, crate::Value::AttackRange(AttackRange::spear_default()));
             patches[id].set(MINIMUM_ATTACK_CHARGE, Value::Float(crate::FloatBits::from_bits(1.0f32.to_bits())));
+        }
+        for &(name, value) in enchantability::ITEM_ENCHANTABILITY {
+            let id = data::ITEM_KEYS.iter().position(|key| *key == name)
+                .expect("pinned enchantable item must exist");
+            patches[id].set(crate::component_ids::ENCHANTABLE, Value::Int(value));
         }
         patches
     });
