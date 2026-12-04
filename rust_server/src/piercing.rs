@@ -1,0 +1,113 @@
+//! Server-side piercing ray selection for the currently modeled living entities.
+use crate::block_interaction::{BlockWorld, PLAYER_EYE_HEIGHT};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target { Player(u64), Mob(u32) }
+
+fn entry(start: [f64; 3], end: [f64; 3], min: [f64; 3], max: [f64; 3]) -> Option<f64> {
+    let mut near: f64 = 0.0;
+    let mut far: f64 = 1.0;
+    for axis in 0..3 {
+        let d = end[axis] - start[axis];
+        if d.abs() < 1e-12 {
+            if start[axis] < min[axis] || start[axis] > max[axis] { return None; }
+        } else {
+            let a = (min[axis] - start[axis]) / d;
+            let b = (max[axis] - start[axis]) / d;
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+            if near > far { return None; }
+        }
+    }
+    (far >= 0.0 && near <= 1.0).then_some(near.clamp(0.0, 1.0))
+}
+
+fn interpolate(start: [f64; 3], end: [f64; 3], t: f64) -> [f64; 3] {
+    std::array::from_fn(|i| start[i] + (end[i] - start[i]) * t)
+}
+
+/// Clip against state-derived collision boxes. Unloaded/unknown collision cells
+/// intersected by the ray conservatively stop it; no chunk is generated here.
+fn block_clip(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> Option<f64> {
+    let table = match component_core::voxel::table() { Ok(table) => table, Err(_) => return Some(0.0) };
+    let max_off = table.max_offset();
+    let min_off = table.min_offset();
+    let low: [i32; 3] = std::array::from_fn(|i| (start[i].min(end[i]) - max_off[i] - 1e-7).floor() as i32);
+    let high: [i32; 3] = std::array::from_fn(|i| (start[i].max(end[i]) - min_off[i] + 1e-7).floor() as i32);
+    let mut first: Option<f64> = None;
+    for x in low[0]..=high[0] { for y in low[1]..=high[1] { for z in low[2]..=high[2] {
+        let origin = [x as f64, y as f64, z as f64];
+        let Some(_) = world.block((x, y, z)) else {
+            if let Some(t) = entry(start, end, origin, origin.map(|v| v + 1.0)) {
+                first = Some(first.map_or(t, |old| old.min(t)));
+            }
+            continue;
+        };
+        let state = world.state_at((x, y, z));
+        let Some(shape) = table.shape_at(state, [x, y, z]) else {
+            if let Some(t) = entry(start, end, origin, origin.map(|v| v + 1.0)) {
+                first = Some(first.map_or(t, |old| old.min(t)));
+            }
+            continue;
+        };
+        for bounds in shape.boxes() {
+            let offset = shape.offset();
+            let min = std::array::from_fn(|i| origin[i] + offset[i] + bounds.min[i]);
+            let max = std::array::from_fn(|i| origin[i] + offset[i] + bounds.max[i]);
+            if let Some(t) = entry(start, end, min, max) {
+                first = Some(first.map_or(t, |old| old.min(t)));
+            }
+        }
+    } } }
+    first
+}
+
+/// `ProjectileUtil.getHitEntitiesAlong`: attack starts at the minimum range,
+/// clips to the first block, and can hit multiple living entities on the ray.
+/// Movement reach, world-border clipping, dynamic shapes and nonliving entity
+/// interactions are not yet fully represented by the server's world model.
+pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
+    let Some(&(x, y, z)) = world.players.get(&attacker) else { return Vec::new() };
+    let (yaw, pitch) = world.player_rot.get(&attacker).copied().unwrap_or((0.0, 0.0));
+    if !yaw.is_finite() || !pitch.is_finite() { return Vec::new(); }
+    let yaw = f64::from(yaw).to_radians();
+    let pitch = f64::from(pitch).to_radians();
+    let look = [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()];
+    let eye = [x, y + PLAYER_EYE_HEIGHT, z];
+    let creative = world.player_vitals(attacker).is_some_and(|v| v.game_mode == crate::vitals::GameMode::Creative);
+    let range = world.main_hand_attack_range(attacker, creative);
+    let (min, max) = (range.effective_min_range(creative), range.effective_max_range(creative));
+    if !min.is_finite() || !max.is_finite() || min < 0.0 || max < min || max > 64.0 { return Vec::new(); }
+    let from = std::array::from_fn(|i| eye[i] + look[i] * min);
+    let end = std::array::from_fn(|i| eye[i] + look[i] * max);
+    let block_t = block_clip(world, eye, end).unwrap_or(1.0);
+    if max * block_t < min { return Vec::new(); }
+    let to = interpolate(eye, end, block_t);
+    let mut targets = Vec::new();
+    let mut add = |target, bounds: crate::core::Aabb| {
+        let min = [bounds.min_x, bounds.min_y, bounds.min_z];
+        let max = [bounds.max_x, bounds.max_y, bounds.max_z];
+        let exact = entry(from, to, min, max);
+        let margin = range.hitbox_margin.max(0.0);
+        let hit = exact.or_else(|| {
+            let inflated_min = min.map(|v| v - margin);
+            let inflated_max = max.map(|v| v + margin);
+            let t = entry(from, to, inflated_min, inflated_max)?;
+            let outside = interpolate(from, to, t);
+            let center = std::array::from_fn(|i| (min[i] + max[i]) * 0.5);
+            let surface = entry(outside, center, min, max)?;
+            (block_clip(world, outside, center).unwrap_or(1.0) >= surface).then_some(t)
+        });
+        if let Some(t) = hit { targets.push((t, target)); }
+    };
+    for (&key, &id) in &world.player_entity_ids {
+        if key == attacker || !world.arrow_can_hit_player(Some(attacker), key) { continue; }
+        if world.player_vitals(key).is_some_and(|v| v.is_dead() || v.game_mode == crate::vitals::GameMode::Spectator) { continue; }
+        if let Some((_, bounds, _)) = world.attack_target_facts(attacker, id) { add(Target::Player(key), bounds); }
+    }
+    for (&id, mob) in &world.mobs {
+        if !world.is_mob_dying(id) { add(Target::Mob(id), crate::block_interaction::mob_aabb(mob.pos(), mob.entity_type)); }
+    }
+    targets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    targets.into_iter().map(|(_, target)| target).collect()
+}

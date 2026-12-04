@@ -247,15 +247,24 @@ fn attack_other_player(
     };
     let outcome = world.hurt_player(victim, amount, &source)?;
     finish_melee_hit(world, attacker, outcome.health_lost);
+    publish_player_melee_hit(world, victim, victim_entity, victim_pos, &source, &outcome);
+    Some(outcome)
+}
+
+fn publish_player_melee_hit(
+    world: &mut crate::block_interaction::BlockWorld, victim: u64, victim_entity: u32,
+    victim_pos: (f64, f64, f64), source: &crate::damage::DamageSource,
+    outcome: &crate::damage::DamageOutcome,
+) {
     // Queue combat visuals to all tracking players, while the shared death
     // queue still owns death messages and drop materialization exactly once.
     if let Some(event) = world.pending_damage.iter_mut().rev().find(|event|
-        event.victim == victim && event.source == source && !event.combat_packets_broadcast)
+        event.victim == victim && event.source == *source && !event.combat_packets_broadcast)
     {
         event.combat_packets_broadcast = true;
     }
     if outcome.took_full_damage {
-        let payload = crate::damage::encode_damage_event(victim_entity as i32, &source, Some(position));
+        let payload = crate::damage::encode_damage_event(victim_entity as i32, source, source.position);
         world.broadcast_entity(CB_DAMAGE_EVENT, payload, victim_pos, 160.0);
         let payload = crate::damage::encode_hurt_animation(victim_entity as i32, outcome.hurt_yaw);
         world.broadcast_entity(CB_HURT_ANIMATION, payload, victim_pos, 160.0);
@@ -270,7 +279,6 @@ fn attack_other_player(
         let payload = crate::death::encode_entity_event(victim_entity as i32, crate::death::ENTITY_EVENT_DEATH);
         world.broadcast_entity(CB_ENTITY_EVENT, payload, victim_pos, 160.0);
     }
-    Some(outcome)
 }
 
 /// Common Player.attack effects after a living target accepts a hit.
@@ -298,6 +306,79 @@ fn wear_melee_weapon(world: &mut crate::block_interaction::BlockWorld, attacker:
         }
     }
     queue_player_hands_equipment_update(world, attacker);
+}
+
+/// Serverbound STAB: use the held component and the world ray, never a
+/// client-supplied entity id. Remaining special-entity effects are documented
+/// separately from this living-entity attack path.
+fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64) {
+    if world.player_vitals(attacker).is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator)
+        || world.player_cannot_attack_with_item(attacker) { return; }
+    let Some(stack) = world.inventories.get(&attacker).map(|inventory| inventory.held()) else { return };
+    if !matches!(stack.effective_value(component_core::component_ids::PIERCING_WEAPON),
+        Some(component_core::Value::PiercingWeapon(_))) { return; }
+    let (Some(&entity_id), Some(&position)) = (world.player_entity_ids.get(&attacker), world.players.get(&attacker)) else { return };
+    let targets = crate::piercing::living_targets(world, attacker);
+    let base = world.player_attack_damage(attacker);
+    let strength = world.attack_strength_scale(attacker);
+    let using_item = world.use_item_remaining.contains_key(&attacker)
+        && world.use_item_snapshot.get(&attacker).is_some_and(|snapshot| snapshot.hand == 0);
+    let held_name = stack.item.and_then(|id| crate::items::item_registry().name_of(id as usize));
+    let damage_type = if held_name.is_some_and(|name| name.ends_with("_spear")) { "spear" } else { "player_attack" };
+    let source = crate::damage::DamageSource {
+        position: Some(position), cause_entity: Some(entity_id as i32),
+        direct_entity: Some(entity_id as i32), cause_kind: crate::damage::DamageEntityKind::Player,
+        ..crate::damage::DamageSource::of_type(damage_type)
+    };
+    for target in targets {
+        let (sharp, smite, bane) = world.inventories.get(&attacker)
+            .map(|inventory| crate::enchantments::damage_enchantment_levels(&inventory.held())).unwrap_or((0, 0, 0));
+        let target_path = match target {
+            crate::piercing::Target::Mob(id) => world.mobs.get(&id)
+                .and_then(|mob| crate::entity_types::ENTITY_TYPES.by_id(mob.entity_type as usize))
+                .map(|entity| entity.path),
+            crate::piercing::Target::Player(_) => None,
+        };
+        let bonus = crate::enchantments::damage_bonus(sharp, smite, bane,
+            crate::enchantments::target_is_smite_sensitive(target_path),
+            crate::enchantments::target_is_arthropod(target_path));
+        let amount = if using_item { base + bonus } else { crate::damage::total_attack_damage(base, bonus, strength, false) };
+        match target {
+            crate::piercing::Target::Player(key) => {
+                let Some(&id) = world.player_entity_ids.get(&key) else { continue };
+                let Some(&pos) = world.players.get(&key) else { continue };
+                if let Some(outcome) = world.hurt_player(key, amount, &source) {
+                    finish_melee_hit(world, attacker, outcome.health_lost);
+                    publish_player_melee_hit(world, key, id, pos, &source, &outcome);
+                }
+            }
+            crate::piercing::Target::Mob(id) => {
+                if let Some(hit) = world.hurt_mob(id, amount, &source) {
+                    finish_melee_hit(world, attacker, hit.outcome.health_lost);
+                    world.broadcast_entity(CB_DAMAGE_EVENT, crate::damage::encode_damage_event(id as i32, &source, source.position), hit.pos, 160.0);
+                    if hit.outcome.took_full_damage {
+                        world.broadcast_entity(CB_HURT_ANIMATION, crate::damage::encode_hurt_animation(id as i32, hit.outcome.hurt_yaw), hit.pos, 160.0);
+                        if let Some(velocity) = hit.outcome.knockback {
+                            world.broadcast_entity(CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(id as i32, velocity), hit.pos, 160.0);
+                        }
+                    }
+                    for (index, (item, count)) in hit.drops.iter().enumerate() {
+                        let drop_id = world.take_entity_id();
+                        let offset = 0.25 * (index as f64 % 4.0) - 0.375;
+                        let pos = (hit.pos.0 + offset, hit.pos.1 + 0.25, hit.pos.2 - offset);
+                        let mut dropped = crate::inventory::DroppedItem::new(drop_id, pos, *item, *count);
+                        dropped.extended_lifetime = hit.extended_drops.contains(item);
+                        world.dropped_items.insert(drop_id, dropped);
+                        let range = entity_range(crate::block_interaction::item_entity_type_id());
+                        world.broadcast_entity(CB_ADD_ENTITY, crate::block_interaction::encode_item_entity_add(drop_id, pos.0, pos.1, pos.2), pos, range);
+                        world.broadcast_entity(CB_SET_ENTITY_DATA, crate::block_interaction::encode_item_entity_data(drop_id, *item, *count), pos, range);
+                    }
+                }
+            }
+        }
+    }
+    world.reset_attack_ticks(attacker);
+    world.broadcast_entity(CB_ANIMATE, crate::block_interaction::encode_animate(entity_id, 0), position, 160.0);
 }
 
 /// The outcome of the pinned `ServerGamePacketListenerImpl#handleAttack`
@@ -5399,6 +5480,64 @@ mod piercing_sb_attack_gate_tests {
     }
 
     #[test]
+    fn stab_action_hits_multiple_living_targets_and_respects_wall_and_charge() {
+        let mut world = BlockWorld::new(9);
+        world.get_or_generate(0, 0);
+        for x in 5..=10 { for y in 99..=103 { for z in 6..=15 {
+            world.set_block((x, y, z), crate::worldgen::AIR);
+        } } }
+        let (attacker, victim) = (21, 22);
+        for (key, z) in [(attacker, 8.0), (victim, 11.0)] {
+            world.set_player_pos(key, (8.0, 100.0, z));
+            world.join_vitals(key);
+            world.join_inventory(key);
+            world.join_player_entity(key);
+            world.register_broadcast_listener(key);
+            world.set_player_tracked_chunks(key, &[(0, 0)].into_iter().collect());
+        }
+        world.set_player_rot(attacker, 0.0, 0.0);
+        let spear = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+        world.inventories.get_mut(&attacker).unwrap().set_slot(0, Stack::of(spear, 1));
+        let id = 600;
+        let kind = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap();
+        let category = crate::entity_types::ENTITY_TYPES.by_id(kind).unwrap().category;
+        world.mobs.insert(id, crate::mob_spawn::Mob { id, entity_type: kind as u32, category,
+            x: 8.0, y: 100.0, z: 12.0, age: 0 });
+        let mut interaction = crate::block_interaction::PlayerInteraction::new();
+        interaction.player_key = Some(attacker);
+        let mut packet = vec![8];
+        packet.extend_from_slice(&0u64.to_be_bytes());
+        packet.extend_from_slice(&[0, 0]);
+        assert!(super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, false, &packet).is_none());
+        assert_eq!(world.player_vitals(victim).unwrap().health, 20.0);
+        super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, true, &packet).unwrap();
+        assert!(world.player_vitals(victim).unwrap().health < 20.0, "first player hit");
+        assert!(world.mob_vitals[&id].health < crate::mob_spawn::max_health("zombie"), "second mob hit through player");
+        assert_eq!(world.inventories[&attacker].held().damage(), 2, "each living hit wears the spear");
+        let victim_health = world.player_vitals(victim).unwrap().health;
+        let mob_health = world.mob_vitals[&id].health;
+        super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, true, &packet).unwrap();
+        assert_eq!(world.player_vitals(victim).unwrap().health, victim_health, "uncharged second stab is rejected");
+        assert_eq!(world.mob_vitals[&id].health, mob_health);
+        world.attack_ticks.insert(attacker, 100);
+        world.set_block((8, 101, 10), crate::worldgen::STONE);
+        world.vitals.get_mut(&victim).unwrap().damage_cooldown = 0.0;
+        world.mob_vitals.get_mut(&id).unwrap().damage_cooldown = 0.0;
+        super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, true, &packet).unwrap();
+        assert_eq!(world.player_vitals(victim).unwrap().health, victim_health, "wall blocks the ray");
+        assert_eq!(world.mob_vitals[&id].health, mob_health);
+        world.set_block((8, 101, 10), crate::worldgen::AIR);
+        world.apply_game_rule("pvp", Some("false")).unwrap();
+        world.attack_ticks.insert(attacker, 100);
+        world.mob_vitals.get_mut(&id).unwrap().health = 0.1;
+        super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, true, &packet).unwrap();
+        assert_eq!(world.player_vitals(victim).unwrap().health, victim_health, "PvP rule prevents the player hit");
+        assert!(world.is_mob_dying(id), "a lethal stab enters the shared mob-death lifecycle");
+        assert!(world.broadcast_log.iter().any(|event| event.packet_id == crate::game_packets_data::CB_ENTITY_EVENT
+            && event.payload == crate::death::encode_entity_event(id as i32, crate::death::ENTITY_EVENT_DEATH)));
+    }
+
+    #[test]
     fn spear_charge_and_damage_follow_builtin_material_and_patch() {
         let mut world = BlockWorld::new(9);
         let key = 0x68;
@@ -6945,6 +7084,9 @@ fn dispatch_player_action_payload(
         );
     }
     let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
+    if packet.action == crate::block_interaction::Action::Stab {
+        perform_stab(world, player_key);
+    }
     interaction.creative = mode == crate::vitals::GameMode::Creative;
     let swap_hands = packet.action == crate::block_interaction::Action::SwapItemWithOffhand
         && mode != crate::vitals::GameMode::Spectator;
