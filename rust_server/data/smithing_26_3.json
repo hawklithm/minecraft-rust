@@ -1,0 +1,288 @@
+{
+ "recipes": {
+  "bolt_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:bolt",
+   "template": "minecraft:bolt_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "coast_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:coast",
+   "template": "minecraft:coast_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "dune_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:dune",
+   "template": "minecraft:dune_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "eye_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:eye",
+   "template": "minecraft:eye_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "flow_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:flow",
+   "template": "minecraft:flow_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "host_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:host",
+   "template": "minecraft:host_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "netherite_axe_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_axe",
+   "result": {
+    "id": "minecraft:netherite_axe"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_boots_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_boots",
+   "result": {
+    "id": "minecraft:netherite_boots"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_chestplate_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_chestplate",
+   "result": {
+    "id": "minecraft:netherite_chestplate"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_helmet_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_helmet",
+   "result": {
+    "id": "minecraft:netherite_helmet"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_hoe_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_hoe",
+   "result": {
+    "id": "minecraft:netherite_hoe"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_horse_armor_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_horse_armor",
+   "result": {
+    "id": "minecraft:netherite_horse_armor"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_leggings_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_leggings",
+   "result": {
+    "id": "minecraft:netherite_leggings"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_nautilus_armor_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_nautilus_armor",
+   "result": {
+    "id": "minecraft:netherite_nautilus_armor"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_pickaxe_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_pickaxe",
+   "result": {
+    "id": "minecraft:netherite_pickaxe"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_shovel_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_shovel",
+   "result": {
+    "id": "minecraft:netherite_shovel"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_spear_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_spear",
+   "result": {
+    "id": "minecraft:netherite_spear"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "netherite_sword_smithing": {
+   "addition": "#minecraft:netherite_tool_materials",
+   "base": "minecraft:diamond_sword",
+   "result": {
+    "id": "minecraft:netherite_sword"
+   },
+   "template": "minecraft:netherite_upgrade_smithing_template",
+   "type": "minecraft:smithing_transform"
+  },
+  "raiser_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:raiser",
+   "template": "minecraft:raiser_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "rib_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:rib",
+   "template": "minecraft:rib_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "sentry_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:sentry",
+   "template": "minecraft:sentry_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "shaper_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:shaper",
+   "template": "minecraft:shaper_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "silence_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:silence",
+   "template": "minecraft:silence_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "snout_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:snout",
+   "template": "minecraft:snout_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "spire_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:spire",
+   "template": "minecraft:spire_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "tide_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:tide",
+   "template": "minecraft:tide_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "vex_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:vex",
+   "template": "minecraft:vex_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "ward_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:ward",
+   "template": "minecraft:ward_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "wayfinder_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:wayfinder",
+   "template": "minecraft:wayfinder_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  },
+  "wild_armor_trim_smithing_template_smithing_trim": {
+   "addition": "#minecraft:trim_materials",
+   "base": "#minecraft:trimmable_armor",
+   "pattern": "minecraft:wild",
+   "template": "minecraft:wild_armor_trim_smithing_template",
+   "type": "minecraft:smithing_trim"
+  }
+ },
+ "source_jar_sha256": "A362163EEC5D1612D520772BC16E5B39C09E3B234FDC045F56BF544284EE8AE6",
+ "tags": {
+  "netherite_tool_materials": [
+   "minecraft:netherite_ingot"
+  ],
+  "trim_materials": [
+   "minecraft:amethyst_shard",
+   "minecraft:copper_ingot",
+   "minecraft:diamond",
+   "minecraft:emerald",
+   "minecraft:gold_ingot",
+   "minecraft:iron_ingot",
+   "minecraft:lapis_lazuli",
+   "minecraft:netherite_ingot",
+   "minecraft:quartz",
+   "minecraft:redstone",
+   "minecraft:resin_brick"
+  ],
+  "trimmable_armor": [
+   "minecraft:leather_boots",
+   "minecraft:copper_boots",
+   "minecraft:chainmail_boots",
+   "minecraft:golden_boots",
+   "minecraft:iron_boots",
+   "minecraft:diamond_boots",
+   "minecraft:netherite_boots",
+   "minecraft:leather_leggings",
+   "minecraft:copper_leggings",
+   "minecraft:chainmail_leggings",
+   "minecraft:golden_leggings",
+   "minecraft:iron_leggings",
+   "minecraft:diamond_leggings",
+   "minecraft:netherite_leggings",
+   "minecraft:leather_chestplate",
+   "minecraft:copper_chestplate",
+   "minecraft:chainmail_chestplate",
+   "minecraft:golden_chestplate",
+   "minecraft:iron_chestplate",
+   "minecraft:diamond_chestplate",
+   "minecraft:netherite_chestplate",
+   "minecraft:leather_helmet",
+   "minecraft:copper_helmet",
+   "minecraft:chainmail_helmet",
+   "minecraft:golden_helmet",
+   "minecraft:iron_helmet",
+   "minecraft:diamond_helmet",
+   "minecraft:netherite_helmet",
+   "minecraft:turtle_helmet"
+  ]
+ }
+}

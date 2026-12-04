@@ -52,6 +52,7 @@ mod mob_effects;
 mod mob_effects_data;
 mod enchantments;
 mod enchantments_data;
+mod smithing;
 mod recipes;
 mod recipe_types_data;
 mod tags;

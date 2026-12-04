@@ -89,6 +89,14 @@ pub const GRINDSTONE_SLOTS: usize = 3;
 pub const GRINDSTONE_INPUT_SLOT: i16 = 0;
 pub const GRINDSTONE_ADDITIONAL_SLOT: i16 = 1;
 pub const GRINDSTONE_RESULT_SLOT: i16 = 2;
+/// `MenuType.SMITHING` registry id (`shulker_box` = 20, `smithing` = 21).
+pub const MENU_SMITHING: u32 = 21;
+/// `SmithingMenu`: TEMPLATE(0) + BASE(1) + ADDITION(2) + RESULT(3).
+pub const SMITHING_SLOTS: usize = 4;
+pub const SMITHING_TEMPLATE_SLOT: i16 = 0;
+pub const SMITHING_BASE_SLOT: i16 = 1;
+pub const SMITHING_ADDITION_SLOT: i16 = 2;
+pub const SMITHING_RESULT_SLOT: i16 = 3;
 /// `FurnaceMenu`: INPUT(0) + FUEL(1) + RESULT(2).
 pub const FURNACE_SLOTS: usize = 3;
 /// `AbstractFurnaceMenu` data slots (`ContainerData` indices).
@@ -146,6 +154,8 @@ pub enum MenuKind {
     Enchanting,
     /// `GrindstoneMenu`: two inputs and a derived result.
     Grindstone,
+    /// `SmithingMenu`: template/base/addition and a derived result.
+    Smithing,
 }
 
 impl MenuKind {
@@ -165,6 +175,7 @@ impl MenuKind {
             MenuKind::Stonecutter => STONECUTTER_SLOTS,
             MenuKind::Enchanting => ENCHANTING_SLOTS,
             MenuKind::Grindstone => GRINDSTONE_SLOTS,
+            MenuKind::Smithing => SMITHING_SLOTS,
         }
     }
 
@@ -183,6 +194,7 @@ impl MenuKind {
             MenuKind::Stonecutter => MENU_STONECUTTER,
             MenuKind::Enchanting => MENU_ENCHANTMENT,
             MenuKind::Grindstone => MENU_GRINDSTONE,
+            MenuKind::Smithing => MENU_SMITHING,
         }
     }
 
@@ -201,6 +213,7 @@ impl MenuKind {
             MenuKind::Stonecutter => "Stonecutter",
             MenuKind::Enchanting => "Enchant",
             MenuKind::Grindstone => "Repair & Disenchant",
+            MenuKind::Smithing => "Upgrade Gear",
         }
     }
 
@@ -224,6 +237,7 @@ impl MenuKind {
             MenuKind::Anvil => ContainerKind::Chest,
             MenuKind::Enchanting => ContainerKind::Chest,
             MenuKind::Grindstone => ContainerKind::Chest,
+            MenuKind::Smithing => ContainerKind::Chest,
         }
     }
 
@@ -241,6 +255,7 @@ impl MenuKind {
             "stonecutter" => Some(MenuKind::Stonecutter),
             "enchanting_table" => Some(MenuKind::Enchanting),
             "grindstone" => Some(MenuKind::Grindstone),
+            "smithing_table" => Some(MenuKind::Smithing),
             _ => None,
         }
     }
