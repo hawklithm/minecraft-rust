@@ -366,8 +366,9 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
                     let armor: Vec<_> = (36..=39).map(|slot| world.inventories.get(&key)
                         .map(|inventory| inventory.slot(slot)).unwrap_or_default()).collect();
                     let resistance = f64::from(crate::armor_data::total_armor(&armor).2);
+                    let on_ground = world.player_on_ground.get(&key).copied().unwrap_or(true);
                     let velocity = piercing_knockback(outcome.as_ref().and_then(|hit| hit.knockback)
-                        .unwrap_or((0.0, 0.0, 0.0)), yaw, resistance, true);
+                        .unwrap_or((0.0, 0.0, 0.0)), yaw, resistance, on_ground);
                     if let Some(hit) = outcome.as_mut() {
                         if hit.took_full_damage { hit.knockback = Some(velocity); }
                         else if resistance < 1.0 { world.send_to(key, CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(id as i32, velocity)); }
@@ -3284,6 +3285,7 @@ async fn configuration_stage(
                         _ => (0.0, 0.0, 0.0),
                     };
                     world.player_known_movement.insert(player_key, known_movement);
+                    world.player_on_ground.insert(player_key, on_ground);
                     movement_session.record_known_movement();
                     if let Some(p) = pos {
                         // E77: `ServerPlayer#checkMovementStatistics` —— 冲刺
@@ -5535,6 +5537,35 @@ mod piercing_sb_attack_gate_tests {
         let mut payload = Vec::new();
         crate::protocol::write_varint(&mut payload, id);
         payload
+    }
+
+    #[test]
+    fn airborne_player_stab_uses_reported_ground_state_and_clears_on_respawn() {
+        let mut world = BlockWorld::new(9);
+        world.get_or_generate(0, 0);
+        for x in 5..=10 { for y in 99..=103 { for z in 6..=13 {
+            world.set_block((x, y, z), crate::worldgen::AIR);
+        } } }
+        let (attacker, victim) = (21, 22);
+        for (key, z) in [(attacker, 8.0), (victim, 11.0)] {
+            world.set_player_pos(key, (8.0, 100.0, z));
+            world.join_vitals(key); world.join_inventory(key); world.join_player_entity(key);
+            world.register_broadcast_listener(key);
+        }
+        world.set_player_rot(attacker, 0.0, 0.0);
+        world.player_on_ground.insert(victim, false);
+        let spear = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+        world.inventories.get_mut(&attacker).unwrap().set_slot(0, Stack::of(spear, 1));
+        super::perform_stab(&mut world, attacker);
+        let id = world.player_entity_ids[&victim];
+        let expected = crate::damage::encode_set_entity_motion(id as i32, (0.0, 0.0, 0.6));
+        assert!(world.broadcast_log.iter().any(|event| event.packet_id == crate::game_packets_data::CB_SET_ENTITY_MOTION
+            && event.payload == expected), "airborne target has no artificial upward impulse");
+        assert!(world.respawn_player(victim));
+        assert!(!world.player_on_ground.contains_key(&victim));
+        world.player_on_ground.insert(victim, false);
+        world.leave_player_entity(victim);
+        assert!(!world.player_on_ground.contains_key(&victim));
     }
 
     #[test]

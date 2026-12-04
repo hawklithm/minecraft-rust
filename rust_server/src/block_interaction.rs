@@ -1349,6 +1349,7 @@ pub struct BlockWorld {
     pub attack_ticks: std::collections::BTreeMap<u64, u32>,
     /// Last admitted client movement, reset by an idle client tick end.
     pub player_known_movement: std::collections::BTreeMap<u64, (f64, f64, f64)>,
+    pub(crate) player_on_ground: std::collections::BTreeMap<u64, bool>,
     /// E361: `LivingEntity#useItemRemaining` per player (None = not using).
     pub use_item_remaining: std::collections::BTreeMap<u64, i32>,
     /// E369: `ItemCooldowns` per player: cooldown group -> (end tick, duration).
@@ -1637,6 +1638,7 @@ impl BlockWorld {
             mob_vitals: std::collections::BTreeMap::new(),
             attack_ticks: std::collections::BTreeMap::new(),
             player_known_movement: std::collections::BTreeMap::new(),
+            player_on_ground: std::collections::BTreeMap::new(),
             use_item_remaining: std::collections::BTreeMap::new(),
             item_cooldowns: std::collections::BTreeMap::new(),
             cooldown_ticks: std::collections::BTreeMap::new(),
@@ -1695,6 +1697,7 @@ impl BlockWorld {
         self.player_entity_ids.insert(key, id);
         self.player_shift_key_down.remove(&key);
         self.player_known_movement.remove(&key);
+        self.player_on_ground.remove(&key);
         self.player_pose_unknown.remove(&key);
         self.player_sprinting.remove(&key);
         self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
@@ -1705,6 +1708,7 @@ impl BlockWorld {
     pub fn leave_player_entity(&mut self, key: u64) -> Option<u32> {
         let id = self.player_entity_ids.remove(&key);
         self.player_known_movement.remove(&key);
+        self.player_on_ground.remove(&key);
         self.player_shift_key_down.remove(&key);
         self.player_pose_unknown.remove(&key);
         self.player_water_trackers.remove(&key);
@@ -2046,6 +2050,7 @@ impl BlockWorld {
         self.player_death_loot_dropped.remove(&key);
         self.player_fall_distance.remove(&key);
         self.player_known_movement.remove(&key);
+        self.player_on_ground.remove(&key);
         self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         let crate::storage::StoredPlayer {
             dimension: _,
@@ -3044,7 +3049,7 @@ impl BlockWorld {
         };
         let ctx = crate::damage::DamageContext {
             pos,
-            on_ground: true,
+            on_ground: self.player_on_ground.get(&key).copied().unwrap_or(true),
             armor,
             armor_toughness,
             enchantment_armor,
@@ -6206,6 +6211,7 @@ impl BlockWorld {
         self.player_death_loot_dropped.remove(&key);
         self.player_fall_distance.remove(&key);
         self.player_known_movement.remove(&key);
+        self.player_on_ground.remove(&key);
         self.player_water_trackers.insert(key, PlayerWaterTracker::native_empty());
         // Respawn replaces the Native ServerPlayer entity; stale intents and its
         // Entity.random stream must not cross that entity boundary.
