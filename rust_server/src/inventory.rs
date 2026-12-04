@@ -189,6 +189,22 @@ impl Stack {
         }
         component_core::prototypes::item(self.item?)?.added_value(id)
     }
+    /// Built-in 26.3 WEAPON defaults; custom WEAPON additions are not yet decoded.
+    pub(crate) fn builtin_weapon_damage_per_attack(&self) -> Option<u32> {
+        if self.is_empty() || self.patch.as_deref().is_some_and(|patch|
+            patch.removed.contains(&component_core::component_ids::WEAPON)) { return None; }
+        let path = crate::items::item_registry().name_of(self.item? as usize)?;
+        if matches!(path, "trident" | "mace") { return Some(1); }
+        let (material, kind) = path.split_once('_')?;
+        if !matches!(material, "wooden" | "stone" | "copper" | "iron" | "golden" | "diamond" | "netherite") {
+            return None;
+        }
+        match kind {
+            "sword" | "spear" => Some(1),
+            "axe" | "pickaxe" | "shovel" | "hoe" => Some(2),
+            _ => None,
+        }
+    }
     pub fn max_stack_size(&self)->u32{
         match self.effective_value(component_core::component_ids::MAX_STACK_SIZE){Some(component_core::Value::Int(n))=>(*n).max(0)as u32,_=>1}
     }

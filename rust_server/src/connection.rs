@@ -246,6 +246,7 @@ fn attack_other_player(
         ..crate::damage::DamageSource::of_type("player_attack")
     };
     let outcome = world.hurt_player(victim, amount, &source)?;
+    wear_melee_weapon(world, attacker);
     // Queue combat visuals to all tracking players, while the shared death
     // queue still owns death messages and drop materialization exactly once.
     if let Some(event) = world.pending_damage.iter_mut().rev().find(|event|
@@ -270,6 +271,21 @@ fn attack_other_player(
         world.broadcast_entity(CB_ENTITY_EVENT, payload, victim_pos, 160.0);
     }
     Some(outcome)
+}
+
+/// Apply built-in WEAPON post-hit durability and publish hand changes.
+fn wear_melee_weapon(world: &mut crate::block_interaction::BlockWorld, attacker: u64) {
+    let Some(before) = world.inventories.get(&attacker).map(|inventory| inventory.held()) else { return };
+    let Some(amount) = before.builtin_weapon_damage_per_attack() else { return };
+    let broke = world.hurt_held_tool(attacker, amount).is_some();
+    let Some(after) = world.inventories.get(&attacker).map(|inventory| inventory.held()) else { return };
+    if before == after { return; }
+    if broke {
+        if let (Some(&id), Some(&position)) = (world.player_entity_ids.get(&attacker), world.players.get(&attacker)) {
+            world.broadcast_entity(CB_ENTITY_EVENT, crate::death::encode_entity_event(id as i32, 47), position, 160.0);
+        }
+    }
+    queue_player_hands_equipment_update(world, attacker);
 }
 
 /// The outcome of the pinned `ServerGamePacketListenerImpl#handleAttack`
@@ -3627,8 +3643,9 @@ async fn configuration_stage(
                             .map(|kind| kind.track_deltas)
                             .unwrap_or(true);
                         if amount > 0.0 {
-                            w.hurt_mob(target, amount, &source)
-                                .map(|h| (h, crit, track_deltas))
+                            let hit = w.hurt_mob(target, amount, &source);
+                            if hit.is_some() { wear_melee_weapon(&mut w, player_key); }
+                            hit.map(|h| (h, crit, track_deltas))
                         } else {
                             None
                         }
@@ -14126,6 +14143,54 @@ mod shutdown_socket_tests {
         world.player_active_effects.get_mut(&attacker).unwrap().remove(weakness);
         world.player_active_effects.get_mut(&attacker).unwrap().remove(strength);
         assert_eq!(world.player_attack_damage(attacker), 1.0);
+    }
+
+    #[test]
+    fn melee_weapon_wear_follows_successful_living_hits_and_breaks() {
+        for (name, wear, creative_attacker, creative_victim, nearly_broken) in [
+            ("iron_sword", 1, false, false, false),
+            ("iron_axe", 2, false, false, false),
+            ("iron_sword", 0, true, false, false),
+            ("iron_sword", 0, false, true, false),
+            ("iron_sword", 1, false, false, true),
+            ("stick", 0, false, false, false),
+        ] {
+            let mut world = crate::block_interaction::BlockWorld::new(12);
+            let (attacker, victim, observer) = (21, 22, 23);
+            for (key, x) in [(attacker, 8.0), (victim, 9.0), (observer, 10.0)] {
+                world.set_player_pos(key, (x, 65.0, 8.0));
+                world.join_vitals(key);
+                world.join_inventory(key);
+                world.join_player_entity(key);
+                world.register_broadcast_listener(key);
+                world.set_player_tracked_chunks(key, &[(0, 0)].into_iter().collect());
+            }
+            if creative_attacker { world.set_player_game_mode(attacker, crate::vitals::GameMode::Creative); }
+            if creative_victim { world.set_player_game_mode(victim, crate::vitals::GameMode::Creative); }
+            let item = crate::items::item_registry().id_of(name).unwrap() as u32;
+            let fresh = crate::inventory::Stack::of(item, 1);
+            let start_damage = if nearly_broken { fresh.max_damage() - 1 } else { 0 };
+            let stack = crate::inventory::Stack::damaged(item, 1, start_damage);
+            world.inventories.get_mut(&attacker).unwrap().set_slot(0, stack);
+            world.inventories.get_mut(&attacker).unwrap().dirty = false;
+            let attacker_id = world.player_entity_ids[&attacker];
+            let victim_id = world.player_entity_ids[&victim];
+            world.set_entity_seen_by(attacker_id, observer, true);
+            let hit = super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true);
+            assert_eq!(hit.is_some(), !creative_victim, "{name}");
+            let held = world.inventories[&attacker].held();
+            assert_eq!(held.is_empty(), nearly_broken, "{name}");
+            if !nearly_broken { assert_eq!(held.damage(), start_damage + wear, "{name}"); }
+            assert_eq!(world.inventories[&attacker].dirty, wear > 0, "{name}");
+            let packets = world.take_broadcast(observer);
+            assert_eq!(packets.iter().filter(|(id, _)| *id == CB_SET_EQUIPMENT).count(), usize::from(wear > 0));
+            assert_eq!(packets.iter().filter(|(id, payload)| *id == CB_ENTITY_EVENT && payload.last() == Some(&47)).count(), usize::from(nearly_broken));
+        }
+        let sword = crate::items::item_registry().id_of("iron_sword").unwrap() as u32;
+        let mut patch = component_core::Patch::default();
+        patch.remove(component_core::component_ids::WEAPON);
+        let modified = crate::inventory::Stack::with_patch(sword, 1, patch);
+        assert_eq!(modified.builtin_weapon_damage_per_attack(), None);
     }
 
     #[test]
