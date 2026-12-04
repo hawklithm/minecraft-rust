@@ -171,6 +171,58 @@ pub fn find_empty_portal_shape(world: &BlockWorld, pos: Pos, preferred: Axis) ->
     None
 }
 
+/// Remove portal blocks whose frame or interior was broken by a neighbouring
+/// change. Defer a check if its connected portal touches an unloaded chunk:
+/// missing data is not evidence that the player's frame was destroyed.
+pub fn invalidate_after_change(world: &mut BlockWorld, changed: Pos) -> Vec<Pos> {
+    let Some(portal) = crate::worldgen::block_id("nether_portal") else { return Vec::new() };
+    let air = crate::worldgen::AIR;
+    let mut queue = std::collections::VecDeque::from([changed]);
+    let mut removed = Vec::new();
+    while let Some(changed) = queue.pop_front() {
+        if world.block(changed) == Some(portal) { continue; }
+        for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+            let next = (changed.0 + dx, changed.1 + dy, changed.2 + dz);
+            if world.block(next) != Some(portal) { continue; }
+            let axis = match crate::state_props::state_value(world.state_at(next), "axis") {
+                Some("x") => Axis::X,
+                Some("z") => Axis::Z,
+                _ => continue,
+            };
+            if (axis == Axis::X && dz != 0) || (axis == Axis::Z && dx != 0) { continue; }
+            if !portal_neighbors_loaded(world, next, axis, portal) {
+                world.deferred_portal_changes.insert(changed);
+                continue;
+            }
+            let shape = find_any_shape(world, next, axis);
+            if shape.is_valid() && shape.portal_blocks == shape.width * shape.height { continue; }
+            if world.set_block_raw(next, air) {
+                world.prop_broadcast.push((next, world.state_at(next)));
+                removed.push(next);
+                queue.push_back(next);
+            }
+        }
+    }
+    removed
+}
+
+fn portal_neighbors_loaded(world: &BlockWorld, start: Pos, axis: Axis, portal: u32) -> bool {
+    let horizontal = if axis == Axis::X { (1, 0) } else { (0, 1) };
+    let directions = [(horizontal.0, 0, horizontal.1), (-horizontal.0, 0, -horizontal.1), (0, 1, 0), (0, -1, 0)];
+    let mut visited = std::collections::BTreeSet::new();
+    let mut pending = vec![start];
+    while let Some(pos) = pending.pop() {
+        if !visited.insert(pos) { continue; }
+        for (dx, dy, dz) in directions {
+            let next = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+            if next.1 < world.min_y() || next.1 >= world.max_y() { continue; }
+            if !world.chunks.contains_key(&(next.0 >> 4, next.2 >> 4)) { return false; }
+            if world.block(next) == Some(portal) && !visited.contains(&next) { pending.push(next); }
+        }
+    }
+    true
+}
+
 /// `PortalShape#createPortalBlocks`：把内部宽×高填充为
 /// `nether_portal[axis=<axis>]`（原版 flag 18）。返回被放置的坐标列表，
 /// 调用方负责广播 `Effect::BlockUpdate`。
@@ -275,6 +327,51 @@ mod tests {
         }
         // 已有 portal 方块的框不再算空框。
         assert!(find_empty_portal_shape(&w, (8, 64, 8), Axis::Z).is_none());
+    }
+
+    #[test]
+    fn breaking_a_portal_frame_removes_and_publishes_every_portal_cell() {
+        for axis in [Axis::X, Axis::Z] {
+            let mut world = frame_world(axis);
+            let shape = find_empty_portal_shape(&world, (8, 64, 8), axis).unwrap();
+            let cells = create_portal_blocks(&mut world, &shape);
+            assert_eq!(cells.len(), 20);
+            world.take_prop_broadcast();
+            let outside_plane = match axis { Axis::X => (8, 64, 9), Axis::Z => (9, 64, 8) };
+            assert!(world.set_block(outside_plane, STONE));
+            let portal = crate::worldgen::block_id("nether_portal").unwrap();
+            assert!(cells.iter().all(|&pos| world.block(pos) == Some(portal)),
+                "changes perpendicular to the portal do not break it");
+            assert!(world.set_block(cells[0], AIR));
+            assert!(cells.iter().all(|&pos| world.block(pos) == Some(AIR)),
+                "breaking one interior cell must collapse the remaining portal");
+            let shape = find_empty_portal_shape(&world, (8, 64, 8), axis).unwrap();
+            assert_eq!(create_portal_blocks(&mut world, &shape).len(), 20);
+            world.take_prop_broadcast();
+            assert!(world.set_block((8, 63, 8), AIR));
+            assert!(cells.iter().all(|&pos| world.block(pos) == Some(AIR)),
+                "frame removal must collapse the complete interior on {axis:?}");
+            let updates = world.take_prop_broadcast();
+            assert!(cells.iter().all(|pos| updates.iter().any(|(changed, state)|
+                changed == pos && *state == crate::block_states::state_of(AIR))),
+                "every removed block must be broadcast as air");
+        }
+    }
+
+    #[test]
+    fn portal_frame_check_defers_at_an_unloaded_chunk_boundary() {
+        let mut world = BlockWorld::new(77);
+        world.get_or_generate(0, 0);
+        assert!(!world.chunks.contains_key(&(1, 0)));
+        let portal = crate::worldgen::block_id("nether_portal").unwrap();
+        let pos = (15, 64, 8);
+        assert!(world.set_block_with_props(pos, portal, &[("axis", "x")]));
+        assert!(world.set_block((15, 63, 8), AIR));
+        assert_eq!(world.block(pos), Some(portal), "an unloaded neighbor is not a broken frame");
+        assert!(!world.chunks.contains_key(&(1, 0)), "the check must not generate adjacent chunks");
+        assert!(!world.deferred_portal_changes.is_empty());
+        world.get_or_generate(1, 0);
+        assert_eq!(world.block(pos), Some(AIR), "publication retries the deferred frame check");
     }
 
     #[test]

@@ -1173,6 +1173,7 @@ pub struct BlockWorld {
     /// placement) and drained once per game tick by the connection
 /// loop.
     pub prop_broadcast: Vec<(Pos, u32)>,
+    pub(crate) deferred_portal_changes: std::collections::BTreeSet<Pos>,
     /// E103: item entities spawned this
 /// tick (support loss drops), waiting for
     /// the CB 1 + CB 92 pair so clients see them
@@ -1552,6 +1553,7 @@ impl BlockWorld {
             crops: crate::crop_growth::CropRuntime::new(),
             states: HashMap::new(),
             prop_broadcast: Vec::new(),
+            deferred_portal_changes: std::collections::BTreeSet::new(),
             pending_item_spawns: Vec::new(),
             pending_client_packets: Vec::new(),
             block_entities: crate::block_entities::BlockEntityRuntime::new(),
@@ -8562,6 +8564,10 @@ impl BlockWorld {
         }
         self.import_native_chunk_ticks(cx, cz);
         self.postprocess_chunk_fluid_markers(cx,cz);
+        // A portal check deferred at an unloaded chunk edge can now resolve.
+        // Retrying after publication avoids generating neighbors from a check.
+        let deferred = std::mem::take(&mut self.deferred_portal_changes);
+        for pos in deferred { self.notify_block_change(pos); }
     }
 
     /// Seed the random-tick runtime from exact Native palette states. Modeled
@@ -11428,15 +11434,18 @@ impl BlockWorld {
             );
         }
         use crate::fluid_dynamics::{offset, Dir};
-        self.apply_lava_water_interaction(pos);
+        let removed_portals = crate::portals::invalidate_after_change(self, pos);
         let mut due: Vec<(Pos, crate::fluids::FluidKind)> = Vec::new();
-        if let Some(st) = self.fluid_state(pos) {
-            due.push((pos, st.kind));
-        }
-        for dir in Dir::ALL {
-            let n = offset(pos, dir.step());
-            if let Some(st) = self.fluid_state(n) {
-                due.push((n, st.kind));
+        for changed in std::iter::once(pos).chain(removed_portals) {
+            self.apply_lava_water_interaction(changed);
+            if let Some(st) = self.fluid_state(changed) {
+                due.push((changed, st.kind));
+            }
+            for dir in Dir::ALL {
+                let n = offset(changed, dir.step());
+                if let Some(st) = self.fluid_state(n) {
+                    due.push((n, st.kind));
+                }
             }
         }
         for (p, kind) in due {
