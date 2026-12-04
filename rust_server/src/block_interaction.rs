@@ -8564,6 +8564,7 @@ impl BlockWorld {
         }
         self.import_native_chunk_ticks(cx, cz);
         self.postprocess_chunk_fluid_markers(cx,cz);
+        crate::portals::recheck_chunk_edges(self, cx, cz);
         // A portal check deferred at an unloaded chunk edge can now resolve.
         // Retrying after publication avoids generating neighbors from a check.
         let deferred = std::mem::take(&mut self.deferred_portal_changes);

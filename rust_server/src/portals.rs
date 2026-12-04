@@ -223,6 +223,48 @@ fn portal_neighbors_loaded(world: &BlockWorld, start: Pos, axis: Axis, portal: u
     true
 }
 
+/// Recheck both sides of newly loaded chunk seams. A deferred in-memory
+/// notification can be lost on shutdown, but the portal blocks and the
+/// changed frame remain in the chunk files and can be checked on reload.
+pub fn recheck_chunk_edges(world: &mut BlockWorld, cx: i32, cz: i32) {
+    let Some(portal) = crate::worldgen::block_id("nether_portal") else { return };
+    let (Some(base_x), Some(base_z)) = (cx.checked_mul(16), cz.checked_mul(16)) else { return };
+    let mut candidates = std::collections::BTreeSet::new();
+    for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        let (Some(nx), Some(nz)) = (cx.checked_add(dx), cz.checked_add(dz)) else { continue };
+        if !world.chunks.contains_key(&(nx, nz)) { continue; }
+        let x_edge = if dx < 0 { base_x } else { base_x + 15 };
+        let z_edge = if dz < 0 { base_z } else { base_z + 15 };
+        for y in world.min_y()..world.max_y() {
+            for offset in 0..16 {
+                let here = if dx != 0 { (x_edge, y, base_z + offset) } else { (base_x + offset, y, z_edge) };
+                let (Some(other_x), Some(other_z)) = (here.0.checked_add(dx), here.2.checked_add(dz)) else { continue };
+                let there = (other_x, y, other_z);
+                for pos in [here, there] {
+                    if world.block(pos) == Some(portal) { candidates.insert(pos); }
+                }
+            }
+        }
+    }
+    for pos in candidates {
+        if world.block(pos) != Some(portal) { continue; }
+        let axis = match crate::state_props::state_value(world.state_at(pos), "axis") {
+            Some("x") => Axis::X, Some("z") => Axis::Z, _ => continue,
+        };
+        if !portal_neighbors_loaded(world, pos, axis, portal) { continue; }
+        let shape = find_any_shape(world, pos, axis);
+        if shape.is_valid() && shape.portal_blocks == shape.width * shape.height { continue; }
+        let (dx, dz) = if axis == Axis::X { (1, 0) } else { (0, 1) };
+        for (ox, oy, oz) in [(dx, 0, dz), (-dx, 0, -dz), (0, 1, 0), (0, -1, 0)] {
+            let neighbor = (pos.0 + ox, pos.1 + oy, pos.2 + oz);
+            if world.block(neighbor).is_some_and(|id| id != portal) {
+                world.notify_block_change(neighbor);
+                break;
+            }
+        }
+    }
+}
+
 /// `PortalShape#createPortalBlocks`：把内部宽×高填充为
 /// `nether_portal[axis=<axis>]`（原版 flag 18）。返回被放置的坐标列表，
 /// 调用方负责广播 `Effect::BlockUpdate`。
@@ -372,6 +414,62 @@ mod tests {
         assert!(!world.deferred_portal_changes.is_empty());
         world.get_or_generate(1, 0);
         assert_eq!(world.block(pos), Some(AIR), "publication retries the deferred frame check");
+    }
+
+    #[test]
+    fn chunk_seams_recheck_valid_and_broken_portals_after_cold_reopen() {
+        let root = std::env::temp_dir().join(format!("re_minecraft_portal_seam_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let portal = crate::worldgen::block_id("nether_portal").unwrap();
+        let obsidian = crate::worldgen::block_id("obsidian").unwrap();
+        {
+            let mut world = BlockWorld::with_storage(77, &root);
+            world.get_or_generate(0, 0);
+            world.get_or_generate(1, 0);
+            for x in 14..=17 {
+                world.set_block_raw((x, 99, 8), obsidian);
+                world.set_block_raw((x, 103, 8), obsidian);
+            }
+            for y in 100..=102 {
+                for x in [14, 17] { world.set_block_raw((x, y, 8), obsidian); }
+                for x in [15, 16] { world.set_block_raw((x, y, 8), AIR); }
+            }
+            let shape = find_empty_portal_shape(&world, (15, 100, 8), Axis::X).unwrap();
+            assert_eq!(create_portal_blocks(&mut world, &shape).len(), 6);
+            world.save_world().expect("save complete seam portal");
+        }
+        {
+            let mut world = BlockWorld::with_storage(77, &root);
+            world.get_or_generate(0, 0);
+            world.get_or_generate(1, 0);
+            assert_eq!(world.block((15, 100, 8)), Some(portal), "complete portal must survive chunk load");
+            assert_eq!(world.block((16, 100, 8)), Some(portal));
+            world.chunks.remove(&(1, 0));
+            assert!(world.set_block((15, 99, 8), AIR));
+            assert_eq!(world.block((15, 100, 8)), Some(portal), "unloaded half defers collapse");
+            world.save_world().expect("save the broken frame before its neighbor reloads");
+        }
+        for (index, order) in [[(0, 0), (1, 0)], [(1, 0), (0, 0)]].into_iter().enumerate() {
+            let mut world = BlockWorld::with_storage(77, &root);
+            for (x, z) in order { world.get_or_generate(x, z); }
+            for x in [15, 16] { for y in 100..=102 {
+                assert_eq!(world.block((x, y, 8)), Some(AIR), "broken portal survives order {order:?} at {x},{y}");
+            } }
+            if index == 1 { world.save_world().expect("persist collapsed portal"); }
+        }
+        {
+            let mut world = BlockWorld::with_storage(77, &root);
+            world.get_or_generate(0, 0);
+            world.get_or_generate(1, 0);
+            assert_eq!(world.block((15, 100, 8)), Some(AIR));
+            assert_eq!(world.block((16, 100, 8)), Some(AIR));
+        }
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(resolved.starts_with(&temp) && resolved != temp);
+        assert!(resolved.file_name().unwrap().to_string_lossy().starts_with("re_minecraft_portal_seam_"));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]
