@@ -109,6 +109,11 @@ pub const LOOM_RESULT_SLOT: i16 = 3;
 pub const MENU_BEACON: u32 = 9;
 /// `MenuType.CARTOGRAPHY_TABLE` registry id (`smoker` = 22).
 pub const MENU_CARTOGRAPHY: u32 = 23;
+/// `MenuType.CRAFTER_3X3` registry id (`generic_3x3` = 6).
+pub const MENU_CRAFTER: u32 = 7;
+/// `CrafterMenu`: 9 grid slots, the 36 player slots, then the result.
+pub const CRAFTER_SLOTS: usize = 9;
+pub const CRAFTER_RESULT_SLOT: i16 = 45;
 /// `CartographyTableMenu`: MAP(0) + ADDITIONAL(1) + RESULT(2).
 pub const CARTOGRAPHY_SLOTS: usize = 3;
 pub const CARTOGRAPHY_MAP_SLOT: i16 = 0;
@@ -186,6 +191,8 @@ pub enum MenuKind {
     Beacon,
     /// `CartographyTableMenu`: map + additional and a derived result.
     Cartography,
+    /// `CrafterMenu`: a 3x3 grid with per-slot enable flags.
+    Crafter,
 }
 
 impl MenuKind {
@@ -209,6 +216,7 @@ impl MenuKind {
             MenuKind::Loom => LOOM_SLOTS,
             MenuKind::Beacon => BEACON_SLOTS,
             MenuKind::Cartography => CARTOGRAPHY_SLOTS,
+            MenuKind::Crafter => CRAFTER_SLOTS,
         }
     }
 
@@ -231,6 +239,7 @@ impl MenuKind {
             MenuKind::Loom => MENU_LOOM,
             MenuKind::Beacon => MENU_BEACON,
             MenuKind::Cartography => MENU_CARTOGRAPHY,
+            MenuKind::Crafter => MENU_CRAFTER,
         }
     }
 
@@ -253,6 +262,7 @@ impl MenuKind {
             MenuKind::Loom => "Loom",
             MenuKind::Beacon => "Beacon",
             MenuKind::Cartography => "Cartography Table",
+            MenuKind::Crafter => "Crafter",
         }
     }
 
@@ -280,6 +290,7 @@ impl MenuKind {
             MenuKind::Loom => ContainerKind::Chest,
             MenuKind::Beacon => ContainerKind::Chest,
             MenuKind::Cartography => ContainerKind::Chest,
+            MenuKind::Crafter => ContainerKind::Chest,
         }
     }
 
@@ -301,6 +312,7 @@ impl MenuKind {
             "loom" => Some(MenuKind::Loom),
             "beacon" => Some(MenuKind::Beacon),
             "cartography_table" => Some(MenuKind::Cartography),
+            "crafter" => Some(MenuKind::Crafter),
             _ => None,
         }
     }

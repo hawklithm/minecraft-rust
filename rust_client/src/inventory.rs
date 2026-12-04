@@ -39,6 +39,8 @@ pub const LOOM_MENU_TYPE: u32 = 18;
 pub const BEACON_MENU_TYPE: u32 = 9;
 /// `MenuType.CARTOGRAPHY_TABLE` registry id (`smoker` = 22).
 pub const CARTOGRAPHY_MENU_TYPE: u32 = 23;
+/// `MenuType.CRAFTER_3X3` registry id (`generic_3x3` = 6).
+pub const CRAFTER_MENU_TYPE: u32 = 7;
 /// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
 pub const SLOT_OUTSIDE: i16 = -999;
 /// `ContainerInput` ids.
@@ -253,6 +255,8 @@ impl Window {
             LOOM_MENU_TYPE => 4, // Loom: banner/dye/pattern/result
             BEACON_MENU_TYPE => 1, // Beacon: one payment slot
             CARTOGRAPHY_MENU_TYPE => 3, // Cartography: map/additional/result
+            // Crafter: 9 grid slots plus the non-interactive result.
+            CRAFTER_MENU_TYPE => 10,
             16 => 5,
             19 => 3,  // Merchant: two inputs + result
             24 => 2,  // Stonecutter: input + selected result
@@ -503,6 +507,7 @@ impl InventoryState {
             LOOM_MENU_TYPE => 4 + 36,
             BEACON_MENU_TYPE => 1 + 36,
             CARTOGRAPHY_MENU_TYPE => 3 + 36,
+            CRAFTER_MENU_TYPE => 10 + 36,
             _ => 36,
         };
         self.window = Some(Window {
@@ -987,6 +992,17 @@ impl WindowLayout {
                 add(0, 15.0, 15.0); // map
                 add(1, 15.0, 52.0); // additional
                 add(2, 145.0, 39.0); // result
+            }
+            7 => {
+                // CrafterMenu: 3x3 grid at (26,17) step 18, then the result.
+                for row in 0..3 {
+                    for column in 0..3 {
+                        add(row * 3 + column,
+                            26.0 + column as f32 * 18.0,
+                            17.0 + row as f32 * 18.0);
+                    }
+                }
+                add(45, 134.0, 35.0); // non-interactive result
             }
             _ => {
                 for slot in 0..container {

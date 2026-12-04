@@ -1389,6 +1389,8 @@ pub struct BlockWorld {
     pub beacon_sessions: std::collections::BTreeMap<u64, crate::inventory::Stack>,
     /// `CartographyTableMenu.container`: map + additional, private per player.
     pub cartography_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
+    /// `CrafterBlockEntity` state per crafter block (grid, flags, triggered).
+    pub crafters: std::collections::BTreeMap<Pos, crate::crafting::CrafterRuntime>,
     /// `BeaconBlockEntity` `primary_effect`/`secondary_effect` per beacon block.
     pub beacon_effects: std::collections::BTreeMap<Pos, (Option<String>, Option<String>)>,
     /// `Entity.portalProcess` per player (the nether-portal transition timer).
@@ -1811,6 +1813,7 @@ impl BlockWorld {
             loom_patterns: std::collections::BTreeMap::new(),
             beacon_sessions: std::collections::BTreeMap::new(),
             cartography_sessions: std::collections::BTreeMap::new(),
+            crafters: std::collections::BTreeMap::new(),
             beacon_effects: std::collections::BTreeMap::new(),
             player_portal_processes: std::collections::BTreeMap::new(),
             player_portal_cooldowns: std::collections::BTreeMap::new(),
@@ -3436,6 +3439,8 @@ impl BlockWorld {
             // `MapItem.update` runs on the player tick: each held map samples its
             // own pixels and the server pushes the changed rectangle.
             self.tick_all_maps();
+            // `CrafterBlock.tick` dispenses on the redstone rising edge.
+            self.tick_crafters();
             // E369: `ItemCooldowns#tick` runs on the player tick.
             self.tick_all_item_cooldowns();
             self.tick_all_furnaces();
@@ -5107,6 +5112,154 @@ impl BlockWorld {
             prediction_ok,
             stale_state,
         })
+    }
+
+    /// Apply one click to the open `CrafterMenu`. The result slot is
+    /// non-interactive (`NonInteractiveResultSlot`), so only the 3x3 grid and
+    /// the player section are writable.
+    pub fn click_crafter(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let (container_id, state_id, pos) = {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::Crafter { return None; }
+            (menu.container_id, menu.state_id, menu.pos)
+        };
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::CRAFTER_RESULT_SLOT + 1,
+            kind: Some(crate::containers::MenuKind::Crafter),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let (updates, carried, dropped, applied) = {
+            let menu = self.menus.get_mut(&key)?;
+            let mut runtime = self.crafters.get(&pos).cloned().unwrap_or_default();
+            let inv = self.inventories.entry(key).or_default();
+            let mut drag = std::mem::take(&mut menu.quick_craft);
+            let mut view = CrafterMenuView { runtime: &mut runtime, inv };
+            let effect = crate::containers::apply_click_with_drag(
+                &mut view, &mut menu.carried, &mut drag, click);
+            menu.quick_craft = drag;
+            let changed = effect.changed;
+            runtime.refresh();
+            let grid = runtime.grid.clone();
+            self.crafters.insert(pos, runtime);
+            let inv = self.inventories.get(&key).expect("inventory entry");
+            let updates: Vec<(i16, crate::inventory::Stack)> = changed.iter()
+                .map(|&slot| (slot, crate::containers::read_menu_slot(
+                    crate::containers::MenuKind::Crafter, &grid, inv, slot)))
+                .collect();
+            let applied = !changed.is_empty() || !effect.dropped.is_empty();
+            if applied {
+                if let Some(inv) = self.inventories.get_mut(&key) { inv.dirty = true; }
+            }
+            (updates, menu.carried.clone(), effect.dropped, applied)
+        };
+        self.spawn_menu_drops(key, &dropped);
+        let state = if applied {
+            match self.menus.get_mut(&key) {
+                Some(menu) => { menu.state_id = (menu.state_id + 1) & 0x7fff; menu.state_id }
+                None => state_id,
+            }
+        } else { state_id };
+        let prediction_ok = crate::containers::prediction_matches_with_context(
+            &click.changed_hashed, &click.carried_hashed, &updates, &carried,
+            self.component_context.as_ref());
+        Some(PlayerMenuOutcome {
+            state_id: state, updates, carried, dropped, awarded_recipes: Vec::new(),
+            applied, prediction_ok, stale_state,
+        })
+    }
+
+    /// `CrafterMenu.setSlotState`: toggle one grid slot's `ContainerData` flag.
+    pub fn crafter_set_slot_state(&mut self, key: u64, slot: u16, enabled: bool) -> bool {
+        let Some(menu) = self.menus.get(&key) else { return false };
+        if menu.kind != crate::containers::MenuKind::Crafter { return false; }
+        let pos = menu.pos;
+        self.crafters.entry(pos).or_default().set_slot_enabled(slot as usize, enabled)
+    }
+
+    /// `CrafterMenu` `ContainerData`: 0..8 slot disabled flags, 9 triggered.
+    pub fn crafter_data(&self, key: u64) -> Option<[u16; 10]> {
+        let menu = self.menus.get(&key)?;
+        if menu.kind != crate::containers::MenuKind::Crafter { return None; }
+        let runtime = self.crafters.get(&menu.pos).cloned().unwrap_or_default();
+        let mut out = [0u16; 10];
+        for (index, disabled) in runtime.slot_disabled.iter().enumerate() {
+            out[index] = u16::from(*disabled);
+        }
+        out[9] = u16::from(runtime.triggered);
+        Some(out)
+    }
+
+    /// `CrafterBlock.dispenseFrom` on the world tick: craft and push the result
+    /// out of the block's front face, or drop it in front.
+    pub(crate) fn tick_crafters(&mut self) {
+        if self.crafters.is_empty() { return; }
+        let positions: Vec<Pos> = self.crafters.keys().copied().collect();
+        for pos in positions {
+            // `CrafterBlock.neighborChanged` uses `level.hasNeighborSignal`.
+            let powered = self.tnt_has_neighbor_signal(pos);
+            let runtime = self.crafters.entry(pos).or_default();
+            if runtime.triggered == powered { continue; }
+            runtime.triggered = powered;
+            if !powered { continue; }
+            let Some((produced, _consumed)) = runtime.dispense() else { continue };
+            self.spawn_crafter_output(pos, produced);
+        }
+    }
+
+    /// Push a crafted stack out of the crafter's front face.
+    fn spawn_crafter_output(&mut self, pos: Pos, produced: crate::inventory::Stack) {
+        let orientation = crate::state_props::state_value(self.state_at(pos), "orientation")
+            .unwrap_or("north_up")
+            .to_string();
+        let front_name = orientation.split('_').next().unwrap_or("north");
+        let (dx, dy, dz) = match front_name {
+            "up" => (0, 1, 0),
+            "down" => (0, -1, 0),
+            "south" => (0, 0, 1),
+            "west" => (-1, 0, 0),
+            "east" => (1, 0, 0),
+            _ => (0, 0, -1),
+        };
+        let front = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+        // A container in front receives the item; otherwise it is dropped.
+        if let Some(slots) = self.block_entities.slots_of(front).map(|s| s.to_vec()) {
+            let mut slots = slots;
+            let mut remaining = produced;
+            for slot in slots.iter_mut() {
+                if remaining.is_empty() { break; }
+                if !slot.is_empty() && !slot.same_item(&remaining) { continue; }
+                let capacity = slot.max_stack_size().saturating_sub(slot.count);
+                if capacity == 0 { continue; }
+                let moved = capacity.min(remaining.count);
+                if slot.is_empty() {
+                    *slot = crate::inventory::Stack::of(remaining.item.unwrap_or(0), moved);
+                } else {
+                    slot.count += moved;
+                }
+                remaining.count -= moved;
+            }
+            self.block_entities.set_slots(front, &slots);
+            if remaining.count > 0 { self.spawn_dropped_item_in_front(front, remaining); }
+            return;
+        }
+        self.spawn_dropped_item_in_front(front, produced);
+    }
+
+    fn spawn_dropped_item_in_front(&mut self, front: Pos, stack: crate::inventory::Stack) {
+        let id = self.take_entity_id();
+        let position = (
+            f64::from(front.0) + 0.5, f64::from(front.1) + 0.5, f64::from(front.2) + 0.5);
+        self.dropped_items.insert(
+            id, crate::inventory::DroppedItem::from_stack(id, position, stack));
     }
 
     /// `CartographyTableMenu.setupResultSlot`: the derived result for the two
@@ -8891,6 +9044,10 @@ impl BlockWorld {
         } else if kind == crate::containers::MenuKind::Cartography {
             // `CartographyTableMenu` owns a fresh two-slot container.
             self.cartography_sessions.insert(key, [crate::inventory::Stack::EMPTY; 2]);
+        } else if kind == crate::containers::MenuKind::Crafter {
+            // `CrafterBlockEntity` is the block's own container: opening the
+            // menu adopts the existing grid rather than a fresh one.
+            self.crafters.entry(pos).or_default().refresh();
         } else if kind.is_furnace() {
             // R04.2c: the BE belongs to the (dimension, BlockPos), and its
             // stove kind comes from the block at that position. Opening a
@@ -29503,6 +29660,64 @@ mod player_shift_input_tests {
     }
 
     #[test]
+    fn crafter_menu_crafts_on_redstone_and_pushes_the_result_out() {
+        let mut world = BlockWorld::new(5210);
+        world.get_or_generate(0, 0);
+        let key = 570;
+        let pos = (8, 64, 8);
+        world.set_block_with_props(pos, crate::worldgen::block_id("crafter").unwrap(),
+            &[("orientation", "north_up"), ("crafting", "false"), ("triggered", "false")]);
+        // The block is a container: opening it adopts the block entity grid.
+        world.open_container(key, pos, crate::containers::MenuKind::Crafter);
+        assert!(world.crafters.contains_key(&pos), "opening creates the crafter state");
+        // Put a log in the centre grid slot via the menu.
+        world.join_inventory(key).set_slot(0,
+            crate::inventory::Stack::of(ect_item("oak_log"), 2));
+        // Hotbar 0 maps to menu slot 36 in `CrafterMenu`.
+        let click = ect_click(&world, key, 36, crate::containers::INPUT_PICKUP);
+        world.click_crafter(key, &click).expect("pick hotbar");
+        let click = ect_click(&world, key, 4, crate::containers::INPUT_PICKUP);
+        world.click_crafter(key, &click).expect("place into the grid");
+        let runtime = world.crafters.get(&pos).expect("the grid holds the log");
+        assert_eq!(runtime.grid[4].item, Some(ect_item("oak_log")));
+        assert_eq!(runtime.result.item, Some(ect_item("oak_planks")));
+        assert_eq!(runtime.result.count, 4, "the recipe yields four planks");
+
+        // The data slots report the per-slot flags and the triggered bit.
+        assert_eq!(world.crafter_data(key), Some([0; 10]));
+        assert!(world.crafter_set_slot_state(key, 0, false));
+        let data = world.crafter_data(key).expect("the menu reports its data");
+        assert_eq!(data[0], 1, "slot 0 is disabled");
+        assert!(world.crafter_set_slot_state(key, 0, true));
+
+        // `CrafterBlock` dispenses on the redstone rising edge: place a lever
+        // next to the block and power it.
+        let lever = crate::worldgen::block_id("lever").unwrap();
+        world.set_block_with_props((8, 65, 8), lever,
+            &[("face", "floor"), ("facing", "north"), ("powered", "false")]);
+        world.set_block_with_props((8, 65, 8), lever,
+            &[("face", "floor"), ("facing", "north"), ("powered", "true")]);
+        world.tick_crafters();
+        let runtime = world.crafters.get(&pos).expect("the crafter state persists");
+        assert!(runtime.triggered, "the powered crafter is triggered");
+        assert_eq!(runtime.grid[4].count, 1, "one log is consumed");
+        assert_eq!(runtime.result.count, 4, "the next craft is already previewed");
+        // The output was pushed to the front face (north = -Z).
+        let produced = world.dropped_items.values()
+            .find(|item| item.stack.item == Some(ect_item("oak_planks")))
+            .expect("the crafted planks left the crafter");
+        assert_eq!(produced.stack.count, 4);
+        assert_eq!(produced.pos.2.floor() as i32, 7, "the drop is in front (north)");
+
+        // Losing power clears the triggered bit without crafting again.
+        world.set_block_with_props((8, 65, 8), lever,
+            &[("face", "floor"), ("facing", "north"), ("powered", "false")]);
+        world.tick_crafters();
+        assert!(!world.crafters[&pos].triggered);
+        assert_eq!(world.crafters[&pos].grid[4].count, 1, "no second craft");
+    }
+
+    #[test]
     fn cartography_scales_locks_and_clones_maps() {
         let mut world = BlockWorld::new(5200);
         let key = 560;
@@ -30994,6 +31209,99 @@ mod creative_mode_authority_tests {
 struct StonecutterMenuView<'a> {
     rt: &'a mut crate::crafting::StonecutterRuntime,
     inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+/// `CrafterMenu`: grid slots 0..8, player slots 9..44, non-interactive result 45.
+struct CrafterMenuView<'a> {
+    runtime: &'a mut crate::crafting::CrafterRuntime,
+    inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+impl CrafterMenuView<'_> {
+    fn inventory_slot(menu_slot: i16) -> Option<usize> {
+        match menu_slot {
+            9..=35 => Some((menu_slot + 27) as usize),
+            36..=44 => Some((menu_slot - 36) as usize),
+            _ => None,
+        }
+    }
+
+    fn menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+        match inv_slot {
+            9..=35 => Some(inv_slot as i16 - 27),
+            0..=8 => Some(inv_slot as i16 + 36),
+            _ => None,
+        }
+    }
+}
+
+impl crate::containers::SlotAccess for CrafterMenuView<'_> {
+    fn slot_count(&self) -> i16 { crate::containers::CRAFTER_RESULT_SLOT + 1 }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        if (0..9).contains(&menu_slot) {
+            return self.runtime.grid[menu_slot as usize].clone();
+        }
+        if menu_slot == crate::containers::CRAFTER_RESULT_SLOT {
+            return self.runtime.result.clone();
+        }
+        Self::inventory_slot(menu_slot)
+            .map(|i| self.inv.slot(i))
+            .unwrap_or(crate::inventory::Stack::EMPTY)
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        if (0..9).contains(&menu_slot) {
+            self.runtime.grid[menu_slot as usize] = stack;
+            return;
+        }
+        // `NonInteractiveResultSlot`: the result is derived and never written.
+        if menu_slot == crate::containers::CRAFTER_RESULT_SLOT { return; }
+        if let Some(i) = Self::inventory_slot(menu_slot) {
+            self.inv.set_slot(i, stack);
+        }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot > crate::containers::CRAFTER_RESULT_SLOT {
+            return false;
+        }
+        if (0..9).contains(&menu_slot) {
+            return self.runtime.can_place(menu_slot as usize, stack);
+        }
+        if menu_slot == crate::containers::CRAFTER_RESULT_SLOT { return false; }
+        true
+    }
+
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        if menu_slot < 0 || menu_slot > crate::containers::CRAFTER_RESULT_SLOT { return false; }
+        // The result slot cannot be picked up at all.
+        menu_slot != crate::containers::CRAFTER_RESULT_SLOT
+    }
+
+    fn is_result_slot(&self, menu_slot: i16) -> bool {
+        menu_slot == crate::containers::CRAFTER_RESULT_SLOT
+    }
+
+    fn take_result(&mut self, _menu_slot: i16, _carried: &mut crate::inventory::Stack) -> Vec<i16> {
+        // `NonInteractiveResultSlot` never hands its stack to the cursor.
+        Vec::new()
+    }
+
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let player = 9..crate::containers::CRAFTER_RESULT_SLOT;
+        match from {
+            0..=8 => player.collect(),
+            9..=44 => (0..9).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> { Self::menu_slot_of_inventory(inv_slot) }
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack { self.inv.slot(inv_slot) }
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
+    }
 }
 
 /// `CartographyTableMenu`: MAP(0), ADDITIONAL(1), RESULT(2) then 36 slots.

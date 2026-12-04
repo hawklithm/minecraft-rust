@@ -400,6 +400,99 @@ impl WorkbenchRuntime {
 
 /// R04.3a: `StonecutterMenu` (MenuType 24) — INPUT(0) + RESULT(1) + 36 player.
 /// There is no block entity: the ingredient is returned when the menu closes
+/// `CrafterBlockEntity` (MenuType 7, `crafter_3x3`): a 3x3 grid whose per-slot
+/// enable flags and triggered bit are `ContainerData` 0..8 and 9.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrafterRuntime {
+    pub grid: [Stack; 9],
+    pub result: Stack,
+    /// `ContainerData` 0..8: true means the slot is disabled.
+    pub slot_disabled: [bool; 9],
+    /// `ContainerData` 9: the redstone triggered bit.
+    pub triggered: bool,
+}
+
+impl Default for CrafterRuntime {
+    fn default() -> Self {
+        Self {
+            grid: [Stack::EMPTY; 9],
+            result: Stack::EMPTY,
+            slot_disabled: [false; 9],
+            triggered: false,
+        }
+    }
+}
+
+impl CrafterRuntime {
+    /// `CrafterMenu.refreshRecipeResult`.
+    pub fn refresh(&mut self) -> bool {
+        let next = match find_result_3x3(&self.grid) {
+            Some((item, count)) => Stack::of(item, count),
+            None => Stack::EMPTY,
+        };
+        let changed = next != self.result;
+        self.result = next;
+        changed
+    }
+
+    /// `CrafterBlockEntity.canPlaceItem`: a disabled slot accepts nothing, and
+    /// a stack may not create a smaller-stack duplicate later in the grid.
+    pub fn can_place(&self, slot: usize, stack: &Stack) -> bool {
+        if slot >= 9 || self.slot_disabled[slot] || stack.is_empty() {
+            return false;
+        }
+        let current = &self.grid[slot];
+        if current.count >= current.max_stack_size() {
+            return false;
+        }
+        if current.is_empty() {
+            return true;
+        }
+        // `smallerStackExist`: a later enabled slot already holds the same item
+        // with a smaller count, so this slot must not grow.
+        for index in (slot + 1)..9 {
+            if self.slot_disabled[index] || self.grid[index].is_empty() {
+                continue;
+            }
+            if self.grid[index].same_item(stack) && self.grid[index].count < current.count {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `CrafterBlockEntity.setSlotState` through the menu's `setSlotState`.
+    pub fn set_slot_enabled(&mut self, slot: usize, enabled: bool) -> bool {
+        if slot >= 9 || self.slot_disabled[slot] == !enabled {
+            return false;
+        }
+        self.slot_disabled[slot] = !enabled;
+        true
+    }
+
+    /// `CrafterBlock.dispenseFrom`: the recipe result and the per-slot shrink.
+    pub fn dispense(&mut self) -> Option<(Stack, Vec<usize>)> {
+        self.refresh();
+        if self.result.is_empty() {
+            return None;
+        }
+        let produced = self.result.clone();
+        let mut consumed = Vec::new();
+        for (index, slot) in self.grid.iter_mut().enumerate() {
+            if slot.is_empty() {
+                continue;
+            }
+            slot.count = slot.count.saturating_sub(1);
+            if slot.count == 0 {
+                *slot = Stack::EMPTY;
+            }
+            consumed.push(index);
+        }
+        self.refresh();
+        Some((produced, consumed))
+    }
+}
+
 /// (`StonecutterMenu#removed` -> `clearContainer`).
 #[derive(Debug, Clone)]
 pub struct StonecutterRuntime {
@@ -638,5 +731,48 @@ mod tests {
         assert!(SHAPED.len() > 700);
         assert!(SHAPELESS.len() > 200);
         assert!(!CELL_SETS.is_empty());
+    }
+
+    #[test]
+    fn crafter_grid_matches_recipes_and_dispenses_one_of_each_input() {
+        let mut crafter = CrafterRuntime::default();
+        // oak_planks.json: shapeless {#minecraft:oak_logs} -> 4
+        crafter.grid[4] = s("oak_log", 2);
+        crafter.refresh();
+        assert_eq!(crafter.result, s("oak_planks", 4),
+            "the crafter 3x3 matches the same recipe table");
+        let (produced, consumed) = crafter.dispense().expect("the recipe dispenses");
+        assert_eq!(produced, s("oak_planks", 4));
+        assert_eq!(consumed, vec![4], "only the filled slot is consumed");
+        assert_eq!(crafter.grid[4], s("oak_log", 1), "one input is used per craft");
+        // An empty grid has no result and dispenses nothing.
+        crafter.grid = [Stack::EMPTY; 9];
+        assert!(crafter.dispense().is_none());
+    }
+
+    #[test]
+    fn crafter_slot_flags_and_placement_follow_the_native_rules() {
+        let mut crafter = CrafterRuntime::default();
+        assert!(crafter.can_place(0, &s("oak_log", 1)));
+        // A disabled slot accepts nothing.
+        assert!(crafter.set_slot_enabled(0, false));
+        assert!(crafter.slot_disabled[0]);
+        assert!(!crafter.can_place(0, &s("oak_log", 1)));
+        assert!(!crafter.set_slot_enabled(0, false), "no-op toggles report false");
+        assert!(crafter.set_slot_enabled(0, true));
+        // A full slot rejects more of the same item.
+        crafter.grid[1] = s("oak_log", 64);
+        assert!(!crafter.can_place(1, &s("oak_log", 1)), "the slot is full");
+        // `smallerStackExist`: a later enabled slot with a smaller count of the
+        // same item blocks growth here.
+        crafter.grid[2] = s("oak_log", 5);
+        crafter.grid[3] = s("oak_log", 2);
+        assert!(!crafter.can_place(2, &s("oak_log", 1)),
+            "a later slot already holds a smaller stack");
+        assert!(crafter.can_place(3, &s("oak_log", 1)),
+            "the last smaller stack may still grow");
+        // A disabled later slot does not block.
+        crafter.set_slot_enabled(3, false);
+        assert!(crafter.can_place(2, &s("oak_log", 1)));
     }
 }

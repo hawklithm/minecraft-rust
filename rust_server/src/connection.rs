@@ -5086,6 +5086,41 @@ async fn configuration_stage(
 
                     // `EnchantmentMenu`: item/lapis slots plus the three
                     // derived offers (`enchantment` MenuType 13).
+                    let crafter_menu = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        world.open_menu(player_key)
+                            .filter(|m| m.kind == crate::containers::MenuKind::Crafter)
+                            .map(|m| m.container_id)
+                    };
+                    if let Some(container_id) = crafter_menu {
+                        let outcome = {
+                            let mut world =
+                                state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            world.click_crafter(player_key, &click)
+                        };
+                        let Some(outcome) = outcome else {
+                            continue;
+                        };
+                        for (slot, stack) in &outcome.updates {
+                            let payload = crate::inventory::encode_set_slot(
+                                container_id, outcome.state_id, *slot as i32, stack);
+                            let _ = conn.write_packet_plain(CB_CONTAINER_SET_SLOT, &payload).await;
+                        }
+                        if outcome.applied || outcome.needs_full_resync() {
+                            {
+                                let mut world =
+                                    state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(inv) = world.inventories.get_mut(&player_key) {
+                                    inv.dirty = true;
+                                }
+                            }
+                            sync_menu(conn, &state, player_key).await;
+                            sync_inventory(conn, &state, player_key).await;
+                        }
+                        sync_crafter_data(conn, &state, player_key).await;
+                        continue;
+                    }
+
                     let cartography_menu = {
                         let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         world.open_menu(player_key)
@@ -9021,6 +9056,28 @@ async fn sync_loom_data(conn: &mut GameConnection, state: &Arc<ServerState>, pla
             menu.container_id, 0, selected as i16 as u16)
     };
     let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
+}
+
+/// `CrafterMenu.addDataSlots`: 0..8 slot disabled flags, 9 the triggered bit.
+async fn sync_crafter_data(conn: &mut GameConnection, state: &Arc<ServerState>, player_key: u64) {
+    let payloads = {
+        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(menu) = world.open_menu(player_key) else {
+            return;
+        };
+        if menu.kind != crate::containers::MenuKind::Crafter {
+            return;
+        }
+        let Some(values) = world.crafter_data(player_key) else { return };
+        values.into_iter().enumerate()
+            .map(|(index, value)| {
+                crate::furnace::encode_container_set_data(menu.container_id, index as u16, value)
+            })
+            .collect::<Vec<_>>()
+    };
+    for payload in payloads {
+        let _ = conn.write_packet_plain(CB_CONTAINER_SET_DATA, &payload).await;
+    }
 }
 
 /// `BeaconMenu.addDataSlots`: levels, then the encoded primary/secondary effect
