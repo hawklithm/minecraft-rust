@@ -3491,6 +3491,7 @@ async fn configuration_stage(
                             &payload,
                         )
                     } {
+                    if let Some(player) = sim_player.as_mut() { player.sprinting = dispatched.sprinting; }
                     if std::env::var_os("MC_DEBUG_INTERACT").is_some() {
                         let describe = |id: Option<u32>| id.map_or_else(
                             || "unloaded".to_string(),
@@ -5814,9 +5815,12 @@ mod piercing_sb_attack_gate_tests {
         let mut packet = vec![8];
         packet.extend_from_slice(&0u64.to_be_bytes());
         packet.extend_from_slice(&[0, 0]);
+        world.set_player_sprinting(attacker, true);
         assert!(super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, false, &packet).is_none());
+        assert!(world.player_is_sprinting(attacker), "unloaded client does not change sprint state");
         assert_eq!(world.player_vitals(victim).unwrap().health, 20.0);
-        super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, true, &packet).unwrap();
+        let result = super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, true, &packet).unwrap();
+        assert!(!result.sprinting, "connection receives the state after the stab push");
         assert!(world.player_vitals(victim).unwrap().health < 20.0, "first player hit");
         let victim_id = world.player_entity_ids[&victim];
         let velocity = super::piercing_knockback((0.0, 0.4, 0.4), 0.0, 0.0, true);
@@ -5831,9 +5835,11 @@ mod piercing_sb_attack_gate_tests {
         assert_eq!(world.mob_vitals[&id].health, mob_health);
         world.attack_ticks.insert(attacker, 100);
         world.set_block((8, 101, 10), crate::worldgen::STONE);
+        world.set_player_sprinting(attacker, true);
         world.vitals.get_mut(&victim).unwrap().damage_cooldown = 0.0;
         world.mob_vitals.get_mut(&id).unwrap().damage_cooldown = 0.0;
-        super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, true, &packet).unwrap();
+        let result = super::dispatch_player_action_payload(&mut world, &mut interaction, attacker, true, &packet).unwrap();
+        assert!(result.sprinting, "a blocked stab does not stop sprinting");
         assert_eq!(world.player_vitals(victim).unwrap().health, victim_health, "wall blocks the ray");
         assert_eq!(world.mob_vitals[&id].health, mob_health);
         world.set_block((8, 101, 10), crate::worldgen::AIR);
@@ -7361,6 +7367,7 @@ async fn sync_vitals(
 }
 
 struct PlayerActionDispatch {
+    sprinting: bool,
     packet: crate::block_interaction::PlayerAction,
     mode: crate::vitals::GameMode,
     before: Option<u32>,
@@ -7426,7 +7433,7 @@ fn dispatch_player_action_payload(
         queue_player_hands_equipment_update(world, player_key);
     }
     let after = block_action.then(|| world.block(packet.pos)).flatten();
-    Some(PlayerActionDispatch { packet, mode, before, after, effects })
+    Some(PlayerActionDispatch { sprinting: world.player_is_sprinting(player_key), packet, mode, before, after, effects })
 }
 
 fn decode_use_item_payload(payload: &[u8]) -> Option<(u32, u32, f32, f32)> {

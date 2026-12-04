@@ -6296,6 +6296,10 @@ impl BlockWorld {
         self.player_shift_key_down.contains(&key)
     }
 
+    pub(crate) fn player_is_sprinting(&self, key: u64) -> bool {
+        self.player_sprinting.contains(&key)
+    }
+
     pub(crate) fn set_player_sprinting(&mut self, key: u64, sprinting: bool) {
         if sprinting {
             self.player_sprinting.insert(key);
