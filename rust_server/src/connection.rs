@@ -6304,10 +6304,10 @@ fn queue_pickup_outcome_for_world(
 fn queue_damage_events_for_world(world: &mut crate::block_interaction::BlockWorld) {
     for event in world.take_all_damage_events() {
         let victim = event.victim;
-        if !event.combat_packets_broadcast && !event.outcome.took_full_damage {
+        if !event.combat_packets_broadcast && !event.outcome.took_full_damage && !event.outcome.died {
             continue;
         }
-        if !event.combat_packets_broadcast {
+        if !event.combat_packets_broadcast && event.outcome.took_full_damage {
             let payload = crate::damage::encode_damage_event(
                 event.entity_id,
                 &event.source,
@@ -6331,9 +6331,28 @@ fn queue_damage_events_for_world(world: &mut crate::block_interaction::BlockWorl
                 );
                 world.send_to(victim, CB_ENTITY_EVENT, payload);
             }
-            if let Some(name) = world.player_names.get(&victim).cloned() {
-                let text = crate::death::death_message(&name, event.source.type_name);
-                world.send_to(victim, CB_SYSTEM_CHAT, crate::death::encode_system_chat(&text));
+            // ServerPlayer.die always sends the victim a combat-kill packet;
+            // SHOW_DEATH_MESSAGES controls its text and the global chat message.
+            let show_message = !matches!(
+                world.game_rules.get("minecraft:show_death_messages"),
+                Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))
+            );
+            let name = world.player_names.get(&victim).map(String::as_str).unwrap_or("Player");
+            let attacker_name = event.source.cause_entity.and_then(|id| {
+                world.player_entity_ids.iter().find_map(|(key, entity)|
+                    (*entity as i32 == id).then(|| world.player_names.get(key)).flatten())
+            });
+            let text = if !show_message {
+                String::new()
+            } else if event.source.type_name == "player_attack" && attacker_name.is_some() {
+                format!("{name} was slain by {}", attacker_name.unwrap())
+            } else {
+                crate::death::death_message(name, event.source.type_name)
+            };
+            let payload = crate::game_packets_extra::encode_player_combat_kill(event.entity_id as u32, &text);
+            world.send_to(victim, crate::game_packets_data::CB_PLAYER_COMBAT_KILL, payload);
+            if show_message {
+                world.broadcast(CB_SYSTEM_CHAT, crate::death::encode_system_chat(&text));
             }
             // record_death queues the spawned items for the shared broadcast below.
             world.record_death(victim);
@@ -14068,6 +14087,76 @@ mod shutdown_socket_tests {
         assert!(super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true).is_none());
         assert_eq!(world.player_vitals(victim).unwrap().health, health);
         assert!(world.take_damage_events(victim).is_empty());
+    }
+
+    #[test]
+    fn player_melee_death_sends_kill_packet_and_drops_once_with_death_rule() {
+        for show_message in [true, false] {
+            let mut world = crate::block_interaction::BlockWorld::new(12);
+            world.get_or_generate(0, 0);
+            let (attacker, victim, observer) = (21, 22, 23);
+            for (key, name, x) in [(attacker, "Alex", 8.0), (victim, "Steve", 9.0), (observer, "Observer", 10.0)] {
+                world.set_player_pos(key, (x, 65.0, 8.0));
+                world.register_player_name(key, name);
+                world.join_vitals(key);
+                world.join_inventory(key);
+                world.join_player_entity(key);
+                world.register_broadcast_listener(key);
+                world.set_player_tracked_chunks(key, &[(0, 0)].into_iter().collect());
+            }
+            if !show_message {
+                world.apply_game_rule("show_death_messages", Some("false")).unwrap();
+            }
+            let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+            world.inventories.get_mut(&victim).unwrap().set_slot(0, crate::inventory::Stack::of(stone, 2));
+            world.vitals.get_mut(&victim).unwrap().health = 0.1;
+            let attacker_id = world.player_entity_ids[&attacker];
+            let victim_id = world.player_entity_ids[&victim];
+            assert_eq!(super::sb_attack_admission(&world, attacker, victim_id, false), super::AttackAdmission::Admitted);
+            assert!(super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true).unwrap().died);
+            super::queue_damage_events_for_world(&mut world);
+            let expected = if show_message { "Steve was slain by Alex" } else { "" };
+            for key in [attacker, victim, observer] {
+                let packets = world.take_broadcast(key);
+                let kills: Vec<_> = packets.iter().filter(|(id, _)| *id == crate::game_packets_data::CB_PLAYER_COMBAT_KILL).collect();
+                assert_eq!(kills.len(), usize::from(key == victim));
+                if key == victim {
+                    assert_eq!(kills[0].1, crate::game_packets_extra::encode_player_combat_kill(victim_id, expected));
+                }
+                assert_eq!(packets.iter().filter(|(id, _)| *id == CB_SYSTEM_CHAT).count(), usize::from(show_message));
+            }
+            assert!(world.inventories[&victim].slot(0).is_empty());
+            assert_eq!(world.dropped_items.len(), 1);
+            assert_eq!(world.dropped_items.values().next().unwrap().stack.count, 2);
+            super::queue_damage_events_for_world(&mut world);
+            assert_eq!(world.dropped_items.len(), 1);
+            assert!(world.take_broadcast(victim).is_empty());
+        }
+    }
+
+    #[test]
+    fn lethal_increment_during_damage_cooldown_still_finishes_death() {
+        let mut world = crate::block_interaction::BlockWorld::new(12);
+        let victim = 22;
+        world.set_player_pos(victim, (8.0, 65.0, 8.0));
+        world.register_player_name(victim, "Steve");
+        world.join_vitals(victim).health = 2.0;
+        world.join_inventory(victim);
+        world.join_player_entity(victim);
+        world.register_broadcast_listener(victim);
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        world.inventories.get_mut(&victim).unwrap().set_slot(0, crate::inventory::Stack::of(stone, 1));
+        let source = crate::damage::DamageSource::of_type("generic");
+        assert!(!world.hurt_player(victim, 1.0, &source).unwrap().died);
+        super::queue_damage_events_for_world(&mut world);
+        world.take_broadcast(victim);
+        let outcome = world.hurt_player(victim, 3.0, &source).unwrap();
+        assert!(!outcome.took_full_damage && outcome.died);
+        super::queue_damage_events_for_world(&mut world);
+        let packets = world.take_broadcast(victim);
+        assert_eq!(packets.iter().filter(|(id, _)| *id == crate::game_packets_data::CB_PLAYER_COMBAT_KILL).count(), 1);
+        assert!(world.inventories[&victim].slot(0).is_empty());
+        assert_eq!(world.dropped_items.len(), 1);
     }
 
     #[test]
