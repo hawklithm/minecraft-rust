@@ -401,7 +401,7 @@ fn nether_wastes_material(
     None
 }
 
-fn apply_nether_wastes_material_rules(
+fn apply_nether_material_rules(
     sections: &mut [WorldSection],
     sampler: &crate::density_dag::NetherDensitySampler,
     chunk_x: i32,
@@ -414,6 +414,17 @@ fn apply_nether_wastes_material_rules(
         return Err("Native Nether Wastes material IDs are not registered".into());
     };
     let wastes_biome = crate::biome_registry::id("nether_wastes");
+    let basalt_biome = crate::biome_registry::id("basalt_deltas");
+    let valley_biome = crate::biome_registry::id("soul_sand_valley");
+    let crimson_biome = crate::biome_registry::id("crimson_forest");
+    let warped_biome = crate::biome_registry::id("warped_forest");
+    let basalt = block_id("basalt").ok_or("missing basalt")?;
+    let blackstone = block_id("blackstone").ok_or("missing blackstone")?;
+    let soul_soil = block_id("soul_soil").ok_or("missing soul soil")?;
+    let crimson_nylium = block_id("crimson_nylium").ok_or("missing crimson nylium")?;
+    let warped_nylium = block_id("warped_nylium").ok_or("missing warped nylium")?;
+    let nether_wart = block_id("nether_wart_block").ok_or("missing nether wart block")?;
+    let warped_wart = block_id("warped_wart_block").ok_or("missing warped wart block")?;
     let surface_factory = legacy_material_rule_random_factory(sampler.seed(), "minecraft:surface");
     let min_y = sampler.min_y();
     let max_y = min_y + noise_height;
@@ -421,10 +432,6 @@ fn apply_nether_wastes_material_rules(
         for x in 0..16usize {
             let world_x = chunk_x * 16 + x as i32;
             let world_z = chunk_z * 16 + z as i32;
-            let has_wastes_biome = sections.iter().take((noise_height as usize + 15) / 16).any(|section| {
-                (0..4).any(|yq| section.biomes[WorldSection::biome_index(x, yq * 4, z)] == wastes_biome)
-            });
-            if !has_wastes_biome { continue; }
             let surface_noise = sampler.sample_material_noise("surface", world_x, 0, world_z)? as f64;
             let positional = positional_seed(world_x, 0, world_z) ^ surface_factory;
             let mut random = crate::core::LegacyRandom::new(positional);
@@ -439,24 +446,49 @@ fn apply_nether_wastes_material_rules(
                 if block_at(y) != AIR { top_y = y; }
             }
             let contexts = nether_column_material_contexts(min_y, top_y, surface_depth, block_at);
-            let soul_sand_noise = sampler.sample_material_noise("soul_sand_layer", world_x, 0, world_z)?;
-            let gravel_noise = sampler.sample_material_noise("gravel_layer", world_x, 0, world_z)?;
+            let mut noises = std::collections::HashMap::new();
             for context in contexts {
                 let relative_y = (context.y - min_y) as usize;
                 let section = &mut sections[relative_y / 16];
                 let biome_index = WorldSection::biome_index(x, relative_y % 16, z);
-                if section.biomes[biome_index] != wastes_biome { continue; }
+                let biome = section.biomes[biome_index];
                 let block = section.get(x, relative_y % 16, z);
-                // The earlier Native bedrock rules own these blocks.
-                if block == BEDROCK { continue; }
-                if let Some(result) = nether_wastes_material(
-                    context, soul_sand_noise, gravel_noise, soul_sand, gravel, netherrack,
-                ) {
-                    section.set(x, relative_y % 16, z, result);
+                // Bedrock and the upper cap precede biome rules in the native sequence.
+                if block == BEDROCK || context.y >= max_y - 1 - 5 { continue; }
+                let mut noise = |name: &'static str| -> Result<f32, String> {
+                    if let Some(value) = noises.get(name) { return Ok(*value); }
+                    let value = sampler.sample_material_noise(name, world_x, 0, world_z)?;
+                    noises.insert(name, value);
+                    Ok(value)
+                };
+                let under_floor = context.stone_depth_above <= 1 + context.surface_depth;
+                let under_ceiling = context.stone_depth_below <= 1 + context.surface_depth;
+                let on_floor = context.stone_depth_above <= 1;
+                let y_with_depth = context.y + context.stone_depth_above;
+                let gravel_patch = || y_with_depth >= 30 && y_with_depth < 35;
+                let result = if biome == basalt_biome && under_ceiling {
+                    basalt
+                } else if biome == valley_biome && under_ceiling {
+                    if noise("nether_state_selector")? >= 0.0 { soul_sand } else { soul_soil }
+                } else if (biome == basalt_biome || biome == valley_biome) && under_floor {
+                    if gravel_patch() && noise("patch")? >= -0.012 { gravel }
+                    else if biome == basalt_biome {
+                        if noise("nether_state_selector")? >= 0.0 { basalt } else { blackstone }
+                    } else if noise("nether_state_selector")? >= 0.0 { soul_sand } else { soul_soil }
+                } else if on_floor && context.y < 32 && context.surface_depth <= 0 {
+                    LAVA
+                } else if on_floor && context.y >= 31 && (biome == crimson_biome || biome == warped_biome)
+                    && noise("netherrack")? < 0.54 {
+                    if biome == crimson_biome {
+                        if noise("nether_wart")? >= 1.17 { nether_wart } else { crimson_nylium }
+                    } else if noise("nether_wart")? >= 1.17 { warped_wart } else { warped_nylium }
+                } else if biome == wastes_biome {
+                    nether_wastes_material(context, noise("soul_sand_layer")?, noise("gravel_layer")?,
+                        soul_sand, gravel, netherrack).unwrap_or(netherrack)
                 } else {
-                    // Native's final Nether rule is netherrack.
-                    section.set(x, relative_y % 16, z, netherrack);
-                }
+                    netherrack
+                };
+                section.set(x, relative_y % 16, z, result);
             }
         }
     }
@@ -745,7 +777,7 @@ pub fn generate_nether_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChun
         }
     }
 
-    apply_nether_wastes_material_rules(
+    apply_nether_material_rules(
         &mut sections, &sampler, chunk_x, chunk_z, sampler.height(),
     ).expect("pinned Nether Wastes material noises must evaluate");
 
@@ -2121,11 +2153,55 @@ mod tests {
         let index = WorldSection::biome_index(2, 0, 3);
         sections[8].biomes[index] = wastes;
 
-        apply_nether_wastes_material_rules(&mut sections, &sampler, 0, 0, 128).unwrap();
+        apply_nether_material_rules(&mut sections, &sampler, 0, 0, 128).unwrap();
         assert_eq!(sections[1].get(2, 15, 3), netherrack,
             "same column's non-Wastes quart must not enter the Wastes branch");
         assert_eq!(sections[8].get(2, 0, 3), netherrack,
             "noise-range upper section at y=128 must remain outside material pass");
+    }
+
+    #[test]
+    fn nether_surface_pass_applies_all_four_biome_materials_to_real_sections() {
+        let sampler = crate::density_dag::NetherDensitySampler::new(42).unwrap();
+        let mut sections: Vec<_> = (0..16).map(|y| WorldSection::empty(y)).collect();
+        let netherrack = block_id("netherrack").unwrap();
+        let cases = [(0usize, "basalt_deltas"), (4, "soul_sand_valley"),
+            (8, "crimson_forest"), (12, "warped_forest")];
+        for (x, biome) in cases {
+            for y in 35..=40 { sections[y / 16].set(x, y % 16, 0, netherrack); }
+            let index = WorldSection::biome_index(x, 8, 0);
+            sections[2].biomes[index] = crate::biome_registry::id(biome);
+        }
+        apply_nether_material_rules(&mut sections, &sampler, 0, 0, 128).unwrap();
+        for (x, biome) in cases {
+            let actual = sections[2].get(x, 8, 0);
+            let selector = sampler.sample_material_noise("nether_state_selector", x as i32, 0, 0).unwrap();
+            let netherrack_noise = sampler.sample_material_noise("netherrack", x as i32, 0, 0).unwrap();
+            let wart_noise = sampler.sample_material_noise("nether_wart", x as i32, 0, 0).unwrap();
+            let expected = match biome {
+                "basalt_deltas" => if selector >= 0.0 { "basalt" } else { "blackstone" },
+                "soul_sand_valley" => if selector >= 0.0 { "soul_sand" } else { "soul_soil" },
+                "crimson_forest" => if netherrack_noise >= 0.54 { "netherrack" } else if wart_noise >= 1.17 { "nether_wart_block" } else { "crimson_nylium" },
+                "warped_forest" => if netherrack_noise >= 0.54 { "netherrack" } else if wart_noise >= 1.17 { "warped_wart_block" } else { "warped_nylium" },
+                _ => unreachable!(),
+            };
+            assert_eq!(actual, block_id(expected).unwrap(), "{biome} at {x}");
+        }
+    }
+
+    #[test]
+    fn nether_generated_chunks_contain_non_wastes_surface_materials() {
+        let surface_blocks = ["basalt", "blackstone", "soul_soil", "crimson_nylium", "warped_nylium"]
+            .map(|name| block_id(name).unwrap());
+        let mut found = false;
+        for (x, z) in [(0, 0), (8, 0), (-8, 0), (0, 8), (0, -8)] {
+            let chunk = generate_nether_chunk(x, z, 42);
+            if chunk.sections.iter().any(|section| section.blocks.iter().any(|block| surface_blocks.contains(block))) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "real Nether chunk generation must publish biome surface blocks");
     }
 
     #[test]
