@@ -640,7 +640,7 @@ mod tests {
         }
 
         let root = test_dir("cold");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join("region")).unwrap();
         let mut legacy = BlockWorld::with_storage(42, &root);
         legacy.try_get_or_generate(0, 0).unwrap();
         assert!(legacy.set_block((1, 100, 2), crate::worldgen::DEEPSLATE));
@@ -674,9 +674,26 @@ mod tests {
     }
 
     #[test]
+    fn production_world_set_uses_native_overworld_path_for_new_worlds() {
+        let root = test_dir("native_overworld");
+        let mut overworld = BlockWorld::with_storage(42, &root);
+        overworld.try_get_or_generate(0, 0).unwrap();
+        assert!(overworld.set_block((1, 100, 2), crate::worldgen::DEEPSLATE));
+        let mut worlds = WorldSet::from_legacy_overworld(overworld);
+        worlds.save_chunk(DimensionKey::TheNether, &external_nether_chunk()).unwrap();
+        worlds.save_world().unwrap();
+        drop(worlds);
+        assert!(root.join("dimensions/minecraft/overworld/region/r.0.0.mca").is_file());
+        assert!(root.join("dimensions/minecraft/the_nether/region/r.0.0.mca").is_file());
+        assert!(!root.join("region").exists());
+        assert_reopened_world(&root);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
     fn missing_nether_mcc_fails_closed_without_changing_legacy_overworld() {
         let root = test_dir("missing_mcc");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(root.join("region")).unwrap();
         let mut legacy = BlockWorld::with_storage(42, &root);
         legacy.try_get_or_generate(0, 0).unwrap();
         assert!(legacy.set_block((1, 100, 2), crate::worldgen::DEEPSLATE));

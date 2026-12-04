@@ -204,6 +204,34 @@ pub fn region_dir(root: &Path) -> PathBuf {
     root.join("region")
 }
 
+// Keep legacy worlds in place and never silently choose between two populated
+// Overworld stores. New worlds use DimensionType.getStorageFolder in 26.3.
+fn select_overworld_region_root(root: &Path) -> Result<PathBuf, String> {
+    fn inspect(path: &Path) -> Result<(bool, bool), String> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((false, false)),
+            Err(error) => return Err(format!("inspect {}: {error}", path.display())),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(format!("Overworld region path is not an ordinary directory: {}", path.display()));
+        }
+        let mut entries = std::fs::read_dir(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+        let populated = entries.next().transpose().map_err(|error| format!("read {}: {error}", path.display()))?.is_some();
+        Ok((true, populated))
+    }
+    let legacy = region_dir(root);
+    let native = DimensionKey::Overworld.region_root(root);
+    let (legacy_exists, legacy_has_data) = inspect(&legacy)?;
+    let (native_exists, native_has_data) = inspect(&native)?;
+    if legacy_has_data && native_has_data {
+        return Err(format!("both legacy and Native Overworld region directories contain data: {} and {}",
+            legacy.display(), native.display()));
+    }
+    Ok(if legacy_has_data { legacy } else if native_has_data || native_exists { native }
+        else if legacy_exists { legacy } else { native })
+}
+
 /// Dimension keys supported by the Native dimension-region storage seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DimensionKey {
@@ -1478,6 +1506,7 @@ pub struct WorldStorage {
     pub component_context:std::sync::Arc<component_core::registry_context::RegistryContext>,
     player_load_errors:BTreeMap<String,String>,
     root: PathBuf,
+    region_root: PathBuf,
     regions: BTreeMap<(i32, i32), RegionFile>,
     /// Regions whose in-memory image differs from the file on disk.
     dirty: BTreeMap<(i32, i32), ()>,
@@ -1805,6 +1834,7 @@ impl WorldStorage {
         preset: crate::world_gen_saved_data::WorldPreset,
     ) -> Result<Self, String> {
         let root = root.as_ref().to_path_buf();
+        let region_root = select_overworld_region_root(&root)?;
         let stored = Self::read_level_checked(&root)?;
         let level_created = stored.is_none();
         let fallback_seed = if level_created {
@@ -1841,12 +1871,13 @@ impl WorldStorage {
                 pitch: 0.0,
             };
         }
-        std::fs::create_dir_all(region_dir(&root))
+        std::fs::create_dir_all(&region_root)
             .map_err(|error| format!("create region directory: {error}"))?;
         if missing { world_gen.save(&path)?; }
         let mut storage = WorldStorage {
             component_context:Default::default(),player_load_errors:BTreeMap::new(),
             root,
+            region_root,
             regions: BTreeMap::new(),
             dirty: BTreeMap::new(),
             level,
@@ -1893,7 +1924,18 @@ impl WorldStorage {
     }
 
     fn region_path(&self, region: (i32, i32)) -> PathBuf {
-        region_dir(&self.root).join(region_file_name(region.0, region.1))
+        self.region_root.join(region_file_name(region.0, region.1))
+    }
+
+    pub fn overworld_region_root(&self) -> &Path { &self.region_root }
+
+    fn validate_region_root(&self) -> Result<(), String> {
+        let selected = select_overworld_region_root(&self.root)?;
+        if selected != self.region_root {
+            return Err(format!("Overworld region layout changed while world was open: {} -> {}",
+                self.region_root.display(), selected.display()));
+        }
+        Ok(())
     }
 
     pub fn read_level_checked(root: &Path) -> Result<Option<LevelData>, String> {
@@ -2321,7 +2363,8 @@ impl WorldStorage {
     /// empty one. A legacy 16x16-folded header or a damaged record therefore
     /// cannot be mistaken for a cold chunk and regenerated over.
     fn load_region_checked(&self, region: (i32, i32)) -> Result<RegionFile, String> {
-        load_region_checked_at(&region_dir(&self.root), region, self.level.seed as u64, self.dimension_profile)
+        self.validate_region_root()?;
+        load_region_checked_at(&self.region_root, region, self.level.seed as u64, self.dimension_profile)
     }
 
     fn region_mut(&mut self, region: (i32, i32)) -> Result<&mut RegionFile, String> {
@@ -2340,6 +2383,7 @@ impl WorldStorage {
         chunk_x: i32,
         chunk_z: i32,
     ) -> Result<Option<(WorldChunk, bool)>, String> {
+        self.validate_region_root()?;
         let region = region_of(chunk_x, chunk_z);
         let slot = chunk_slot(chunk_x, chunk_z);
         let path = self.region_path(region);
@@ -2352,7 +2396,9 @@ impl WorldStorage {
         })? else { return Ok(None) };
         let compound = chunk_nbt::chunk_from_bytes(&raw)
             .map_err(|error| format!("decode chunk NBT ({chunk_x},{chunk_z}): {error:?}"))?;
-        let chunk = WorldChunk::from_full_chunk_nbt_with_profile(&compound, self.level.seed as u64, self.dimension_profile)
+        let chunk = if self.region_root == DimensionKey::Overworld.region_root(&self.root) {
+            WorldChunk::from_full_chunk_nbt_native_with_profile(&compound, self.level.seed as u64, self.dimension_profile)
+        } else { WorldChunk::from_full_chunk_nbt_with_profile(&compound, self.level.seed as u64, self.dimension_profile) }
             .map_err(|error| format!("decode chunk ({chunk_x},{chunk_z}): {error}"))?;
         self.chunks_loaded += 1;
         Ok(Some((chunk, external)))
@@ -2372,9 +2418,15 @@ impl WorldStorage {
 
     /// Serialize and place a chunk into its region image (no disk write yet).
     pub fn save_chunk(&mut self, chunk: &WorldChunk) -> Result<(), String> {
+        self.validate_region_root()?;
         let region = region_of(chunk.x, chunk.z);
         let slot = chunk_slot(chunk.x, chunk.z);
-        let raw = chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt());
+        let mut nbt = chunk.try_to_full_chunk_nbt()?;
+        if self.region_root == DimensionKey::Overworld.region_root(&self.root) {
+            nbt.put_string("Status", "minecraft:full");
+            nbt.put_int("yPos", self.dimension_profile.min_y / 16);
+        }
+        let raw = chunk_nbt::chunk_bytes(&nbt);
         let file = self.region_mut(region)?;
         file.write_chunk(slot, &raw)?;
         self.dirty.insert(region, ());
@@ -2384,7 +2436,8 @@ impl WorldStorage {
 
     /// Write every dirty region image to disk.
     pub fn flush(&mut self) -> Result<(), String> {
-        flush_region_images(&region_dir(&self.root), &mut self.regions, &mut self.dirty)?;
+        self.validate_region_root()?;
+        flush_region_images(&self.region_root, &mut self.regions, &mut self.dirty)?;
         self.flushes += 1;
         Ok(())
     }
@@ -2674,6 +2727,38 @@ mod tests {
         std::fs::remove_dir_all(canonical_path).unwrap();
     }
 
+    #[test]
+    fn overworld_region_layout_selects_native_or_preserves_legacy_and_rejects_conflicts() {
+        for legacy in [false, true] {
+            let dir = temp_dir(if legacy { "layout_legacy" } else { "layout_native" });
+            if legacy { std::fs::create_dir_all(region_dir(&dir)).unwrap(); }
+            let expected = if legacy { region_dir(&dir) } else { DimensionKey::Overworld.region_root(&dir) };
+            let other = if legacy { DimensionKey::Overworld.region_root(&dir) } else { region_dir(&dir) };
+            let chunk = generate_chunk(0, 0, 42);
+            {
+                let mut storage = WorldStorage::open(&dir);
+                assert_eq!(storage.overworld_region_root(), expected);
+                storage.save_chunk(&chunk).unwrap();
+                storage.flush().unwrap();
+            }
+            let region = expected.join("r.0.0.mca");
+            let before = std::fs::read(&region).unwrap();
+            {
+                let mut storage = WorldStorage::open(&dir);
+                assert_eq!(storage.overworld_region_root(), expected);
+                assert_eq!(storage.load_chunk_checked(0, 0).unwrap().unwrap().level_chunk_payload(), chunk.level_chunk_payload());
+                std::fs::create_dir_all(&other).unwrap();
+                std::fs::write(other.join("other-region-marker"), b"preserve").unwrap();
+                assert!(storage.save_chunk(&chunk).is_err(), "layout conflict while open must reject writes");
+                assert!(storage.flush().is_err());
+            }
+            assert!(WorldStorage::try_open_with_seed(&dir, 42).is_err());
+            assert_eq!(std::fs::read(&region).unwrap(), before);
+            assert_eq!(std::fs::read(other.join("other-region-marker")).unwrap(), b"preserve");
+            remove_test_dir_safely(&dir);
+        }
+    }
+
     fn external_test_payload(x: i32, z: i32) -> Vec<u8> {
         let chunk = external_sized_world_chunk(x, z, 0x91E1_0DA5);
         chunk_nbt::chunk_bytes(&chunk.to_full_chunk_nbt())
@@ -2713,8 +2798,13 @@ mod tests {
             .expect("load Nether region").expect("Nether chunk exists");
         assert_eq!(overworld_chunk.sections[10].get(1, 4, 2), crate::worldgen::DEEPSLATE);
         assert_eq!(nether_chunk.sections[6].get(1, 4, 2), crate::worldgen::SAND);
-        let mut legacy = WorldStorage::open(root);
-        let legacy_chunk = legacy.load_chunk_checked(0, 0).unwrap().expect("legacy project chunk exists");
+        let mut legacy_file = std::fs::File::open(root.join("region/r.0.0.mca")).unwrap();
+        let legacy_region = RegionFile::from_reader_checked(&mut legacy_file, DEFAULT_VERSION).unwrap();
+        let (_, raw) = legacy_region.read_chunk_checked(chunk_slot(0, 0)).unwrap().unwrap();
+        let legacy_chunk = WorldChunk::from_full_chunk_nbt_with_profile(
+            &chunk_nbt::chunk_from_bytes(&raw).unwrap(), 42, crate::terrain::DimensionProfile::OVERWORLD,
+        ).unwrap();
+        assert!(WorldStorage::try_open_with_seed(root, 42).is_err(), "ambiguous Overworld roots must be rejected");
         assert_eq!(legacy_chunk.sections[10].get(1, 4, 2), crate::worldgen::GRASS_BLOCK);
         assert!(root.join("region/r.0.0.mca").is_file());
         assert!(root.join("dimensions/minecraft/overworld/region/r.0.0.mca").is_file());
@@ -2737,16 +2827,14 @@ mod tests {
                 .map_or(false, |name| name.starts_with("re_minecraft_e65_dimension_regions_")));
 
             assert_dimension_markers(&canonical_root);
-            let mut world = WorldStorage::open(&canonical_root);
-            assert_eq!(world.level_path(), canonical_root.join("level.dat"));
-            assert!(world.region_file_exists(0, 0), "legacy WorldStorage remains rooted at region/");
-            drop(world);
+            assert!(WorldStorage::try_open_with_seed(&canonical_root, 42).is_err());
             return;
         }
 
         let dir = temp_dir("dimension_regions");
         std::fs::create_dir_all(&dir).unwrap();
         let canonical_dir = std::fs::canonicalize(&dir).unwrap();
+        std::fs::create_dir_all(region_dir(&canonical_dir)).unwrap();
         let mut world = WorldStorage::open(&canonical_dir);
         world.save_player("DimTester", &StoredPlayer::default()).unwrap();
         let mut legacy_chunk = generate_chunk(0, 0, 42);
@@ -2911,7 +2999,7 @@ mod tests {
             "compressed fixture must exceed the inline sector threshold: {sectors_needed} sectors");
         let region_path = storage.region_path(region);
         std::fs::write(&region_path, file.to_file_bytes()).unwrap();
-        let external_path = region_dir(storage.root())
+        let external_path = storage.overworld_region_root()
             .join(crate::anvil::external_chunk_path(chunk_x, chunk_z));
         if let Some(bytes) = sidecar {
             std::fs::write(&external_path, bytes).unwrap();
@@ -3607,7 +3695,7 @@ mod tests {
         let mut storage = WorldStorage::open(&dir);
         let chunk = external_sized_world_chunk(2, 3, 0x5A17_2B31);
         storage.save_chunk(&chunk).expect("large chunk should be staged as external");
-        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        let sidecar = storage.overworld_region_root().join(crate::anvil::external_chunk_path(2, 3));
         assert!(!sidecar.exists(), "save_chunk only stages the in-memory update");
         storage.flush().unwrap();
         assert!(sidecar.metadata().unwrap().len() > 0);
@@ -3644,7 +3732,7 @@ mod tests {
                 external_test_payload_bytes(&loaded),
                 external_test_payload_bytes(&expected)
             );
-            let sidecar = region_dir(&canonical_root)
+            let sidecar = reopened.overworld_region_root()
                 .join(crate::anvil::external_chunk_path(2, 3));
             assert!(sidecar.metadata().unwrap().len() > 0, "child reads the persisted .mcc sidecar");
             return;
@@ -4031,7 +4119,7 @@ mod tests {
     #[test]
     fn legacy_world_storage_keeps_its_chunk_status_and_missing_y_pos_shape() {
         let root = temp_dir("legacy_chunk_ypos_status");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(region_dir(&root)).unwrap();
         let canonical_root = std::fs::canonicalize(&root).unwrap();
         let mut storage = WorldStorage::open(&canonical_root);
         storage.save_chunk(&generate_chunk(0, 0, 42)).unwrap();
@@ -4160,7 +4248,7 @@ mod tests {
         let mut storage = WorldStorage::open(&dir);
         storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
         storage.flush().unwrap();
-        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        let sidecar = storage.overworld_region_root().join(crate::anvil::external_chunk_path(2, 3));
         let old_payload = std::fs::read(&sidecar).unwrap();
         drop(storage);
 
@@ -4188,7 +4276,7 @@ mod tests {
         let mut storage = WorldStorage::open(&dir);
         storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
         storage.flush().unwrap();
-        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        let sidecar = storage.overworld_region_root().join(crate::anvil::external_chunk_path(2, 3));
         assert!(sidecar.exists());
 
         storage.save_chunk(&generate_chunk(2, 3, 42)).unwrap();
@@ -4210,7 +4298,7 @@ mod tests {
         let mut storage = WorldStorage::open(&dir);
         storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
         let region_path = storage.region_path(region_of(2, 3));
-        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        let sidecar = storage.overworld_region_root().join(crate::anvil::external_chunk_path(2, 3));
         std::fs::create_dir(&sidecar).unwrap();
         let marker = sidecar.join("preserve-me");
         std::fs::write(&marker, b"existing target tree").unwrap();
@@ -4236,7 +4324,7 @@ mod tests {
         let mut storage = WorldStorage::open(&dir);
         storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
         let region_path = storage.region_path(region_of(2, 3));
-        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        let sidecar = storage.overworld_region_root().join(crate::anvil::external_chunk_path(2, 3));
         std::fs::create_dir(&region_path).unwrap();
         let marker = region_path.join("preserve-me");
         std::fs::write(&marker, b"existing target tree").unwrap();
@@ -4264,7 +4352,7 @@ mod tests {
         storage.flush().unwrap();
         let region_path = storage.region_path(region_of(2, 3));
         let old_region_backup = region_path.with_extension("mca.backup");
-        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        let sidecar = storage.overworld_region_root().join(crate::anvil::external_chunk_path(2, 3));
         let old_sidecar = std::fs::read(&sidecar).unwrap();
 
         let replacement = external_sized_world_chunk(2, 3, 0x8765_4321);
@@ -4351,7 +4439,7 @@ mod tests {
         storage.save_chunk(&external_sized_world_chunk(2, 3, 0x1234_5678)).unwrap();
         storage.flush().unwrap();
         let region_path = storage.region_path(region_of(2, 3));
-        let sidecar = region_dir(storage.root()).join(crate::anvil::external_chunk_path(2, 3));
+        let sidecar = storage.overworld_region_root().join(crate::anvil::external_chunk_path(2, 3));
         std::fs::remove_file(&sidecar).unwrap();
         std::fs::create_dir(&sidecar).unwrap();
         let marker = sidecar.join("preserve-me");
@@ -5937,7 +6025,7 @@ mod tests {
         // Exercise the production main-Overworld BlockWorld -> WorldStorage
         // path, rather than NativeDimensionRegionStorage.
         let root = temp_dir("legacy_property_palette_worldstorage");
-        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(region_dir(&root)).unwrap();
         let mut chunk = generate_chunk(0, 0, 42);
         chunk.sections[8].set_state(2, 0, 0, 5475).expect("oak_stairs state");
         {
@@ -5971,7 +6059,7 @@ mod tests {
         // source chunk. Loading must fail closed and the bytes on disk must
         // remain unchanged even when the BlockWorld save path is invoked.
         let bad_root = temp_dir("legacy_property_palette_bad_source");
-        std::fs::create_dir_all(&bad_root).unwrap();
+        std::fs::create_dir_all(region_dir(&bad_root)).unwrap();
         let mut bad_chunk = generate_chunk(0, 0, 42);
         bad_chunk.sections[8].set_state(2, 0, 0, 5475).unwrap();
         let bad_section_y = bad_chunk.sections[8].y;

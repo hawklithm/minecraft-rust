@@ -16398,7 +16398,7 @@ mod tests {
     #[test]
     fn e249_unknown_chunk_component_blocks_save_without_overwrite(){
         let dir=std::env::temp_dir().join(format!("re_minecraft_E249_bad_chunk_{}_{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));let mut chunk=crate::worldgen::generate_chunk(0,0,42);chunk.generated_fluid_postprocess.push((8,64,8));let pending_markers=chunk.generated_fluid_postprocess.clone();let mut expected_markers=pending_markers.clone();expected_markers.sort_by_key(|(_,y,_)|y.div_euclid(16));let mut data=crate::nbt::Compound::new();let mut entry=crate::nbt::Compound::new();entry.put_byte("Slot",0);entry.put_string("id","minecraft:paper");entry.put_int("count",1);let mut components=crate::nbt::Compound::new();components.put_string("minecraft:food","unsupported");entry.put_compound("components",components);data.put_list("Items",vec![crate::nbt::Tag::Compound(entry)]);chunk.block_entities.push(crate::feature_placement::BlockEntity{x:4,y:64,z:4,id:"minecraft:chest".into(),data});
-        let mut storage=crate::storage::WorldStorage::open(&dir);storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();drop(storage);let path=dir.join("region/r.0.0.mca");let before=std::fs::read(&path).unwrap();let mut world=BlockWorld::with_storage(42,&dir);world.get_or_generate(0,0);assert!(world.component_storage_error.is_some());assert_eq!(world.chunk(0,0).unwrap().generated_fluid_postprocess,expected_markers,"failed block-entity restoration must retain every unprocessed marker (allowing only Native section-bucket ordering)");assert_eq!(world.chunk(0,0).unwrap().generated_fluid_postprocess.len(),pending_markers.len(),"NBT section bucketing must not hide lost markers");assert!(world.save_world().is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
+        let mut storage=crate::storage::WorldStorage::open(&dir);storage.save_chunk(&chunk).unwrap();storage.flush().unwrap();drop(storage);let path=dir.join("dimensions/minecraft/overworld/region/r.0.0.mca");let before=std::fs::read(&path).unwrap();let mut world=BlockWorld::with_storage(42,&dir);world.get_or_generate(0,0);assert!(world.component_storage_error.is_some());assert_eq!(world.chunk(0,0).unwrap().generated_fluid_postprocess,expected_markers,"failed block-entity restoration must retain every unprocessed marker (allowing only Native section-bucket ordering)");assert_eq!(world.chunk(0,0).unwrap().generated_fluid_postprocess.len(),pending_markers.len(),"NBT section bucketing must not hide lost markers");assert!(world.save_world().is_err());assert_eq!(std::fs::read(&path).unwrap(),before);
     }
 
     #[test]
@@ -26850,7 +26850,7 @@ mod runtime_save_error_tests {
             "re_minecraft_region_failure_{}_{}", std::process::id(), rand::random::<u64>(),
         ));
         let mut world = BlockWorld::with_storage(42, &dir);
-        let path = dir.join("region/r.0.0.mca");
+        let path = dir.join("dimensions/minecraft/overworld/region/r.0.0.mca");
         let damaged = b"truncated region";
         std::fs::write(&path, damaged).unwrap();
         assert!(world.try_get_or_generate(0, 0).is_err());

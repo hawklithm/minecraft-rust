@@ -770,7 +770,7 @@ mod tests {
         drop(storage);
         let level_path = world_dir.join("level.dat");
         let before_level = std::fs::read(&level_path).unwrap();
-        let region_path = world_dir.join("region/r.-1.-1.mca");
+        let region_path = world_dir.join("dimensions/minecraft/overworld/region/r.-1.-1.mca");
         std::fs::write(&region_path, b"damaged region").unwrap();
         let sidecar_path = world_dir.join("state_overrides.bin");
         std::fs::write(&sidecar_path, b"retain sidecar").unwrap();
