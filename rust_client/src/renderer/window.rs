@@ -1859,6 +1859,31 @@ fn queue_entity_attack(session: &GameSession, entity_id: u32) {
     session.queue_packet(id, payload);
 }
 
+/// Native `Minecraft.startAttack` checks the effective piercing component
+/// before dispatching by crosshair target (including a miss).
+fn holding_piercing_weapon(session: &GameSession) -> bool {
+    if session.player_mode.lock().ok().and_then(|mode| mode.game_mode)
+        == Some(crate::client::GameMode::Spectator) { return false; }
+    session.inventory.lock().ok().and_then(|inventory| inventory.held())
+        .is_some_and(|stack| matches!(
+            stack.effective_component(component_core::component_ids::PIERCING_WEAPON),
+            Some(component_core::Value::PiercingWeapon(_))
+        ))
+}
+
+fn try_piercing_attack(session: &mut GameSession, mining_target: &mut Option<(i32, i32, i32)>,
+    pending_break: &mut Option<(i32, i32, i32)>) -> bool {
+    if !holding_piercing_weapon(session) { return false; }
+    if let Some(pos) = mining_target.take() {
+        queue_player_action(session, crate::mining::ACTION_ABORT_DESTROY, pos, 1, 0);
+        if let Ok(mut mining) = session.mining.lock() { mining.stop(); }
+    }
+    *pending_break = None;
+    // MultiPlayerGameMode.piercingAttack: ZERO, DOWN and sequence zero.
+    queue_player_action(session, crate::mining::ACTION_STAB, (0, 0, 0), 0, 0);
+    true
+}
+
 fn queue_entity_interact(session: &GameSession, hit: crate::renderer::picking::EntityHit, secondary: bool) {
     let (id, payload) = entity_interact_packet(hit, secondary);
     session.queue_packet(id, payload);
@@ -3944,6 +3969,12 @@ impl PlayApp {
             return;
         }
         while let Some(edge) = self.pending_attack_edges.pop_front() {
+            if edge == AttackEdge::Pressed && try_piercing_attack(
+                &mut self.session, &mut self.mining_target, &mut self.mining_pending_break,
+            ) {
+                self.hud.attack_cooldown_ticks = 20;
+                continue;
+            }
             let target_result = if edge == AttackEdge::Pressed { self.session.pick_target(1.0) }
                 else { crate::renderer::picking::TargetResult::Miss };
             let target = match target_result {
@@ -3988,6 +4019,8 @@ impl PlayApp {
     /// Vanilla `MultiPlayerGameMode`: a different block aborts the old dig and
     /// starts a new one; releasing the button sends `STOP_DESTROY_BLOCK`.
     fn update_mining(&mut self) {
+        // Native continueAttack returns immediately for piercing weapons.
+        if holding_piercing_weapon(&self.session) { return; }
         // Vanilla `MultiPlayerGameMode.continueDestroyBlock`: as soon as the
         // broadcast progress reaches 1.0 (destroy stage 10) the client sends
         // STOP_DESTROY_BLOCK, and the server only removes the block inside that
@@ -7137,7 +7170,7 @@ mod serverbound_input_packet_tests {
         use_item_packet, use_item_on_packet, queue_entity_attack, queue_entity_interact,
         queue_exact_block_use_with_bow_fallback, safe_bow_block_fallback,
         dispatch_entity_use_input, entity_interact_packet, entity_kind_for_hit,
-        predict_entity_interaction, EntityInteractionPrediction, AttackEdge,
+        predict_entity_interaction, try_piercing_attack, EntityInteractionPrediction, AttackEdge,
     };
     use crate::game::GameSession;
     use crate::physics::Vec3;
@@ -7147,6 +7180,31 @@ mod serverbound_input_packet_tests {
         ((x as i64 as u64 & 0x3FF_FFFF) << 38)
             | ((y as i64 as u64 & 0xFFF) << 0)
             | ((z as i64 as u64 & 0x3FF_FFFF) << 12)
+    }
+
+    #[test]
+    fn piercing_attack_uses_effective_stack_and_native_stab_packet() {
+        let mut session = GameSession::new(World::new(), Vec3::new(0.0, 64.0, 0.0));
+        let mut target = Some((1, 2, 3));
+        let mut pending = Some((4, 5, 6));
+        session.mining.lock().unwrap().start((1, 2, 3));
+        session.inventory.lock().unwrap().player[36] = Some(crate::inventory::Stack::of(1450, 1));
+        assert!(try_piercing_attack(&mut session, &mut target, &mut pending));
+        assert_eq!((target, pending), (None, None));
+        assert!(session.mining.lock().unwrap().target.is_none());
+        let packets = session.net_state().lock().unwrap().drain_outbox();
+        assert_eq!(packets, vec![
+            (crate::packet_ids::SB_PLAYER_ACTION, crate::mining::encode_player_action(crate::mining::ACTION_ABORT_DESTROY, (1, 2, 3), 1, 0)),
+            (crate::packet_ids::SB_PLAYER_ACTION, crate::mining::encode_player_action(crate::mining::ACTION_STAB, (0, 0, 0), 0, 0)),
+        ]);
+        let mut removed = crate::inventory::Stack::of(1450, 1);
+        std::sync::Arc::make_mut(&mut removed.patch).remove(component_core::component_ids::PIERCING_WEAPON);
+        session.inventory.lock().unwrap().player[36] = Some(removed);
+        assert!(!try_piercing_attack(&mut session, &mut target, &mut pending));
+        session.inventory.lock().unwrap().player[36] = Some(crate::inventory::Stack::of(1450, 1));
+        session.player_mode.lock().unwrap().game_mode = Some(crate::client::GameMode::Spectator);
+        assert!(!try_piercing_attack(&mut session, &mut target, &mut pending));
+        assert!(session.net_state().lock().unwrap().drain_outbox().is_empty());
     }
 
     #[test]
