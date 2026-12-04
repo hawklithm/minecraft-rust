@@ -616,6 +616,73 @@ mod tests {
     }
 
     #[test]
+    fn local_container_use_checks_loaded_and_distance_before_opening() {
+        let world = TestWorld::new();
+        let mut settings = config(&world);
+        settings.world_preset = rust_server::WorldPreset::Flat;
+        settings.allow_commands = true;
+        let mut server = IntegratedServerController::start(settings).unwrap();
+        wait_ready(&mut server);
+        let stream = server.take_host_stream().expect("owned socket");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (result, live) = crate::client::LiveClient::connect_local(stream, "ReachOwner").await;
+            let mut live = live.expect("joined");
+            let spawn = if let Some(position) = result.player_position { position.pos } else {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop { for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::PlayerPosition(position) = event { return position.pos; }
+                    }}
+                }).await.expect("spawn")
+            };
+            let near = (spawn.0.floor() as i32 + 2, spawn.1.floor() as i32, spawn.2.floor() as i32);
+            let far = (spawn.0.floor() as i32 + 12, near.1, near.2);
+            for pos in [near, far] {
+                let command = format!("/setblock {} {} {} chest", pos.0, pos.1, pos.2);
+                let (id, payload) = crate::chat::encode_submission(&command, 0, 0).unwrap();
+                live.send_game_packet(id, &payload).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop { for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::Packet { id, payload } = event {
+                            if id == crate::packet_ids::CB_SYSTEM_CHAT && String::from_utf8_lossy(&payload).contains("Changed the block") { return; }
+                        }
+                    }}
+                }).await.expect("set chest");
+            }
+            let hit = |pos: (i32, i32, i32), seq: u8| {
+                let packed = ((pos.0 as i64 as u64 & 0x3ff_ffff) << 38)
+                    | ((pos.2 as i64 as u64 & 0x3ff_ffff) << 12) | (pos.1 as i64 as u64 & 0xfff);
+                let mut payload = vec![0]; payload.extend_from_slice(&packed.to_be_bytes()); payload.push(1);
+                for value in [0.5f32, 1.0, 0.5] { payload.extend_from_slice(&value.to_be_bytes()); }
+                payload.extend_from_slice(&[0, 0, seq]); payload
+            };
+            live.send_game_packet(crate::packet_ids::SB_USE_ITEM_ON, &hit(near, 1)).await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                loop { for event in live.poll_game_events(Duration::from_millis(100)).await {
+                    assert!(!matches!(event, crate::client::GameEvent::Packet { id, .. } if id == crate::packet_ids::CB_OPEN_SCREEN), "unloaded player opened chest");
+                }}
+            }).await;
+            live.send_game_packet(crate::packet_ids::SB_PLAYER_LOADED, &[]).await.unwrap();
+            live.send_game_packet(crate::packet_ids::SB_USE_ITEM_ON, &hit(far, 2)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop { for event in live.poll_game_events(Duration::from_millis(100)).await {
+                    if let crate::client::GameEvent::Packet { id, payload } = event {
+                        assert_ne!(id, crate::packet_ids::CB_OPEN_SCREEN, "distant chest opened");
+                        if id == crate::packet_ids::CB_BLOCK_CHANGED_ACK && payload == [2] { return; }
+                    }
+                }}
+            }).await.expect("distant click acknowledged");
+            live.send_game_packet(crate::packet_ids::SB_USE_ITEM_ON, &hit(near, 3)).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop { for event in live.poll_game_events(Duration::from_millis(100)).await {
+                    if matches!(event, crate::client::GameEvent::Packet { id, .. } if id == crate::packet_ids::CB_OPEN_SCREEN) { return; }
+                }}
+            }).await.expect("near chest opens after player loads");
+        });
+        wait_stopped(&mut server).expect("save isolated world");
+    }
+
+    #[test]
     fn local_powered_tnt_ignites_and_explodes_on_owned_socket() {
         let world = TestWorld::new();
         let mut settings = config(&world);

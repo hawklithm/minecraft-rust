@@ -3654,6 +3654,9 @@ async fn configuration_stage(
                     // instead of the placement path.
                     let (opened, mode, clicked_before, target, target_before, selected_before, hands_before) = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        if !admit_use_item_on(&world, &mut interaction, hit, movement_session.has_client_loaded()) {
+                            continue;
+                        }
                         let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
                         interaction.creative = mode == crate::vitals::GameMode::Creative;
                         let clicked_before = world.block(hit.pos);
@@ -3714,6 +3717,7 @@ async fn configuration_stage(
                         // 把玩家摆到床面（原生 `connection.teleport`）。
                         let bed_sleep = {
                             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            if !interaction.within_interaction_reach(&world, hit.pos) { continue; }
                             let is_bed = world.block(hit.pos).map_or(false, |id| {
                                 let name = crate::worldgen::block_name(id);
                                 name.strip_prefix("minecraft:").unwrap_or(&name).ends_with("_bed")
@@ -7669,6 +7673,22 @@ struct PlayerActionDispatch {
     effects: Vec<crate::block_interaction::Effect>,
 }
 
+fn admit_use_item_on(
+    world: &crate::block_interaction::BlockWorld,
+    interaction: &mut crate::block_interaction::PlayerInteraction,
+    hit: crate::block_interaction::BlockHit,
+    client_loaded: bool,
+) -> bool {
+    if !client_loaded { return false; }
+    // Native acknowledges before checking reach and the click location.
+    interaction.acknowledge_sequence(hit.sequence);
+    hit.hand <= 1 && hit.direction <= 5
+        && interaction.within_interaction_reach(world, hit.pos)
+        && [hit.click.0, hit.click.1, hit.click.2].into_iter().all(|coordinate| {
+            coordinate.is_finite() && ((coordinate as f64) - 0.5).abs() < 1.0000001
+        })
+}
+
 fn dispatch_player_action_payload(
     world: &mut crate::block_interaction::BlockWorld,
     interaction: &mut crate::block_interaction::PlayerInteraction,
@@ -7831,6 +7851,23 @@ fn queue_player_hands_equipment_update(
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn use_item_on_admission_checks_loaded_reach_and_hit_coordinates() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.set_player_pos(1, (0.5, 64.0, 0.5));
+        let mut interaction = crate::block_interaction::PlayerInteraction::new();
+        interaction.player_key = Some(1);
+        let hit = crate::block_interaction::BlockHit { hand: 0, pos: (1, 65, 0), direction: 1,
+            click: (0.5, 1.0, 0.5), inside: false, world_border_hit: false, sequence: 4 };
+        assert!(!admit_use_item_on(&world, &mut interaction, hit, false));
+        assert!(admit_use_item_on(&world, &mut interaction, hit, true));
+        assert!(!admit_use_item_on(&world, &mut interaction, crate::block_interaction::BlockHit { pos: (20, 65, 0), ..hit }, true));
+        assert!(!admit_use_item_on(&world, &mut interaction, crate::block_interaction::BlockHit { click: (f32::NAN, 0.5, 0.5), ..hit }, true));
+        assert!(!admit_use_item_on(&world, &mut interaction, crate::block_interaction::BlockHit { click: (1.5001, 0.5, 0.5), ..hit }, true));
+        assert!(admit_use_item_on(&world, &mut interaction, crate::block_interaction::BlockHit { click: (1.5, 0.5, 0.5), ..hit }, true));
+        assert!(!admit_use_item_on(&world, &mut interaction, crate::block_interaction::BlockHit { hand: 2, ..hit }, true));
+    }
 
     fn player_action_payload(action: u8) -> Vec<u8> {
         let mut payload = vec![action];

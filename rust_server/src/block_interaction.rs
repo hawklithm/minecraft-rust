@@ -584,8 +584,11 @@ pub struct BlockHit {
 pub fn decode_use_item_on(payload: &[u8]) -> Option<BlockHit> {
     let mut off = 0;
     let hand = read_varint(payload, &mut off);
+    if hand > 1 { return None; }
     let pos = unpack_block_pos_from_bytes(payload, &mut off)?;
-    let direction = read_varint(payload, &mut off) as u8; // Direction idMapper varint
+    let direction = read_varint(payload, &mut off); // Direction idMapper varint
+    if direction > 5 { return None; }
+    let direction = direction as u8;
     let read_f = |buf: &[u8], off: &mut usize| -> Option<f32> {
         let v = f32::from_be_bytes(buf.get(*off..*off + 4)?.try_into().ok()?);
         *off += 4;
@@ -13191,7 +13194,7 @@ impl PlayerInteraction {
 
     /// `Player.isWithinBlockInteractionRange(BlockPos, 1.0)` for the currently
     /// modeled standing pose and Native default block interaction range.
-    fn within_interaction_reach(&self, world: &BlockWorld, pos: Pos) -> bool {
+    pub(crate) fn within_interaction_reach(&self, world: &BlockWorld, pos: Pos) -> bool {
         let Some(player) = self.player_key.and_then(|key| world.players.get(&key)) else {
             return false;
         };
