@@ -3028,14 +3028,17 @@ async fn configuration_stage(
                 // E45: the vanilla game-phase login first batch, sent before the
                 // chunk stream: login (CB 46), set_default_spawn_position (CB 88),
                 // player_info_update (CB 66).
+                let last_death = state.world.lock().unwrap_or_else(|e| e.into_inner())
+                    .death_global_position(player_key);
                 let _ = conn.write_packet_plain(
                     CB_LOGIN,
-                    &crate::game_login::encode_login(
+                    &crate::game_login::encode_login_with_last_death(
                         admitted_entity_id as i32,
                         login_seed,
                         initial_vitals.game_mode.id(),
                         hardcore,
                         spawn_metadata,
+                        last_death.as_ref().map(|(dimension, pos)| (dimension.as_str(), *pos)),
                     ),
                 ).await;
                 // Vanilla sends PlayerAbilities unconditionally after login, including
@@ -4080,7 +4083,7 @@ async fn configuration_stage(
                         let restored = world.respawn_player(player_key);
                         let seed = world.seed as i64;
                         let mode = world.player_vitals(player_key).map_or(0, |v| v.game_mode.id());
-                        let last_death = world.death_position(player_key);
+                        let last_death = world.death_global_position(player_key);
                         let metadata = crate::game_login::SpawnMetadata {
                             is_flat: world.worldgen_plan.is_flat(),
                             sea_level: world.worldgen_plan.sea_level(),
@@ -4090,10 +4093,10 @@ async fn configuration_stage(
                         restored.then_some((seed, mode, last_death, metadata, target, rotation))
                     };
                     if let Some((seed, mode, last_death, metadata, target, rotation)) = respawn {
-                        let payload = crate::game_login::encode_respawn(
+                        let payload = crate::game_login::encode_respawn_global(
                             seed,
                             mode,
-                            last_death,
+                            last_death.as_ref().map(|(dimension, pos)| (dimension.as_str(), *pos)),
                             crate::death::KEEP_NOTHING,
                             metadata,
                         );

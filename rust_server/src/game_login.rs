@@ -80,6 +80,13 @@ pub fn encode_common_player_spawn_info(
     last_death: Option<(i32, i32, i32)>,
     metadata: SpawnMetadata,
 ) -> Vec<u8> {
+    encode_common_player_spawn_info_global(seed, game_mode,
+        last_death.map(|pos| ("minecraft:overworld", pos)), metadata)
+}
+
+pub fn encode_common_player_spawn_info_global(
+    seed: i64, game_mode: u8, last_death: Option<(&str, (i32, i32, i32))>, metadata: SpawnMetadata,
+) -> Vec<u8> {
     let mut c = Vec::new();
     // holderRegistry writes the raw DIMENSION_TYPE registry id; configured
     // `work/registry_data/dimension_type.bin` has overworld at id 0.
@@ -95,9 +102,9 @@ pub fn encode_common_player_spawn_info(
     write_bool(&mut c, metadata.is_flat);
     // Optional<GlobalPos> lastDeathLocation
     match last_death {
-        Some((x, y, z)) => {
+        Some((dimension, (x, y, z))) => {
             write_bool(&mut c, true);
-            write_identifier(&mut c, "minecraft:overworld");
+            write_identifier(&mut c, dimension);
             // BlockPos = Y12@0 | Z26@12 | X26@38（E63）
             let packed: u64 = ((y as u64 & 0xFFF)
                 | ((z as u64 & 0x3FF_FFFF) << 12)
@@ -130,6 +137,15 @@ pub fn encode_respawn(
     out
 }
 
+pub fn encode_respawn_global(
+    seed: i64, game_mode: u8, last_death: Option<(&str, (i32, i32, i32))>,
+    data_to_keep: u8, metadata: SpawnMetadata,
+) -> Vec<u8> {
+    let mut out = encode_common_player_spawn_info_global(seed, game_mode, last_death, metadata);
+    out.push(data_to_keep);
+    out
+}
+
 /// `login` first batch (CB id 46).
 pub fn encode_login(
     player_id: i32,
@@ -137,6 +153,13 @@ pub fn encode_login(
     game_mode: u8,
     hardcore: bool,
     metadata: SpawnMetadata,
+) -> Vec<u8> {
+    encode_login_with_last_death(player_id, seed, game_mode, hardcore, metadata, None)
+}
+
+pub fn encode_login_with_last_death(
+    player_id: i32, seed: i64, game_mode: u8, hardcore: bool, metadata: SpawnMetadata,
+    last_death: Option<(&str, (i32, i32, i32))>,
 ) -> Vec<u8> {
     let mut b = Vec::new();
     write_i32(&mut b, player_id);
@@ -150,7 +173,7 @@ pub fn encode_login(
     write_bool(&mut b, false); // reducedDebugInfo
     write_bool(&mut b, true); // showDeathScreen
     write_bool(&mut b, false); // doLimitedCrafting
-    b.extend_from_slice(&encode_common_player_spawn_info(seed, game_mode, None, metadata));
+    b.extend_from_slice(&encode_common_player_spawn_info_global(seed, game_mode, last_death, metadata));
     write_bool(&mut b, false); // onlineMode (offline server)
     write_bool(&mut b, false); // enforcesSecureChat
     b
@@ -171,6 +194,18 @@ pub fn encode_set_default_spawn_position(spawn: &crate::storage::SharedSpawn) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_and_respawn_encode_last_death_in_its_original_dimension() {
+        let metadata = SpawnMetadata::default();
+        for dimension in ["minecraft:the_nether", "minecraft:the_end"] {
+            let death = Some((dimension, (-12, 65, 23)));
+            let login = encode_login_with_last_death(1, 42, 0, false, metadata, death);
+            let respawn = encode_respawn_global(42, 0, death, 0, metadata);
+            assert!(login.windows(dimension.len()).any(|bytes| bytes == dimension.as_bytes()));
+            assert!(respawn.windows(dimension.len()).any(|bytes| bytes == dimension.as_bytes()));
+        }
+    }
 
     #[test]
     fn login_packet_layout_is_structurally_correct() {

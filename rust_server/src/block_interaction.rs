@@ -1286,6 +1286,7 @@ pub struct BlockWorld {
     last_vitals_tick: Option<std::time::Instant>,
     /// E75: last death position per player (CB 75 `lastDeathLocation`).
     pub last_death_pos: std::collections::BTreeMap<u64, (i32, i32, i32)>,
+    last_death_dimension: std::collections::BTreeMap<u64, String>,
     /// Vanilla `LivingEntity#die` returns early once `this.dead` is set, so
     /// death loot/experience drops exactly once per death. This per-player
     /// marker mirrors that guard and is cleared on respawn/session commit.
@@ -1645,6 +1646,7 @@ impl BlockWorld {
             pending_damage: Vec::new(),
             last_vitals_tick: None,
             last_death_pos: std::collections::BTreeMap::new(),
+            last_death_dimension: std::collections::BTreeMap::new(),
             player_death_loot_dropped: std::collections::BTreeSet::new(),
             player_fall_distance: std::collections::BTreeMap::new(),
             clock: crate::worldclock::WorldClock::default(),
@@ -2006,6 +2008,7 @@ impl BlockWorld {
             pos,
             rotation,
             last_death,
+            last_death_dimension: self.last_death_dimension.get(&key).cloned(),
             respawn,
             recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
@@ -2116,6 +2119,7 @@ impl BlockWorld {
             pos,
             rotation,
             last_death,
+            last_death_dimension,
             respawn,
         } = prepared.stored;
         self.player_session_tokens.insert(key, token);
@@ -2142,6 +2146,7 @@ impl BlockWorld {
         }
         if let Some(last_death) = last_death {
             self.last_death_pos.insert(key, last_death);
+            self.last_death_dimension.insert(key, last_death_dimension.unwrap_or_else(|| "minecraft:overworld".to_string()));
         }
         if let Some((x, y, z, yaw, pitch, _forced)) = respawn {
             self.bed_respawn.insert(key, ((x, y, z), yaw, pitch));
@@ -2186,6 +2191,7 @@ impl BlockWorld {
         self.player_rot.remove(&key);
         self.restored_pose.remove(&key);
         self.last_death_pos.remove(&key);
+        self.last_death_dimension.remove(&key);
         self.bed_respawn.remove(&key);
         self.player_names.remove(&key);
         self.player_uuids.remove(&key);
@@ -2274,6 +2280,7 @@ impl BlockWorld {
             pos,
             rotation,
             last_death,
+            last_death_dimension,
             recipe_book_known,
             recipe_book_highlight,
             recipe_book_settings,
@@ -2285,6 +2292,7 @@ impl BlockWorld {
                 player.pos,
                 player.rotation,
                 player.last_death,
+                player.last_death_dimension,
                 player.recipe_book_known,
                 player.recipe_book_highlight,
                 player.recipe_book_settings,
@@ -2301,6 +2309,7 @@ impl BlockWorld {
                     vitals.set_game_mode(self.default_game_mode);
                     vitals
                 },
+                None,
                 None,
                 None,
                 None,
@@ -2328,6 +2337,7 @@ impl BlockWorld {
         }
         if let Some(death) = last_death {
             self.last_death_pos.insert(key, death);
+            self.last_death_dimension.insert(key, last_death_dimension.unwrap_or_else(|| "minecraft:overworld".to_string()));
         }
         Ok(())
     }
@@ -5238,6 +5248,8 @@ impl BlockWorld {
             key,
             (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
         );
+        self.last_death_dimension.insert(key, self.player_dimensions.get(&key).copied()
+            .unwrap_or(crate::storage::DimensionKey::Overworld).as_resource_location().to_string());
         // The death position is part of the persisted player data; force the
         // next playerdata autosave to write it (vanilla saves players on every
         // autosave regardless of dirty state).
@@ -6280,6 +6292,11 @@ impl BlockWorld {
         self.last_death_pos.get(&key).copied()
     }
 
+    pub fn death_global_position(&self, key: u64) -> Option<(String, (i32, i32, i32))> {
+        self.last_death_pos.get(&key).copied().map(|pos| (
+            self.last_death_dimension.get(&key).cloned().unwrap_or_else(|| "minecraft:overworld".to_string()), pos))
+    }
+
     /// vanilla `die()` -> death screen -> `respawn` (CB 75).
     /// Restores health / food, clears damage timers, keeps xp.
     pub fn respawn_player(&mut self, key: u64) -> bool {
@@ -6497,6 +6514,7 @@ impl BlockWorld {
             pos,
             rotation,
             last_death,
+            last_death_dimension: self.last_death_dimension.get(&key).cloned(),
             respawn,
             recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
@@ -9490,6 +9508,7 @@ impl BlockWorld {
                         pos,
                         rotation,
                         last_death,
+                        last_death_dimension: self.last_death_dimension.get(&key).cloned(),
                         respawn,
                         recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
                         recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),

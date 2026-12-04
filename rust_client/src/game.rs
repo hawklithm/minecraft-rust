@@ -461,6 +461,7 @@ pub struct NetState {
     audio_commands: std::collections::VecDeque<crate::audio::SoundCommand>,
     local_player_entity_id: Option<i32>,
     level_load: crate::level_loading::LevelLoadTracker,
+    last_death_location: Option<(String, (i32, i32, i32))>,
     cooldown_ticks: std::collections::HashMap<String, u32>,
     use_cooldown_group: String,
     /// True while the local player is dead and awaiting a respawn/title choice.
@@ -573,6 +574,7 @@ impl Default for NetState {
             audio_commands: std::collections::VecDeque::new(),
             local_player_entity_id: None,
             level_load: Default::default(),
+            last_death_location: None,
             cooldown_ticks: Default::default(),
             use_cooldown_group: String::new(),
             dead: false,
@@ -587,6 +589,7 @@ impl NetState {
         self.pending_player_velocity = None;
         self.pending_explosion_impulse = [0.0; 3];
         self.level_load.reset(generation);
+        self.last_death_location = None;
         self.statistics = Default::default();
         self.audio_commands.clear();
         self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
@@ -676,12 +679,17 @@ impl NetState {
         self.level_load.dimension().map(|dimension| dimension.dimension_key.as_str())
     }
 
+    pub fn last_death_location(&self) -> Option<(&str, (i32, i32, i32))> {
+        self.last_death_location.as_ref().map(|(dimension, pos)| (dimension.as_str(), *pos))
+    }
+
     fn clear_connection_generation(&mut self, generation: u64) {
         if self.connection_generation == Some(generation) {
             self.connection_generation = None;
             self.pending_player_velocity = None;
             self.pending_explosion_impulse = [0.0; 3];
             self.level_load.disconnect(generation);
+            self.last_death_location = None;
             self.statistics = Default::default();
             self.audio_commands.clear();
             self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
@@ -703,6 +711,7 @@ impl NetState {
             current.holder_id != spawn.dimension.holder_id
                 || current.dimension_key != spawn.dimension.dimension_key
         });
+        self.last_death_location = spawn.last_death;
         // A queued acknowledgement belongs to the previous load epoch.
         self.outbox.retain(|(id, _)| *id != SB_PLAYER_LOADED);
         self.level_load.begin_epoch(generation, spawn.dimension, crate::level_loading::monotonic_millis());
@@ -889,6 +898,25 @@ mod level_load_packet_tests {
     use super::*;
 
     #[test]
+    fn last_death_location_tracks_spawn_epoch_and_connection_generation() {
+        let mut state = NetState::default();
+        state.begin_connection_generation(17);
+        let spawn = CommonSpawnInfo {
+            game_mode: GameMode::Survival,
+            dimension: crate::level_loading::SpawnDimension { holder_id: 0,
+                dimension_key: "minecraft:overworld".into(), min_y: Some(-64), height: Some(384) },
+            is_flat: false, sea_level: 63,
+            last_death: Some(("minecraft:the_nether".into(), (-12, 65, 23))),
+        };
+        assert!(state.begin_level_load_epoch(17, spawn.clone()).is_some());
+        assert_eq!(state.last_death_location(), Some(("minecraft:the_nether", (-12, 65, 23))));
+        assert!(state.begin_level_load_epoch(18, CommonSpawnInfo { last_death: None, ..spawn }).is_none());
+        assert_eq!(state.last_death_location(), Some(("minecraft:the_nether", (-12, 65, 23))));
+        state.clear_connection_generation(17);
+        assert_eq!(state.last_death_location(), None);
+    }
+
+    #[test]
     fn loaded_ack_is_queued_once_after_current_camera_mesh_upload() {
         let mut state = NetState::default();
         state.begin_connection_generation(17);
@@ -902,6 +930,7 @@ mod level_load_packet_tests {
             },
             is_flat: false,
             sea_level: 64,
+            last_death: None,
         };
         state.begin_level_load_epoch(17, spawn).unwrap();
         assert!(state.level_chunks_load_start(17));
@@ -930,6 +959,7 @@ mod level_load_packet_tests {
             },
             is_flat: false,
             sea_level: 64,
+            last_death: None,
         }).unwrap();
         assert!(state.level_chunks_load_start(18));
         let section = crate::level_loading::SectionPos { x: 0, y: 4, z: 0 };
@@ -958,6 +988,7 @@ mod level_load_packet_tests {
             dimension: dimension.clone(),
             is_flat: false,
             sea_level: 64,
+            last_death: None,
         }).unwrap();
         assert!(state.level_chunks_load_start(19));
         let now = crate::level_loading::monotonic_millis();
@@ -968,6 +999,7 @@ mod level_load_packet_tests {
             dimension,
             is_flat: false,
             sea_level: 64,
+            last_death: None,
         }), Some(false), "same dimension still starts a fresh respawn epoch");
         assert!(state.drain_outbox().is_empty(), "the previous epoch's queued ack must not escape");
         assert!(state.level_chunks_load_start(19));

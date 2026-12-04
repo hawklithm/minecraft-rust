@@ -710,6 +710,8 @@ pub struct StoredPlayer {
     /// E79: `Player#addAdditionalSaveData` 的 `LastDeathLocation`
     /// （`GlobalPos.CODEC` = `{dimension: string, pos: IntArray}`）。
     pub last_death: Option<(i32, i32, i32)>,
+    /// Dimension of LastDeathLocation; absent means legacy Overworld.
+    pub last_death_dimension: Option<String>,
     /// `ServerPlayer#addAdditionalSaveData` 的 `respawn` 键（26.3
     /// `RespawnConfig`）：{dimension, pos:[I;3], angle, forced}。床重生点。
     pub respawn: Option<(i32, i32, i32, f32, f32, bool)>,
@@ -815,7 +817,10 @@ pub fn player_data_to_nbt_with_context(player:&StoredPlayer,context:&impl compon
     }
     if let Some((x, y, z)) = player.last_death {
         let mut global = Compound::new();
-        global.put_string("dimension", "minecraft:overworld");
+        let dimension = player.last_death_dimension.as_deref().unwrap_or("minecraft:overworld");
+        let canonical = component_core::identifier::canonical(dimension).map_err(|error| format!("invalid last death dimension: {error:?}"))?;
+        if canonical != dimension { return Err("last death dimension must be canonical".into()); }
+        global.put_string("dimension", dimension);
         global.put_int_array("pos", vec![x, y, z]);
         root.put_compound("LastDeathLocation", global);
     }
@@ -936,7 +941,19 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         Some(Tag::String(value)) => DimensionKey::from_resource_location(value)?,
         Some(_) => return Err("player Dimension must be a string resource location".into()),
     };
-    validate_player_global_dimension(root, "LastDeathLocation")?;
+    let last_death_dimension = match root.get("LastDeathLocation") {
+        None => None,
+        Some(Tag::Compound(global)) => {
+            if global.len() != 2 || global.get("pos").is_none() || global.get("dimension").is_none() {
+                return Err("LastDeathLocation contains missing or unsupported fields".into());
+            }
+            let dimension = global.get_string("dimension").ok_or("LastDeathLocation.dimension must be a string")?;
+            let canonical = component_core::identifier::canonical(dimension).map_err(|error| format!("invalid LastDeathLocation.dimension: {error:?}"))?;
+            if canonical != dimension { return Err("LastDeathLocation.dimension must be canonical".into()); }
+            Some(dimension.to_owned())
+        }
+        Some(_) => return Err("LastDeathLocation must be a compound".into()),
+    };
     validate_player_global_dimension(root, "respawn")?;
     let mut entries: Vec<(usize, crate::inventory::Stack)> = Vec::new();
     if let Some(Tag::List(list)) = root.get("Inventory") {
@@ -1072,6 +1089,9 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         },
         _ => None,
     };
+    if last_death_dimension.is_some() && last_death.is_none() {
+        return Err("LastDeathLocation.pos must contain three coordinates".into());
+    }
     let respawn = match root.get("respawn") {
         Some(Tag::Compound(c)) => match c.get("pos") {
             Some(Tag::IntArray(v)) if v.len() == 3 => Some((
@@ -1116,6 +1136,7 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         pos,
         rotation,
         last_death,
+        last_death_dimension,
         respawn,
     })
 }
@@ -5523,7 +5544,7 @@ mod tests {
     }
 
     #[test]
-    fn player_dimension_codec_rejects_unsupported_and_nested_non_overworld_dimensions() {
+    fn player_dimension_codec_rejects_unsupported_session_and_respawn_dimensions() {
         let context = component_core::registry_context::RegistryContext::default();
         let mut root = Compound::new();
         root.put_string("Dimension", "minecraft:the_end");
@@ -5535,7 +5556,7 @@ mod tests {
         root.put_string("Dimension", "");
         assert!(player_data_from_nbt_with_context(&root, &context).is_err());
 
-        for key in ["respawn", "LastDeathLocation"] {
+        for key in ["respawn"] {
             let mut root = Compound::new();
             root.put_string("Dimension", "minecraft:overworld");
             let mut nested = Compound::new();
@@ -5552,6 +5573,39 @@ mod tests {
         missing_nested_dimension.put_string("Dimension", "minecraft:overworld");
         missing_nested_dimension.put_compound("LastDeathLocation", Compound::new());
         assert!(player_data_from_nbt_with_context(&missing_nested_dimension, &context).is_err());
+    }
+
+    #[test]
+    fn player_last_death_global_dimension_round_trips_without_touching_session_dimension() {
+        let context = component_core::registry_context::RegistryContext::default();
+        for dimension in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end", "example:moon"] {
+            let mut root = Compound::new();
+            root.put_string("Dimension", "minecraft:overworld");
+            let mut death = Compound::new();
+            death.put_string("dimension", dimension);
+            death.put_int_array("pos", vec![-123, 64, 456]);
+            root.put_compound("LastDeathLocation", death);
+            let player = player_data_from_nbt_with_context(&root, &context).unwrap();
+            assert_eq!(player.last_death, Some((-123, 64, 456)));
+            assert_eq!(player.last_death_dimension.as_deref(), Some(dimension));
+            assert_eq!(player.dimension, DimensionKey::Overworld);
+            let saved = player_data_to_nbt_with_context(&player, &context).unwrap();
+            let global = saved.get_compound("LastDeathLocation").unwrap();
+            assert_eq!(global.get_string("dimension"), Some(dimension));
+            assert_eq!(global.get_int_array("pos"), Some(&vec![-123, 64, 456]));
+        }
+        let mut invalid = Compound::new();
+        let mut global = Compound::new();
+        global.put_string("dimension", "minecraft:the_nether");
+        invalid.put_compound("LastDeathLocation", global);
+        assert!(player_data_from_nbt_with_context(&invalid, &context).is_err());
+        let mut extended = Compound::new();
+        let mut global = Compound::new();
+        global.put_string("dimension", "minecraft:the_nether");
+        global.put_int_array("pos", vec![1, 2, 3]);
+        global.put_int("unmodeled", 7);
+        extended.put_compound("LastDeathLocation", global);
+        assert!(player_data_from_nbt_with_context(&extended, &context).is_err());
     }
 
     #[test]

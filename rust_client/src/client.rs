@@ -84,6 +84,7 @@ pub struct CommonSpawnInfo {
     pub dimension: crate::level_loading::SpawnDimension,
     pub is_flat: bool,
     pub sea_level: i32,
+    pub last_death: Option<(String, (i32, i32, i32))>,
 }
 
 impl GameMode {
@@ -203,7 +204,7 @@ fn dimension_bounds(
 
 /// Parse 26.3 CommonPlayerSpawnInfo from its start offset. GameType's optional
 /// codec is OPTIONAL_VAR_INT: zero is None; Some(mode) is the raw mode id + 1.
-fn decode_common_player_spawn_info(bytes: &[u8], mut offset: usize) -> Option<(GameMode, u32, String, bool, i32, usize)> {
+fn decode_common_player_spawn_info(bytes: &[u8], mut offset: usize) -> Option<(GameMode, u32, String, bool, i32, Option<(String, (i32, i32, i32))>, usize)> {
     let dimension_type_id = read_checked_varint(bytes, &mut offset)?; // raw holder registry ID
     let dimension_key = read_login_string(bytes, &mut offset)?;
     bytes.get(offset..offset.checked_add(8)?)?; // seed
@@ -223,17 +224,18 @@ fn decode_common_player_spawn_info(bytes: &[u8], mut offset: usize) -> Option<(G
         _ => return None,
     };
     offset += 1;
-    if has_last_death {
-        skip_login_string(bytes, &mut offset)?; // last-death dimension
-        bytes.get(offset..offset.checked_add(8)?)?; // packed BlockPos
+    let last_death = if has_last_death {
+        let dimension = read_login_string(bytes, &mut offset)?;
+        let packed = u64::from_be_bytes(bytes.get(offset..offset.checked_add(8)?)?.try_into().ok()?);
         offset += 8;
-    }
+        Some((dimension, crate::world::unpack_block_pos(packed)))
+    } else { None };
     read_checked_varint(bytes, &mut offset)?; // portalCooldown
     let sea_level = read_checked_varint(bytes, &mut offset)? as i32;
-    Some((mode, dimension_type_id, dimension_key, is_flat, sea_level, offset))
+    Some((mode, dimension_type_id, dimension_key, is_flat, sea_level, last_death, offset))
 }
 
-fn decode_login_common_spawn_info(bytes: &[u8]) -> Option<(GameMode, u32, String, bool, i32)> {
+fn decode_login_common_spawn_info(bytes: &[u8]) -> Option<(GameMode, u32, String, bool, i32, Option<(String, (i32, i32, i32))>)> {
     let mut offset = 4; // ByteBufCodecs.INT player id
     bytes.get(offset)?;
     offset += 1; // hardcore
@@ -243,23 +245,24 @@ fn decode_login_common_spawn_info(bytes: &[u8]) -> Option<(GameMode, u32, String
     for _ in 0..3 { read_checked_varint(bytes, &mut offset)?; }
     bytes.get(offset..offset.checked_add(3)?)?;
     offset += 3;
-    let (mode, holder, key, is_flat, sea_level, mut offset) = decode_common_player_spawn_info(bytes, offset)?;
+    let (mode, holder, key, is_flat, sea_level, last_death, mut offset) = decode_common_player_spawn_info(bytes, offset)?;
     bytes.get(offset..offset.checked_add(2)?)?;
     offset += 2;
-    (offset == bytes.len()).then_some((mode, holder, key, is_flat, sea_level))
+    (offset == bytes.len()).then_some((mode, holder, key, is_flat, sea_level, last_death))
 }
 
 pub fn decode_login_spawn_info(
     bytes: &[u8],
     context: &component_core::registry_context::RegistryContext,
 ) -> Option<CommonSpawnInfo> {
-    let (game_mode, holder_id, dimension_key, is_flat, sea_level) = decode_login_common_spawn_info(bytes)?;
+    let (game_mode, holder_id, dimension_key, is_flat, sea_level, last_death) = decode_login_common_spawn_info(bytes)?;
     let (min_y, height) = dimension_bounds(context, holder_id);
     Some(CommonSpawnInfo {
         game_mode,
         dimension: crate::level_loading::SpawnDimension { holder_id, dimension_key, min_y, height },
         is_flat,
         sea_level,
+        last_death,
     })
 }
 
@@ -282,7 +285,7 @@ pub fn decode_respawn_spawn_info_with_context(
     bytes: &[u8],
     context: &component_core::registry_context::RegistryContext,
 ) -> Option<(CommonSpawnInfo, u8)> {
-    let (game_mode, holder_id, dimension_key, is_flat, sea_level, mut offset) = decode_common_player_spawn_info(bytes, 0)?;
+    let (game_mode, holder_id, dimension_key, is_flat, sea_level, last_death, mut offset) = decode_common_player_spawn_info(bytes, 0)?;
     let data_to_keep = *bytes.get(offset)?;
     offset += 1;
     if offset != bytes.len() { return None; }
@@ -292,6 +295,7 @@ pub fn decode_respawn_spawn_info_with_context(
         dimension: crate::level_loading::SpawnDimension { holder_id, dimension_key, min_y, height },
         is_flat,
         sea_level,
+        last_death,
     }, data_to_keep))
 }
 

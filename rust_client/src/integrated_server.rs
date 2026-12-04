@@ -530,6 +530,50 @@ mod tests {
     }
 
     #[test]
+    fn local_login_keeps_cross_dimension_last_death_through_reconnect() {
+        use md5::Digest;
+        let world = TestWorld::new();
+        let mut settings = config(&world);
+        settings.world_preset = rust_server::WorldPreset::Flat;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut first = IntegratedServerController::start(settings.clone()).unwrap();
+        wait_ready(&mut first);
+        let stream = first.take_host_stream().unwrap();
+        runtime.block_on(async {
+            let (result, live) = crate::client::LiveClient::connect_local(stream, "DeathOwner").await;
+            assert!(result.finish_configuration);
+            drop(live.expect("first join"));
+        });
+        wait_stopped(&mut first).expect("save first join");
+        let mut hash = md5::Md5::new(); hash.update(b"OfflinePlayer:DeathOwner");
+        let mut uuid: [u8; 16] = hash.finalize().into();
+        uuid[6] = (uuid[6] & 0x0f) | 0x30;
+        uuid[8] = (uuid[8] & 0x3f) | 0x80;
+        {
+            let mut storage = rust_server::WorldStorage::try_open_with_seed(&world.0, 42).unwrap();
+            let mut player = storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
+            player.last_death = Some((-123, 65, 456));
+            player.last_death_dimension = Some("minecraft:the_nether".to_string());
+            storage.save_player_uuid(&uuid, &player).unwrap();
+        }
+        let mut second = IntegratedServerController::start(settings).unwrap();
+        wait_ready(&mut second);
+        let stream = second.take_host_stream().unwrap();
+        runtime.block_on(async {
+            let (result, live) = crate::client::LiveClient::connect_local(stream, "DeathOwner").await;
+            assert!(result.finish_configuration);
+            assert_eq!(result.initial_spawn_info.unwrap().last_death,
+                Some(("minecraft:the_nether".to_string(), (-123, 65, 456))));
+            drop(live.expect("rejoined"));
+        });
+        wait_stopped(&mut second).expect("save rejoined player");
+        let mut storage = rust_server::WorldStorage::try_open_with_seed(&world.0, 42).unwrap();
+        let saved = storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
+        assert_eq!(saved.last_death, Some((-123, 65, 456)));
+        assert_eq!(saved.last_death_dimension.as_deref(), Some("minecraft:the_nether"));
+    }
+
+    #[test]
     fn local_tnt_ignition_reaches_explosion_packet_on_owned_socket() {
         local_tnt_ignition_on_hand(false);
     }
