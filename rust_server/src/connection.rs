@@ -1099,6 +1099,7 @@ mod player_abilities_request_tests {
 }
 
 pub struct GameConnection {
+    local_host_commands: bool,
     reader: Option<tokio::net::tcp::OwnedReadHalf>,
     stream: tokio::net::tcp::OwnedWriteHalf,
     /// Persistent write buffer. A future cancelled mid-write (for example the
@@ -1328,6 +1329,7 @@ impl GameConnection {
         let peer_addr = stream.peer_addr().ok();
         let (reader, stream) = stream.into_split();
         Self {
+            local_host_commands: false,
             reader: Some(reader),
             stream,
             write_buf: Vec::new(),
@@ -1351,6 +1353,14 @@ impl GameConnection {
             play_reader_task: None,
             play_reader_failure: None,
         }
+    }
+
+    pub(crate) fn enable_local_host_commands(&mut self) {
+        self.local_host_commands = true;
+    }
+
+    fn operator_level(&self, state: &ServerState, uuid: &[u8; 16]) -> Option<u8> {
+        if self.local_host_commands { Some(4) } else { state.player_operator_level(uuid) }
     }
 
     fn shutdown_error() -> std::io::Error {
@@ -2655,7 +2665,7 @@ async fn configuration_stage(
                 last_ka = std::time::Instant::now();
                 let flush_started = trace_keepalive.then(std::time::Instant::now);
                 movement_session.tick();
-                let operator_level = state.player_operator_level(&player_uuid);
+                let operator_level = conn.operator_level(&state, &player_uuid);
                 if last_command_level != Some(operator_level) {
                     if let Some(entity_id) = player_entity_id {
                         let permission = crate::death::encode_entity_event(entity_id as i32, 24 + operator_level.unwrap_or(0).min(4));
@@ -2939,7 +2949,7 @@ async fn configuration_stage(
                 // the all-zero survival abilities the client otherwise assumes.
                 let abilities = crate::vitals::encode_player_abilities(&initial_vitals);
                 let _ = conn.write_packet_plain(crate::game_packets_data::CB_PLAYER_ABILITIES, &abilities).await;
-                let operator_level = state.player_operator_level(&player_uuid);
+                let operator_level = conn.operator_level(&state, &player_uuid);
                 let permission = crate::death::encode_entity_event(admitted_entity_id as i32, 24 + operator_level.unwrap_or(0).min(4));
                 conn.write_packet_plain(CB_ENTITY_EVENT, &permission).await?;
                 let commands = session_command_tree(operator_level);
@@ -4019,8 +4029,8 @@ async fn configuration_stage(
                     // 这个请求、且玩家具备 `COMMANDS_GAMEMASTERS`（operator
                     // level >= 2）时回 CB 40 `game_rule_values`。它**不在**
                     // `PlayerList#sendLevelInfo` 里，进服不会自动发。
-                    if state
-                        .player_operator_level(&player_uuid)
+                    if conn
+                        .operator_level(&state, &player_uuid)
                         .is_some_and(|level| level >= 2)
                     {
                         let (payload, _) = {
@@ -4104,8 +4114,8 @@ async fn configuration_stage(
             // deserialize. `apply_game_rule` performs the same type-checked
             // write and triggers the native `onGameRuleChanged` side effects.
             Ok(Ok(Some((SB_SET_GAME_RULE, payload)))) if game_entered => {
-                if state
-                    .player_operator_level(&player_uuid)
+                if conn
+                    .operator_level(&state, &player_uuid)
                     .is_some_and(|level| level >= 2)
                 {
                     let entries = crate::game_packets_extra::decode_set_game_rule(&payload);
@@ -5006,7 +5016,7 @@ async fn configuration_stage(
             // vanilla client typing `/ti` gets `time`/`title` back.
             Ok(Ok(Some((SB_COMMAND_SUGGESTION, payload)))) if game_entered => {
                 if let Some(req) = crate::client_info::decode_command_suggestion(&payload) {
-                    let level = state.player_operator_level(&player_uuid);
+                    let level = conn.operator_level(&state, &player_uuid);
                     let (start, length, names) = {
                         let world = state.world.lock().unwrap_or_else(|error| error.into_inner());
                         player_command_suggestions(&world, player_name, level, &req.command)
@@ -5080,7 +5090,8 @@ async fn configuration_stage(
                     // legacy `run_command` entry below.
                     let reply = dispatch_command(
                         &state,
-                        CommandSource::Player { uuid: player_uuid, name: player_name },
+                        if conn.local_host_commands { CommandSource::LocalHost { uuid: player_uuid, name: player_name } }
+                        else { CommandSource::Player { uuid: player_uuid, name: player_name } },
                         &command,
                     );
                     if let Some(reply) = reply {
@@ -8873,6 +8884,7 @@ fn queue_chat_packet(world: &mut crate::block_interaction::BlockWorld,
 #[derive(Clone, Copy)]
 enum CommandSource<'a> {
     Player { uuid: [u8; 16], name: &'a str },
+    LocalHost { uuid: [u8; 16], name: &'a str },
     Trusted,
 }
 
@@ -8994,8 +9006,10 @@ fn dispatch_command(
 ) -> Option<String> {
     let player = match source {
         CommandSource::Trusted => None,
-        CommandSource::Player { uuid, name } => {
-            if !player_command_allowed(state.player_operator_level(&uuid), command) {
+        CommandSource::Player { uuid, name } | CommandSource::LocalHost { uuid, name } => {
+            let level = if matches!(source, CommandSource::LocalHost { .. }) { Some(4) }
+                else { state.player_operator_level(&uuid) };
+            if !player_command_allowed(level, command) {
                 return Some("You do not have permission to use this command".to_owned());
             }
             Some((uuid, name))
@@ -9083,6 +9097,8 @@ mod dispatch_player_command_tests {
         }
         assert!(!player_command_allowed(None, "setblock 0 64 0 stone"));
         assert!(player_command_allowed(Some(2), "setblock 0 64 0 stone"));
+        assert!(!player_command_allowed(None, "gamemode creative"));
+        assert!(player_command_allowed(Some(2), "gamemode creative"));
         let (state, dir) = state_with_ops();
         for uuid in [[0x22; 16], [0x44; 16]] {
             assert_eq!(dispatch_command(&state, CommandSource::Player { uuid, name: "Player" }, "getstate")

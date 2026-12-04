@@ -3,7 +3,7 @@
 // 5 = no LEVEL_* requires found (chat permission atoms / permission sets). Aliases kept:
 // tp, tell, w, tm, xp.
 
-pub const ROOT_COMMANDS: [(&str, u8); 87] = [
+pub const ROOT_COMMANDS: [(&str, u8); 88] = [
     ("advancement", 2), // AdvancementCommands
     ("attribute", 2), // AttributeCommand
     ("ban", 3), // BanPlayerCommands
@@ -29,7 +29,7 @@ pub const ROOT_COMMANDS: [(&str, u8); 87] = [
     ("fillbiome", 2), // FillBiomeCommand
     ("forceload", 2), // ForceLoadCommand
     ("function", 2), // FunctionCommand
-    ("gamemode", 5), // GameModeCommand
+    ("gamemode", 2), // GameModeCommand::PERMISSION_CHECK
     ("give", 2), // GiveCommand
     ("help", 5), // HelpCommand
     ("jfr", 4), // JfrCommand
@@ -77,6 +77,7 @@ pub const ROOT_COMMANDS: [(&str, u8); 87] = [
     ("tell", 5), // MsgCommand
     ("tellraw", 2), // TellRawCommand
     ("tick", 3), // TickCommand
+    ("time", 2), // TimeCommand
     ("title", 2), // TitleCommand
     ("tm", 5), // TeamMsgCommand
     ("tp", 2), // TeleportCommand

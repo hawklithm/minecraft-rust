@@ -646,7 +646,7 @@ impl Conn {
 /// Connect to a 26.3 server and drive the client protocol surface, then
 /// close the socket (the C0–C3 acceptance path).
 pub async fn run(host: &str, port: u16, name: &str, online: bool) -> ClientResult {
-    let (r, _conn) = establish(host, port, name, online).await;
+    let (r, _conn) = establish(host, port, name, online, None).await;
     r
 }
 
@@ -662,11 +662,15 @@ fn encryption_key_response(hello: &component_core::login_crypto::Hello<'_>, key:
 /// Drive the connection up through the game-phase first batch (login 46/88/66
 /// + chunk batch + entity sync) and **keep the socket open** for C4's live
 /// windowed session (`--play`). `run` is exactly this plus a drop.
-async fn establish(host: &str, port: u16, name: &str, online: bool) -> (ClientResult, Option<Conn>) {
+async fn establish(host: &str, port: u16, name: &str, online: bool, local_stream: Option<std::net::TcpStream>) -> (ClientResult, Option<Conn>) {
     let mut r = ClientResult::default();
     let online_session = if online { crate::session_auth::OnlineSession::from_environment() } else { None };
     let name = online_session.as_ref().map(|session| session.name.as_str()).unwrap_or(name);
-    let stream = match TcpStream::connect((host, port)).await {
+    let stream_result = match local_stream {
+        Some(stream) => TcpStream::from_std(stream),
+        None => TcpStream::connect((host, port)).await,
+    };
+    let stream = match stream_result {
         Ok(s) => s,
         Err(_) => return (r, None),
     };
@@ -1018,7 +1022,15 @@ pub struct LiveClient {
 
 impl LiveClient {
     pub async fn connect(host: &str, port: u16, name: &str, online: bool) -> (ClientResult, Option<LiveClient>) {
-        let (r, conn) = establish(host, port, name, online).await;
+        Self::connect_inner(host, port, name, online, None).await
+    }
+
+    pub async fn connect_local(stream: std::net::TcpStream, name: &str) -> (ClientResult, Option<LiveClient>) {
+        Self::connect_inner("127.0.0.1", 0, name, false, Some(stream)).await
+    }
+
+    async fn connect_inner(host: &str, port: u16, name: &str, online: bool, stream: Option<std::net::TcpStream>) -> (ClientResult, Option<LiveClient>) {
+        let (r, conn) = establish(host, port, name, online, stream).await;
         let player_position = r.player_position;
         let registry_context=r.registry_context.clone();
         let local_player_entity_id = r.local_player_entity_id;

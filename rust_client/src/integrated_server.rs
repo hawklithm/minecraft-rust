@@ -54,6 +54,7 @@ pub enum IntegratedServerEvent {
 /// The runtime thread stays alive while the server handle owns its listener and
 /// connection tasks. The UI only sends stop requests and polls completion.
 pub struct IntegratedServerController {
+    host_stream: std::sync::Arc<std::sync::Mutex<Option<std::net::TcpStream>>>,
     commands: Option<tokio_mpsc::UnboundedSender<ServerCommand>>,
     events: Receiver<IntegratedServerEvent>,
     worker: Option<JoinHandle<()>>,
@@ -67,6 +68,8 @@ impl IntegratedServerController {
     pub fn start(config: LocalWorldConfig) -> Result<Self, String> {
         let (commands, mut command_rx) = tokio_mpsc::unbounded_channel();
         let (events_tx, events) = mpsc::channel();
+        let host_stream = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker_host_stream = host_stream.clone();
         let worker = thread::Builder::new()
             .name("integrated-minecraft-server".into())
             .spawn(move || {
@@ -89,6 +92,7 @@ impl IntegratedServerController {
                         }
                     };
                     let address = handle.local_addr();
+                    *worker_host_stream.lock().unwrap_or_else(|error| error.into_inner()) = handle.take_host_stream();
                     if events_tx.send(IntegratedServerEvent::Ready(address)).is_err() {
                         retain_orphaned_server_until_terminal(&mut handle, None).await;
                         return;
@@ -140,6 +144,7 @@ impl IntegratedServerController {
             })
             .map_err(|error| format!("Start integrated server worker: {error}"))?;
         Ok(Self {
+            host_stream,
             commands: Some(commands),
             events,
             worker: Some(worker),
@@ -148,6 +153,10 @@ impl IntegratedServerController {
             shutdown_started: false,
             retry_pending: None,
         })
+    }
+
+    pub fn take_host_stream(&mut self) -> Option<std::net::TcpStream> {
+        self.host_stream.lock().unwrap_or_else(|error| error.into_inner()).take()
     }
 
     pub fn request_shutdown(&mut self) {
@@ -382,6 +391,59 @@ mod tests {
         runtime.block_on(crate::client::LiveClient::connect(
             &address.ip().to_string(), address.port(), "IntegratedTest", false,
         ))
+    }
+
+    fn local_command_reply(server: &mut IntegratedServerController, address: SocketAddr, host: bool) -> String {
+        let stream = if host { Some(server.take_host_stream().expect("host socket exists")) } else { None };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (result, live) = match stream {
+                Some(stream) => crate::client::LiveClient::connect_local(stream, "IntegratedOwner").await,
+                None => crate::client::LiveClient::connect(&address.ip().to_string(), address.port(), "IntegratedOwner", false).await,
+            };
+            assert!(result.finish_configuration, "local connection failed: {result:?}");
+            let mut live = live.expect("live client");
+            let (id, payload) = crate::chat::encode_submission("/time add 1", 0, 0).unwrap();
+            live.send_game_packet(id, &payload).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::Packet { id, payload } = event {
+                            if id == crate::packet_ids::CB_SYSTEM_CHAT {
+                                let text = String::from_utf8_lossy(&payload).into_owned();
+                                if text.contains("Added 1 ticks") || text.contains("permission") { return text; }
+                            }
+                        }
+                    }
+                }
+            }).await.expect("command response")
+        })
+    }
+
+    #[test]
+    fn local_host_command_permission_tracks_saved_world_and_connection() {
+        for enabled in [false, true] {
+            let world = TestWorld::new();
+            let mut settings = config(&world);
+            settings.world_preset = rust_server::WorldPreset::Flat;
+            settings.allow_commands = enabled;
+            for reopen in [false, true] {
+                if reopen { settings.allow_commands = !enabled; }
+                let mut server = IntegratedServerController::start(settings.clone()).unwrap();
+                let address = wait_ready(&mut server);
+                let level = rust_server::WorldStorage::read_level_checked(&world.0).unwrap().unwrap();
+                assert_eq!(level.allow_commands, enabled, "saved setting changed: reopen={reopen}");
+                if enabled && !reopen {
+                    assert!(local_command_reply(&mut server, address, false).contains("permission"),
+                        "an external loopback connection with the same name is not the host");
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                let reply = local_command_reply(&mut server, address, true);
+                if enabled { assert!(reply.contains("Added 1 ticks"), "{reply}"); }
+                else { assert!(reply.contains("permission"), "{reply}"); }
+                wait_stopped(&mut server).expect("local world saves on shutdown");
+            }
+        }
     }
 
     #[test]

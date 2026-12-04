@@ -110,6 +110,7 @@ impl From<std::io::Error> for LocalServerError {
 
 pub struct LocalServerHandle {
     address: SocketAddr,
+    host_stream: Option<std::net::TcpStream>,
     commands: mpsc::UnboundedSender<LocalServerCommand>,
     events: mpsc::UnboundedReceiver<LocalServerEvent>,
     task: Option<JoinHandle<Result<(), LocalServerError>>>,
@@ -256,8 +257,21 @@ impl LocalServerHandle {
             world.save_world().map_err(LocalServerError::Initialization)?;
         }
 
-        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         let address = listener.local_addr()?;
+        // Create both ends here, before publishing the address. An accepted
+        // connection is the host only when its peer is the socket we own.
+        let host_stream = std::net::TcpStream::connect(address)?;
+        let host_address = host_stream.local_addr()?;
+        let host_server_stream = loop {
+            let (stream, peer) = listener.accept()?;
+            if peer == host_address { break stream; }
+        };
+        listener.set_nonblocking(true)?;
+        host_stream.set_nonblocking(true)?;
+        host_server_stream.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(listener)?;
+        let host_server_stream = tokio::net::TcpStream::from_std(host_server_stream)?;
         let (shutdown, _receiver) = watch::channel(false);
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (event_sender, events) = mpsc::unbounded_channel();
@@ -283,10 +297,11 @@ impl LocalServerHandle {
         retain_local_server_state(&state);
         let task = tokio::spawn(run_local_server(
             listener, state, shutdown, command_receiver, event_sender, task_save_failures,
-            task_runner_panic, ticker_panic, ticker_panic_rx,
+            task_runner_panic, ticker_panic, ticker_panic_rx, host_server_stream, effective_commands,
         ));
         Ok(Self {
             address,
+            host_stream: Some(host_stream),
             commands,
             events,
             task: Some(task),
@@ -304,6 +319,9 @@ impl LocalServerHandle {
     }
 
     pub fn local_addr(&self) -> SocketAddr { self.address }
+
+    /// Transfer the one socket created with this local server to its UI owner.
+    pub fn take_host_stream(&mut self) -> Option<std::net::TcpStream> { self.host_stream.take() }
 
     /// Begin quiescing without consuming the handle. A save failure is
     /// returned as a retryable event and leaves this handle usable. Calling
@@ -1165,10 +1183,12 @@ async fn run_local_server(
     panic_injection: Arc<std::sync::atomic::AtomicUsize>,
     ticker_panic: watch::Sender<bool>,
     ticker_panic_rx: watch::Receiver<bool>,
+    host_stream: tokio::net::TcpStream,
+    host_commands: bool,
 ) -> Result<(), LocalServerError> {
     match std::panic::AssertUnwindSafe(run_local_server_supervisor(
         listener, state, shutdown, commands, events, save_failures, panic_injection,
-        ticker_panic, ticker_panic_rx,
+        ticker_panic, ticker_panic_rx, host_stream, host_commands,
     )).catch_unwind().await {
         Ok(result) => result,
         Err(_) => Err(LocalServerError::Task(
@@ -1187,9 +1207,20 @@ async fn run_local_server_supervisor(
     panic_injection: Arc<std::sync::atomic::AtomicUsize>,
     ticker_panic: watch::Sender<bool>,
     mut ticker_panic_rx: watch::Receiver<bool>,
+    host_stream: tokio::net::TcpStream,
+    host_commands: bool,
 ) -> Result<(), LocalServerError> {
     let _keep_ticker_panic_sender_alive = &ticker_panic;
     let mut connections = JoinSet::new();
+    let mut host_connection = crate::connection::GameConnection::new_with_shutdown(
+        host_stream, 0, shutdown.subscribe(),
+    );
+    if host_commands { host_connection.enable_local_host_commands(); }
+    let host_state = state.clone();
+    let host_shutdown = shutdown.subscribe();
+    connections.spawn(async move {
+        crate::connection::handle_connection_with_shutdown(host_connection, host_state, host_shutdown).await
+    });
     let mut task_errors = Vec::new();
     let mut ticks = tokio::time::interval_at(
         tokio::time::Instant::now() + Duration::from_millis(50),

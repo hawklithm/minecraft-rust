@@ -2561,7 +2561,7 @@ struct PendingContainerPress {
 
 static NEXT_CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-fn start_connection_worker(host: String, port: u16, name: String, online: bool) -> PendingConnection {
+fn start_connection_worker(host: String, port: u16, name: String, online: bool, local_stream: Option<std::net::TcpStream>) -> PendingConnection {
     let generation = NEXT_CONNECTION_GENERATION.fetch_add(1, Ordering::Relaxed);
     eprintln!("[connection:{generation}] worker_start host={host} port={port} online={online}");
     let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
@@ -2584,7 +2584,12 @@ fn start_connection_worker(host: String, port: u16, name: String, online: bool) 
         let connection = runtime.block_on(async {
             tokio::select! {
                 _ = cancel_rx => Err("connection cancelled".to_owned()),
-                result = tokio::time::timeout(Duration::from_secs(15), LiveClient::connect(&host, port, &name, online)) => match result {
+                result = tokio::time::timeout(Duration::from_secs(15), async {
+                    match local_stream {
+                        Some(stream) => LiveClient::connect_local(stream, &name).await,
+                        None => LiveClient::connect(&host, port, &name, online).await,
+                    }
+                }) => match result {
                     Err(_) => Err("connection timed out after 15 seconds".to_owned()),
                     Ok((client_result, Some(live))) if client_result.finish_configuration => Ok((client_result, live)),
                     Ok((client_result, _)) => Err(client_result.login_error
@@ -3380,10 +3385,14 @@ impl PlayApp {
                         && !self.local_connect_started
                     {
                         self.local_connect_started = true;
-                        self.pending_connection = Some(start_connection_worker(
-                            address.ip().to_string(), address.port(), self.player_name.clone(), false,
-                        ));
-                        self.hud.local_world_feedback = "CONNECTING TO LOCAL WORLD...".into();
+                        if let Some(stream) = self.integrated_server.as_mut().and_then(|server| server.take_host_stream()) {
+                            self.pending_connection = Some(start_connection_worker(
+                                address.ip().to_string(), address.port(), self.player_name.clone(), false, Some(stream),
+                            ));
+                            self.hud.local_world_feedback = "CONNECTING TO LOCAL WORLD...".into();
+                        } else {
+                            self.begin_local_server_shutdown("LOCAL HOST CONNECTION UNAVAILABLE; SAVING...".into(), false);
+                        }
                     }
                 }
                 Ok(crate::integrated_server::IntegratedServerEvent::Failed(error)) => {
@@ -3776,7 +3785,7 @@ impl PlayApp {
         self.cancel_pending_connection(); self.stop_current_network(); self.clear_session_state();
         self.hud.paused = true; self.hud.menu_page = 2; self.hud.menu_index = 5;
         self.hud.server_feedback = format!("CONNECTING TO {host}:{port}");
-        self.pending_connection = Some(start_connection_worker(host, port, self.player_name.clone(), self.online));
+        self.pending_connection = Some(start_connection_worker(host, port, self.player_name.clone(), self.online, None));
         if let Some(pending) = &self.pending_connection {
             eprintln!("[connection:{}] ui_connect_started", pending.generation);
         }

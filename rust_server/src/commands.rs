@@ -3,7 +3,7 @@
 //!
 //! Evidence (work/FINDINGS_LEDGER.md E30):
 //!  - 26.3 commands live in `server/commands/` (113 files, 407 literals);
-//!    87 root command names (aliases included: tp, tell, w, tm, xp).
+//!    88 root command names (aliases included: tp, tell, w, tm, xp).
 //!  - The old int permission levels 0-4 survived as an enum:
 //!    PermissionLevel { ALL=0, MODERATORS=1, GAMEMASTERS=2, ADMINS=3,
 //!    OWNERS=4 } (server/permissions/PermissionLevel.java L6-10), but the
@@ -106,8 +106,8 @@ mod tests {
 
     #[test]
     fn registry_size() {
-        assert_eq!(COMMANDS.len(), 87);
-        assert_eq!(ROOT_COMMANDS.len(), 87);
+        assert_eq!(COMMANDS.len(), 88);
+        assert_eq!(ROOT_COMMANDS.len(), 88);
     }
 
     #[test]
@@ -117,6 +117,8 @@ mod tests {
         assert_eq!(COMMANDS.required_level("say"), Some(PermissionLevel::Gamemasters));
         assert_eq!(COMMANDS.required_level("give"), Some(PermissionLevel::Gamemasters));
         assert_eq!(COMMANDS.required_level("scoreboard"), Some(PermissionLevel::Gamemasters));
+        assert_eq!(COMMANDS.required_level("time"), Some(PermissionLevel::Gamemasters));
+        assert_eq!(COMMANDS.required_level("gamemode"), Some(PermissionLevel::Gamemasters));
         assert_eq!(COMMANDS.required_level("jfr"), Some(PermissionLevel::Owners));
         assert_eq!(COMMANDS.required_level("whitelist"), Some(PermissionLevel::Admins));
     }
