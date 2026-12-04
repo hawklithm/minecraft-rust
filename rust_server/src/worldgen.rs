@@ -873,6 +873,8 @@ pub fn generate_end_chunk(chunk_x: i32, chunk_z: i32, seed: u64) -> WorldChunk {
             sections[((y - profile.min_y) / 16) as usize].set(x as usize, (y & 15) as usize, z as usize, end_stone);
         }
     } } }
+    crate::light_engine::recompute(&mut sections);
+    crate::light_engine::recompute_generated_sky(&mut sections, profile).expect("End sky lighting");
     let heightmaps = compute_heightmaps_for_min_y(&sections, profile.min_y, &std::collections::HashMap::new());
     WorldChunk { x: chunk_x, z: chunk_z, seed, sections, heightmaps,
         block_entities: Vec::new(), generated_fluid_postprocess: Vec::new(), native_last_update: 0,

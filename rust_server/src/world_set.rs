@@ -97,19 +97,27 @@ impl EndRuntime {
     fn is_dirty(&self) -> bool { !self.dirty.is_empty() || self.storage.is_dirty() }
     fn load(&mut self, x: i32, z: i32) -> Result<Option<(WorldChunk, bool)>, String> {
         if let Some(chunk) = self.chunks.get(&(x,z)) { return Ok(Some((chunk.clone(), self.external.contains(&(x,z))))); }
-        let Some((chunk, external)) = self.storage.load_chunk_checked_with_source(x,z)? else { return Ok(None) };
+        let Some((mut chunk, external)) = self.storage.load_chunk_checked_with_source(x,z)? else { return Ok(None) };
         if (chunk.x,chunk.z,chunk.seed) != (x,z,self.seed) { return Err("End chunk identity mismatch".into()); }
+        if !chunk.native_light_on {
+            crate::light_engine::recompute(&mut chunk.sections);
+            crate::light_engine::recompute_generated_sky(&mut chunk.sections, crate::terrain::DimensionProfile::THE_END)?;
+        }
         self.chunks.insert((x,z), chunk.clone());
         if external { self.external.insert((x,z)); }
         Ok(Some((chunk, external)))
     }
-    fn publish(&mut self, chunk: WorldChunk) -> Result<bool, String> {
+    fn publish(&mut self, mut chunk: WorldChunk) -> Result<bool, String> {
         if chunk.seed != self.seed { return Err("End chunk seed mismatch".into()); }
         validate_chunk_block_ids(&chunk)?;
         WorldChunk::from_full_chunk_nbt_native_with_profile(&chunk.try_to_full_chunk_nbt()?, chunk.seed,
             crate::terrain::DimensionProfile::THE_END)?;
         let key = (chunk.x,chunk.z);
         if self.chunks.contains_key(&key) || self.storage.load_chunk_checked(chunk.x,chunk.z)?.is_some() { return Ok(false); }
+        if !chunk.native_light_on {
+            crate::light_engine::recompute(&mut chunk.sections);
+            crate::light_engine::recompute_generated_sky(&mut chunk.sections, crate::terrain::DimensionProfile::THE_END)?;
+        }
         self.chunks.insert(key,chunk); self.dirty.insert(key); Ok(true)
     }
     fn store(&mut self, mut chunk: WorldChunk) -> Result<(), String> {
@@ -123,6 +131,10 @@ impl EndRuntime {
         }
         WorldChunk::from_full_chunk_nbt_native_with_profile(&chunk.try_to_full_chunk_nbt()?, chunk.seed,
             crate::terrain::DimensionProfile::THE_END)?;
+        if !chunk.native_light_on {
+            crate::light_engine::recompute(&mut chunk.sections);
+            crate::light_engine::recompute_generated_sky(&mut chunk.sections, crate::terrain::DimensionProfile::THE_END)?;
+        }
         self.chunks.insert(key, chunk);
         self.dirty.insert(key);
         Ok(())
@@ -145,6 +157,8 @@ impl EndRuntime {
         if section.get(x,y,z) == block { return Ok(false); }
         section.set(x,y,z,block);
         chunk.native_light_on = false;
+        crate::light_engine::recompute(&mut chunk.sections);
+        crate::light_engine::recompute_generated_sky(&mut chunk.sections, crate::terrain::DimensionProfile::THE_END)?;
         chunk.heightmaps = crate::worldgen::compute_heightmaps_for_min_y(&chunk.sections, 0, &std::collections::HashMap::new());
         self.dirty.insert(key);
         Ok(true)
@@ -896,8 +910,13 @@ mod tests {
         let edited = (1, 200, 2);
         assert!(worlds.set_end_block(edited, crate::worldgen::STONE).unwrap());
         assert_eq!(worlds.end_block(edited), Some(crate::worldgen::STONE));
-        let expected = worlds.load_chunk_checked(DimensionKey::TheEnd,0,0).unwrap().unwrap()
-            .level_chunk_payload_with_profile(crate::terrain::DimensionProfile::THE_END);
+        let torch = crate::worldgen::block_id("torch").unwrap();
+        assert!(worlds.set_end_block((4,200,4), torch).unwrap());
+        let lit = worlds.load_chunk_checked(DimensionKey::TheEnd,0,0).unwrap().unwrap();
+        assert_eq!(lit.sections[12].sky_light.get(4,9,4), 15);
+        assert_eq!(lit.sections[12].block_light.get(4,8,4), 14);
+        assert_eq!(lit.sections[12].block_light.get(5,8,4), 13);
+        let expected = lit.level_chunk_payload_with_profile(crate::terrain::DimensionProfile::THE_END);
         worlds.save_world().unwrap();
         assert!(root.join("dimensions/minecraft/the_end/region/r.0.0.mca").is_file());
         assert!(!root.join("dimensions/minecraft/the_nether/region/r.0.0.mca").exists());
@@ -906,6 +925,8 @@ mod tests {
         assert!(matches!(cold.request_end_chunk(0,0).unwrap(), EndChunkRequest::Ready));
         let chunk = cold.load_chunk_checked(DimensionKey::TheEnd,0,0).unwrap().unwrap();
         assert_eq!(cold.end_block((1,200,2)), Some(crate::worldgen::STONE));
+        assert_eq!(chunk.sections[12].sky_light.get(4,9,4), 15);
+        assert_eq!(chunk.sections[12].block_light.get(5,8,4), 13);
         assert_eq!(chunk.level_chunk_payload_with_profile(crate::terrain::DimensionProfile::THE_END), expected);
         drop(cold);
         remove_test_dir_safely(&root);

@@ -210,15 +210,15 @@ pub fn solve(sections: &[WorldSection]) -> Vec<u8> {
 }
 
 pub(crate) fn solve_with_timing(sections: &[WorldSection], measure: bool) -> (Vec<u8>, LightPerfTimes) {
-    assert_eq!(sections.len(), SECTION_COUNT, "light solver needs a full chunk column");
-    let mut light = vec![0u8; CELLS];
+    let height = sections.len() * SECTION_HEIGHT;
+    let mut light = vec![0u8; WIDTH * WIDTH * height];
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 16];
     let mut times = LightPerfTimes::default();
     let mut emission_cache = vec![u8::MAX; state_owner_table().len()];
 
     // 1. `propagateLightSources`: every emitting block starts at its emission.
     let source_started = measure.then(std::time::Instant::now);
-    for gy in 0..WORLD_CELLS_Y {
+    for gy in 0..height {
         let section = &sections[gy / SECTION_HEIGHT];
         let sy = gy % SECTION_HEIGHT;
         for z in 0..WIDTH {
@@ -274,7 +274,7 @@ pub(crate) fn solve_with_timing(sections: &[WorldSection], measure: bool) -> (Ve
             if z > 0 { visit(x, gy, z - 1, &mut light, &mut buckets); }
             if z + 1 < WIDTH { visit(x, gy, z + 1, &mut light, &mut buckets); }
             if gy > 0 { visit(x, gy - 1, z, &mut light, &mut buckets); }
-            if gy + 1 < WORLD_CELLS_Y { visit(x, gy + 1, z, &mut light, &mut buckets); }
+            if gy + 1 < height { visit(x, gy + 1, z, &mut light, &mut buckets); }
         }
     }
     times.bfs_us = bfs_started.map_or(0, |started| started.elapsed().as_micros());
@@ -284,8 +284,7 @@ pub(crate) fn solve_with_timing(sections: &[WorldSection], measure: bool) -> (Ve
 /// Write a solved field into the chunk's `DataLayer` storage (2048 bytes per
 /// section, low nibble first — `chunk_nbt::DataLayer::set`).
 pub fn apply_to_sections(sections: &mut [WorldSection], light: &[u8]) {
-    assert_eq!(sections.len(), SECTION_COUNT);
-    assert_eq!(light.len(), CELLS);
+    assert_eq!(light.len(), sections.len() * SECTION_HEIGHT * WIDTH * WIDTH);
     for (si, section) in sections.iter_mut().enumerate() {
         section.block_light = DataLayer::empty();
         for sy in 0..SECTION_HEIGHT {
@@ -725,10 +724,9 @@ pub(crate) fn solve_sky_resolved_chunk_with_timing(
     states: &[u32],
     measure: bool,
 ) -> (Vec<u8>, SkyPerfTimes) {
-    assert_eq!(sections.len(), SECTION_COUNT);
-    assert_eq!(states.len(), CELLS);
+    assert_eq!(states.len(), sections.len() * SECTION_HEIGHT * WIDTH * WIDTH);
     let (field, mut times) = solve_sky_field_with_timing(states, WIDTH, WIDTH, measure);
-    times.state_samples = CELLS;
+    times.state_samples = states.len();
     times.local_solves = 1;
     (field, times)
 }
@@ -770,9 +768,10 @@ fn solve_sky_field_with_timing(
     depth: usize,
     measure: bool,
 ) -> (Vec<u8>, SkyPerfTimes) {
-    let height = WORLD_CELLS_Y;
-    let count = width * depth * height;
-    assert_eq!(ids.len(), count);
+    let plane = width.checked_mul(depth).expect("sky plane overflow");
+    assert!(plane != 0 && ids.len() % plane == 0);
+    let height = ids.len() / plane;
+    let count = ids.len();
     let idx = |x: usize, y: usize, z: usize| (y * depth + z) * width + x;
     let mut light = vec![0u8; count];
     let mut buckets: Vec<Vec<usize>> = (0..16).map(|_| Vec::new()).collect();
@@ -961,8 +960,7 @@ fn solve_sky_region_ids(
 }
 
 pub fn apply_sky_to_sections(sections: &mut [WorldSection], light: &[u8]) {
-    assert_eq!(sections.len(), SECTION_COUNT);
-    assert_eq!(light.len(), CELLS);
+    assert_eq!(light.len(), sections.len() * SECTION_HEIGHT * WIDTH * WIDTH);
     for (si, section) in sections.iter_mut().enumerate() {
         section.sky_light = DataLayer::empty();
         for sy in 0..SECTION_HEIGHT { for z in 0..WIDTH { for x in 0..WIDTH {
@@ -994,12 +992,6 @@ pub fn recompute_generated_sky(
     if sections.len() != expected_sections {
         return Err(format!(
             "sky generation has {} sections; profile requires {expected_sections}",
-            sections.len()
-        ));
-    }
-    if sections.len() != SECTION_COUNT {
-        return Err(format!(
-            "sky solver supports {SECTION_COUNT} sections, profile has {}",
             sections.len()
         ));
     }
@@ -1209,6 +1201,21 @@ mod tests {
         }
         assert_eq!(sky_light_at(&sections, 0, 0, 0), 0);
         assert_eq!(sky_light_at(&sections, 15, WORLD_CELLS_Y - 1, 15), 0);
+    }
+
+    #[test]
+    fn end_height_column_solves_skylight_and_block_light() {
+        let profile = crate::terrain::DimensionProfile::THE_END;
+        let mut sections: Vec<_> = (0..profile.sections()).map(|y| WorldSection::empty(y as i8)).collect();
+        let torch = worldgen::block_id("torch").unwrap();
+        put(&mut sections, 8, 200, 8, torch);
+        put(&mut sections, 4, 200, 4, worldgen::STONE);
+        recompute(&mut sections);
+        recompute_generated_sky(&mut sections, profile).unwrap();
+        assert_eq!(sky_light_at(&sections, 8, 201, 8), 15);
+        assert_eq!(sky_light_at(&sections, 4, 200, 4), 0);
+        assert_eq!(sections[12].block_light.get(8,8,8), 14);
+        assert_eq!(sections[12].block_light.get(9,8,8), 13);
     }
 
     #[test]
