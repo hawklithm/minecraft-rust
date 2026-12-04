@@ -258,6 +258,7 @@ fn attack_other_player(
         else if resistance < 1.0 { world.send_to(victim, CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(victim_entity as i32, velocity)); }
         world.set_player_sprinting(attacker, false);
     }
+    perform_sword_sweep(world, attacker, attacker_entity, victim_entity, on_ground, pose.sprinting, critical, strength, base);
     finish_melee_hit(world, attacker, outcome.health_lost);
     publish_player_melee_hit(world, victim, victim_entity, victim_pos, &source, &outcome);
     Some(outcome)
@@ -332,6 +333,98 @@ fn attack_knockback(velocity: (f64, f64, f64), yaw: f32, resistance: f64, on_gro
 
 fn piercing_knockback(velocity: (f64, f64, f64), yaw: f32, resistance: f64, on_ground: bool) -> (f64, f64, f64) {
     attack_knockback(velocity, yaw, resistance, on_ground, 0.4)
+}
+
+/// Player.attack's sweep after a successful primary hit. This consumes the
+/// authoritative held stack, movement, target boxes and damage pipelines.
+fn perform_sword_sweep(world: &mut crate::block_interaction::BlockWorld, attacker: u64,
+    attacker_id: u32, primary_id: u32, on_ground: bool, sprinting: bool, critical: bool,
+    strength: f32, base: f32) {
+    let Some(stack) = world.inventories.get(&attacker).map(|inventory| inventory.held()) else { return };
+    let sword = stack.item.and_then(|id| crate::items::item_registry().name_of(id as usize))
+        .is_some_and(|name| matches!(name, "wooden_sword" | "stone_sword" | "copper_sword" |
+            "iron_sword" | "golden_sword" | "diamond_sword" | "netherite_sword"));
+    let movement = world.player_known_movement.get(&attacker).copied().unwrap_or((0.0, 0.0, 0.0));
+    let speed = world.player_vitals(attacker).map_or(0.1, |v| v.movement_speed_base)
+        * world.player_movement_speed_multiplier(attacker);
+    let full = strength > crate::attack_admission::FULL_STRENGTH_THRESHOLD;
+    if !crate::attack_admission::is_sweep_attack(full, critical, sprinting && full, on_ground,
+        movement.0 * movement.0 + movement.2 * movement.2, speed, sword) { return; }
+    let Some(position) = world.players.get(&attacker).copied() else { return };
+    let Some((_, bounds, _)) = world.attack_target_facts(attacker, primary_id) else { return };
+    let area = crate::core::Aabb::new(bounds.min_x - 1.0, bounds.min_y - 0.25, bounds.min_z - 1.0,
+        bounds.max_x + 1.0, bounds.max_y + 0.25, bounds.max_z + 1.0);
+    let in_range = |pos: (f64, f64, f64)|
+        (pos.0 - position.0).powi(2) + (pos.1 - position.1).powi(2) + (pos.2 - position.2).powi(2) < 9.0;
+    let players: Vec<_> = world.player_entity_ids.iter().filter_map(|(&key, &id)| {
+        let pos = *world.players.get(&key)?;
+        let same_team = world.player_names.get(&attacker).and_then(|name| world.scoreboard.team_of(name))
+            .zip(world.player_names.get(&key).and_then(|name| world.scoreboard.team_of(name)))
+            .is_some_and(|(a, b)| a == b);
+        (key != attacker && id != primary_id && !same_team && world.arrow_can_hit_player(Some(attacker), key)
+            && in_range(pos) && area.intersects(&crate::block_interaction::player_aabb(pos)))
+            .then_some((key, id, pos))
+    }).collect();
+    let mobs: Vec<_> = world.mobs.values().filter(|mob| mob.id != primary_id && in_range(mob.pos())
+        && area.intersects(&crate::block_interaction::mob_aabb(mob.pos(), mob.entity_type)))
+        .map(|mob| (mob.id, mob.entity_type)).collect();
+    let level = match stack.effective_value(component_core::component_ids::ENCHANTMENTS) {
+        Some(component_core::Value::Enchantments(levels)) => crate::enchantments::ENCHANTMENTS.id_of("sweeping_edge")
+            .and_then(|id| levels.get(&(id as u32)).copied()).unwrap_or(0),
+        _ => 0,
+    };
+    let ratio = if level == 0 { 0.0 } else { level as f32 / (level as f32 + 1.0) };
+    let sweep_damage = 1.0 + ratio * base * (0.2 + strength * strength * 0.8);
+    let (sharp, smite, bane) = crate::enchantments::damage_enchantment_levels(&stack);
+    let source = crate::damage::DamageSource { position: Some(position), cause_entity: Some(attacker_id as i32),
+        direct_entity: Some(attacker_id as i32), cause_kind: crate::damage::DamageEntityKind::Player,
+        ..crate::damage::DamageSource::of_type("player_attack") };
+    let yaw = world.player_rot.get(&attacker).map_or(0.0, |rotation| rotation.0);
+    for (key, id, pos) in players {
+        let amount = (sweep_damage + crate::enchantments::damage_bonus(sharp, smite, bane, false, false)) * strength;
+        if let Some(mut outcome) = world.hurt_player(key, amount, &source) {
+            let armor: Vec<_> = (36..=39).map(|slot| world.inventories.get(&key)
+                .map(|inventory| inventory.slot(slot)).unwrap_or_default()).collect();
+            let resistance = f64::from(crate::armor_data::total_armor(&armor).2);
+            let grounded = world.player_on_ground.get(&key).copied().unwrap_or(true);
+            let velocity = attack_knockback(outcome.knockback.unwrap_or((0.0, 0.0, 0.0)), yaw, resistance, grounded, 0.4);
+            if outcome.took_full_damage { outcome.knockback = Some(velocity); }
+            else if resistance < 1.0 { world.send_to(key, CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(id as i32, velocity)); }
+            publish_player_melee_hit(world, key, id, pos, &source, &outcome);
+        }
+    }
+    for (id, entity_type) in mobs {
+        let path = crate::entity_types::ENTITY_TYPES.by_id(entity_type as usize).map(|kind| kind.path);
+        let bonus = crate::enchantments::damage_bonus(sharp, smite, bane,
+            crate::enchantments::target_is_smite_sensitive(path), crate::enchantments::target_is_arthropod(path));
+        if let Some(mut hit) = world.hurt_mob(id, (sweep_damage + bonus) * strength, &source) {
+            // Sweep knockback does not cancel the attacker's sprint state.
+            let brain = world.mob_ai.brains.entry(id).or_insert_with(|| crate::mob_ai::MobBrain::new(hit.pos));
+            let y = hit.outcome.knockback.map_or(brain.vel_y, |velocity| velocity.1);
+            let velocity = attack_knockback((brain.kb_x, y, brain.kb_z), yaw, 0.0, brain.on_ground, 0.4);
+            (brain.kb_x, brain.vel_y, brain.kb_z) = velocity;
+            hit.outcome.knockback = Some(velocity);
+            world.broadcast_entity(CB_DAMAGE_EVENT, crate::damage::encode_damage_event(id as i32, &source, source.position), hit.pos, 160.0);
+            if hit.outcome.took_full_damage {
+                world.broadcast_entity(CB_HURT_ANIMATION, crate::damage::encode_hurt_animation(id as i32, hit.outcome.hurt_yaw), hit.pos, 160.0);
+            }
+            world.broadcast_entity(CB_SET_ENTITY_MOTION, crate::damage::encode_set_entity_motion(id as i32, velocity), hit.pos, 160.0);
+            for (index, (item, count)) in hit.drops.iter().enumerate() {
+                let drop_id = world.take_entity_id();
+                let offset = 0.25 * (index as f64 % 4.0) - 0.375;
+                let pos = (hit.pos.0 + offset, hit.pos.1 + 0.25, hit.pos.2 - offset);
+                let mut dropped = crate::inventory::DroppedItem::new(drop_id, pos, *item, *count);
+                dropped.extended_lifetime = hit.extended_drops.contains(item);
+                world.dropped_items.insert(drop_id, dropped);
+                let range = entity_range(crate::block_interaction::item_entity_type_id());
+                world.broadcast_entity(CB_ADD_ENTITY, crate::block_interaction::encode_item_entity_add(drop_id, pos.0, pos.1, pos.2), pos, range);
+                world.broadcast_entity(CB_SET_ENTITY_DATA, crate::block_interaction::encode_item_entity_data(drop_id, *item, *count), pos, range);
+            }
+        }
+    }
+    world.play_piercing_sound(attacker, &component_core::SoundEventHolder::Direct(component_core::SoundEventData {
+        location: "minecraft:entity.player.attack.sweep".into(), fixed_range_bits: None,
+    }), false);
 }
 
 /// Built-in knockback enchantment adds its level before Native halves the result.
@@ -3883,6 +3976,8 @@ async fn configuration_stage(
                             let mut hit = w.hurt_mob(target, amount, &source);
                             if let Some(hit) = &mut hit {
                                 apply_mob_melee_knockback(&mut w, player_key, target, hit, power, track_deltas);
+                                perform_sword_sweep(&mut w, player_key, player_entity_id, target,
+                                    on_ground, pose.sprinting, crit, strength, base);
                                 finish_melee_hit(&mut w, player_key, hit.outcome.health_lost);
                             }
                             let sprinting = w.critical_attack_pose(player_key, true, on_ground).sprinting;
@@ -15342,6 +15437,68 @@ mod shutdown_socket_tests {
         assert!(super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true).is_none());
         assert_eq!(world.player_vitals(victim).unwrap().health, health);
         assert!(world.take_damage_events(victim).is_empty());
+    }
+
+    #[test]
+    fn sword_sweep_hits_nearby_living_targets_but_not_allies_or_distant_players() {
+        let mut world = crate::block_interaction::BlockWorld::new(12);
+        for (key, name, x, z) in [(1, "Alex", 0.0, 0.0), (2, "Primary", 1.0, 0.0),
+            (3, "Nearby", 1.0, 0.8), (4, "Ally", 1.0, -0.8), (5, "Far", 4.0, 0.0)] {
+            world.set_player_pos(key, (x, 65.0, z));
+            world.register_player_name(key, name);
+            world.join_vitals(key);
+            world.join_inventory(key);
+            world.join_player_entity(key);
+            world.register_broadcast_listener(key);
+        }
+        let mut team = crate::scores::Team::default();
+        team.members = vec!["Alex".into(), "Ally".into()];
+        world.scoreboard.teams.insert("friends".into(), team);
+        let sword = crate::items::item_registry().id_of("iron_sword").unwrap() as u32;
+        world.inventories.get_mut(&1).unwrap().set_slot(0, crate::inventory::Stack::of(sword, 1));
+        let zombie = crate::entity_types::ENTITY_TYPES.id_of("zombie").unwrap();
+        let category = crate::entity_types::ENTITY_TYPES.by_id(zombie).unwrap().category;
+        world.mobs.insert(600, crate::mob_spawn::Mob { id: 600, entity_type: zombie as u32,
+            category, x: 1.2, y: 65.0, z: 0.3, age: 0 });
+        let attacker_id = world.player_entity_ids[&1];
+        let primary_id = world.player_entity_ids[&2];
+        let hit = super::attack_other_player(&mut world, 1, 2, attacker_id, primary_id, true).unwrap();
+        assert!(hit.health_lost > 0.0);
+        assert!(world.player_vitals(3).unwrap().health < 20.0, "nearby player took sweep damage");
+        assert_eq!(world.player_vitals(4).unwrap().health, 20.0, "allies are excluded even with friendly fire enabled");
+        assert_eq!(world.player_vitals(5).unwrap().health, 20.0);
+        assert!(world.mob_health(600).unwrap() < 20.0, "nearby zombie took sweep damage");
+        assert!(world.mob_ai.brains[&600].kb_z > 0.0, "sweep knockback reaches mob simulation");
+        let nearby_health = world.player_vitals(3).unwrap().health;
+        world.vitals.get_mut(&3).unwrap().damage_cooldown = 0.0;
+        super::perform_sword_sweep(&mut world, 1, attacker_id, primary_id, true, true, false, 1.0, 6.0);
+        assert_eq!(world.player_vitals(3).unwrap().health, nearby_health, "sprinting suppresses sweeping");
+        world.player_known_movement.insert(1, (1.0, 0.0, 0.0));
+        super::perform_sword_sweep(&mut world, 1, attacker_id, primary_id, true, false, false, 1.0, 6.0);
+        assert_eq!(world.player_vitals(3).unwrap().health, nearby_health, "fast movement suppresses sweeping");
+    }
+
+    #[test]
+    fn sweeping_edge_scales_secondary_damage_from_the_held_enchantment() {
+        let mut world = crate::block_interaction::BlockWorld::new(12);
+        for (key, x, z) in [(1, 0.0, 0.0), (2, 1.0, 0.0), (3, 1.0, 0.8)] {
+            world.set_player_pos(key, (x, 65.0, z));
+            world.join_vitals(key);
+            world.join_inventory(key);
+            world.join_player_entity(key);
+        }
+        let sword = crate::items::item_registry().id_of("iron_sword").unwrap() as u32;
+        let enchantment = crate::enchantments::ENCHANTMENTS.id_of("sweeping_edge").unwrap() as u32;
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert(enchantment, 3);
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::ENCHANTMENTS, component_core::Value::Enchantments(levels));
+        world.inventories.get_mut(&1).unwrap().set_slot(0, crate::inventory::Stack::with_patch(sword, 1, patch));
+        let attacker = world.player_entity_ids[&1];
+        let primary = world.player_entity_ids[&2];
+        super::attack_other_player(&mut world, 1, 2, attacker, primary, true).unwrap();
+        assert!((world.player_vitals(3).unwrap().health - 14.5).abs() < 1e-5,
+            "level III is 1 + 3/4 times six attack damage");
     }
 
     #[test]
