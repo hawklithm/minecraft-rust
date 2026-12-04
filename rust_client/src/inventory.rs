@@ -37,6 +37,8 @@ pub const SMITHING_MENU_TYPE: u32 = 21;
 pub const LOOM_MENU_TYPE: u32 = 18;
 /// `MenuType.BEACON` registry id (`anvil` = 8).
 pub const BEACON_MENU_TYPE: u32 = 9;
+/// `MenuType.CARTOGRAPHY_TABLE` registry id (`smoker` = 22).
+pub const CARTOGRAPHY_MENU_TYPE: u32 = 23;
 /// `AbstractContainerMenu.SLOT_CLICKED_OUTSIDE`.
 pub const SLOT_OUTSIDE: i16 = -999;
 /// `ContainerInput` ids.
@@ -250,6 +252,7 @@ impl Window {
             SMITHING_MENU_TYPE => 4, // Smithing: template/base/addition/result
             LOOM_MENU_TYPE => 4, // Loom: banner/dye/pattern/result
             BEACON_MENU_TYPE => 1, // Beacon: one payment slot
+            CARTOGRAPHY_MENU_TYPE => 3, // Cartography: map/additional/result
             16 => 5,
             19 => 3,  // Merchant: two inputs + result
             24 => 2,  // Stonecutter: input + selected result
@@ -499,6 +502,7 @@ impl InventoryState {
             SMITHING_MENU_TYPE => 4 + 36,
             LOOM_MENU_TYPE => 4 + 36,
             BEACON_MENU_TYPE => 1 + 36,
+            CARTOGRAPHY_MENU_TYPE => 3 + 36,
             _ => 36,
         };
         self.window = Some(Window {
@@ -978,6 +982,11 @@ impl WindowLayout {
             }
             9 => {
                 add(0, 136.0, 110.0); // beacon payment
+            }
+            23 => {
+                add(0, 15.0, 15.0); // map
+                add(1, 15.0, 52.0); // additional
+                add(2, 145.0, 39.0); // result
             }
             _ => {
                 for slot in 0..container {

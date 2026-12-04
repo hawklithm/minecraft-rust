@@ -1378,6 +1378,8 @@ pub struct BlockWorld {
     pub loom_patterns: std::collections::BTreeMap<u64, (Vec<String>, i32)>,
     /// `BeaconMenu` payment slot (a single item).
     pub beacon_sessions: std::collections::BTreeMap<u64, crate::inventory::Stack>,
+    /// `CartographyTableMenu.container`: map + additional, private per player.
+    pub cartography_sessions: std::collections::BTreeMap<u64, [crate::inventory::Stack; 2]>,
     /// `BeaconBlockEntity` `primary_effect`/`secondary_effect` per beacon block.
     pub beacon_effects: std::collections::BTreeMap<Pos, (Option<String>, Option<String>)>,
     /// `Entity.portalProcess` per player (the nether-portal transition timer).
@@ -1797,6 +1799,7 @@ impl BlockWorld {
             loom_sessions: std::collections::BTreeMap::new(),
             loom_patterns: std::collections::BTreeMap::new(),
             beacon_sessions: std::collections::BTreeMap::new(),
+            cartography_sessions: std::collections::BTreeMap::new(),
             beacon_effects: std::collections::BTreeMap::new(),
             player_portal_processes: std::collections::BTreeMap::new(),
             player_portal_cooldowns: std::collections::BTreeMap::new(),
@@ -2333,6 +2336,7 @@ impl BlockWorld {
         self.loom_sessions.remove(&key);
         self.loom_patterns.remove(&key);
         self.beacon_sessions.remove(&key);
+        self.cartography_sessions.remove(&key);
         self.selected_trades.remove(&key);
         self.trading_with.remove(&key);
         self.pending_damage.retain(|damage| damage.victim != key);
@@ -5087,6 +5091,136 @@ impl BlockWorld {
             applied,
             prediction_ok,
             stale_state,
+        })
+    }
+
+    /// `CartographyTableMenu.setupResultSlot`: the derived result for the two
+    /// input stacks. Returns the result and the `MAP_POST_PROCESSING` id the
+    /// client applies on take (0 = LOCK, 1 = SCALE, None = no processing).
+    pub fn cartography_result_preview(
+        &self,
+        map: &crate::inventory::Stack,
+        additional: &crate::inventory::Stack,
+    ) -> (crate::inventory::Stack, Option<u32>) {
+        use crate::maps::{CartographyResult, MapData};
+        if map.is_empty() || additional.is_empty() {
+            return (crate::inventory::Stack::EMPTY, None);
+        }
+        let map_name = map.item
+            .and_then(|id| crate::items::item_registry().name_of(id as usize));
+        let additional_name = additional.item
+            .and_then(|id| crate::items::item_registry().name_of(id as usize));
+        let Some((map_name, additional_name)) = map_name.zip(additional_name) else {
+            return (crate::inventory::Stack::EMPTY, None);
+        };
+        // `MapItem.getSavedData`: only a map carrying a `map_id` has data.
+        let has_map_id = map.effective_value(component_core::component_ids::MAP_ID).is_some();
+        if !has_map_id {
+            return (crate::inventory::Stack::EMPTY, None);
+        }
+        // The scale and lock flags live on the saved data; without a persisted
+        // map registry the pinned defaults (scale 0, unlocked) apply.
+        let scale = 0u8;
+        let locked = false;
+        let extendable = map_name == "filled_map";
+        match crate::maps::cartography_result(extendable, scale, locked, additional_name) {
+            CartographyResult::Scale => {
+                let mut result = map.clone();
+                result.count = 1;
+                (result, Some(crate::maps::MAP_POST_PROCESSING_SCALE))
+            }
+            CartographyResult::Lock => {
+                let mut result = map.clone();
+                result.count = 1;
+                (result, Some(crate::maps::MAP_POST_PROCESSING_LOCK))
+            }
+            CartographyResult::Clone => {
+                let mut result = map.clone();
+                result.count = 2;
+                (result, None)
+            }
+            CartographyResult::None => (crate::inventory::Stack::EMPTY, None),
+        }
+    }
+
+    /// Apply one click to the open `CartographyTableMenu`.
+    pub fn click_cartography(
+        &mut self,
+        key: u64,
+        click: &crate::containers::Click,
+    ) -> Option<PlayerMenuOutcome> {
+        let (container_id, state_id) = {
+            let menu = self.menus.get(&key)?;
+            if menu.kind != crate::containers::MenuKind::Cartography { return None; }
+            (menu.container_id, menu.state_id)
+        };
+        let ctx = crate::containers::MenuContext {
+            container_id,
+            state_id,
+            slot_count: crate::containers::CARTOGRAPHY_SLOTS as i16 + 36,
+            kind: Some(crate::containers::MenuKind::Cartography),
+        };
+        let stale_state = match crate::containers::judge_menu_click(&ctx, click) {
+            crate::containers::ClickVerdict::Reject(_) => return None,
+            crate::containers::ClickVerdict::Apply { full_resync } => full_resync,
+        };
+        let inputs_before = self.cartography_sessions.get(&key).cloned()
+            .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+        let result_before = self.cartography_result_preview(&inputs_before[0], &inputs_before[1]).0;
+        let (updates, carried, dropped, applied) = {
+            let menu = self.menus.get_mut(&key)?;
+            let inv = self.inventories.entry(key).or_default();
+            let inputs = self.cartography_sessions.entry(key)
+                .or_insert([crate::inventory::Stack::EMPTY; 2]);
+            let mut drag = std::mem::take(&mut menu.quick_craft);
+            let mut view = CartographyMenuView {
+                inputs, result: result_before.clone(), inv,
+            };
+            let effect = crate::containers::apply_click_with_drag(
+                &mut view, &mut menu.carried, &mut drag, click);
+            menu.quick_craft = drag;
+            // `onTake` consumption already happened in `take_result`.
+            let changed = effect.changed;
+            let inv = self.inventories.get(&key).expect("inventory entry");
+            let inputs_after = self.cartography_sessions.get(&key).cloned()
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            let slots = [inputs_after[0].clone(), inputs_after[1].clone(),
+                crate::inventory::Stack::EMPTY];
+            let updates: Vec<(i16, crate::inventory::Stack)> = changed.iter()
+                .map(|&slot| (slot, crate::containers::read_menu_slot(
+                    crate::containers::MenuKind::Cartography, &slots, inv, slot)))
+                .collect();
+            let applied = !changed.is_empty() || !effect.dropped.is_empty();
+            if applied {
+                if let Some(inv) = self.inventories.get_mut(&key) { inv.dirty = true; }
+            }
+            (updates, menu.carried.clone(), effect.dropped, applied)
+        };
+        self.spawn_menu_drops(key, &dropped);
+        let inputs_after = self.cartography_sessions.get(&key).cloned()
+            .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+        let result_after = self.cartography_result_preview(&inputs_after[0], &inputs_after[1]).0;
+        let mut updates = updates;
+        if applied {
+            if !updates.iter().any(|(slot, _)| *slot == crate::containers::CARTOGRAPHY_RESULT_SLOT) {
+                updates.push((crate::containers::CARTOGRAPHY_RESULT_SLOT, result_after));
+            } else if let Some(entry) = updates.iter_mut()
+                .find(|(slot, _)| *slot == crate::containers::CARTOGRAPHY_RESULT_SLOT) {
+                entry.1 = result_after;
+            }
+        }
+        let state = if applied {
+            match self.menus.get_mut(&key) {
+                Some(menu) => { menu.state_id = (menu.state_id + 1) & 0x7fff; menu.state_id }
+                None => state_id,
+            }
+        } else { state_id };
+        let prediction_ok = crate::containers::prediction_matches_with_context(
+            &click.changed_hashed, &click.carried_hashed, &updates, &carried,
+            self.component_context.as_ref());
+        Some(PlayerMenuOutcome {
+            state_id: state, updates, carried, dropped, awarded_recipes: Vec::new(),
+            applied, prediction_ok, stale_state,
         })
     }
 
@@ -8647,6 +8781,9 @@ impl BlockWorld {
         } else if kind == crate::containers::MenuKind::Beacon {
             // `BeaconMenu` owns a single payment slot.
             self.beacon_sessions.insert(key, crate::inventory::Stack::EMPTY);
+        } else if kind == crate::containers::MenuKind::Cartography {
+            // `CartographyTableMenu` owns a fresh two-slot container.
+            self.cartography_sessions.insert(key, [crate::inventory::Stack::EMPTY; 2]);
         } else if kind.is_furnace() {
             // R04.2c: the BE belongs to the (dimension, BlockPos), and its
             // stove kind comes from the block at that position. Opening a
@@ -8877,6 +9014,7 @@ impl BlockWorld {
             || kind == crate::containers::MenuKind::Smithing
             || kind == crate::containers::MenuKind::Loom
             || kind == crate::containers::MenuKind::Beacon
+            || kind == crate::containers::MenuKind::Cartography
         {
             // The grid, stonecutter ingredient, and anvil inputs belong to this player only;
             // so no other connection can change them behind this one's back.
@@ -9419,6 +9557,11 @@ impl BlockWorld {
             if let Some(stack) = self.beacon_sessions.remove(&key) {
                 self.return_menu_stack(key, &stack, at);
             }
+        }
+        if menu.kind == crate::containers::MenuKind::Cartography {
+            let slots = self.cartography_sessions.remove(&key)
+                .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
+            for stack in slots { self.return_menu_stack(key, &stack, at); }
         }
         if menu.kind == crate::containers::MenuKind::Merchant {
             if let Some(slots)=self.merchant_slots.remove(&key){
@@ -29247,6 +29390,61 @@ mod player_shift_input_tests {
     }
 
     #[test]
+    fn cartography_scales_locks_and_clones_maps() {
+        let mut world = BlockWorld::new(5200);
+        let key = 560;
+        let pos = (0, 64, 0);
+        world.set_block(pos, crate::worldgen::block_id("cartography_table").unwrap());
+        // A filled map carries a `map_id`; a plain map item does not.
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::MAP_ID, component_core::Value::Int(7));
+        let filled = crate::inventory::Stack::with_patch(ect_item("filled_map"), 1, patch);
+        assert!(filled.effective_value(component_core::component_ids::MAP_ID).is_some());
+        world.open_container(key, pos, crate::containers::MenuKind::Cartography);
+
+        // Paper extends an unlocked, extendable map below scale 4.
+        let (result, processing) = world.cartography_result_preview(
+            &filled, &crate::inventory::Stack::of(ect_item("paper"), 1));
+        assert_eq!(processing, Some(crate::maps::MAP_POST_PROCESSING_SCALE));
+        assert_eq!(result.count, 1);
+        assert_eq!(result.item, filled.item);
+
+        // A glass pane locks it; a map clones it with count 2.
+        let (_, processing) = world.cartography_result_preview(
+            &filled, &crate::inventory::Stack::of(ect_item("glass_pane"), 1));
+        assert_eq!(processing, Some(crate::maps::MAP_POST_PROCESSING_LOCK));
+        let (clone, processing) = world.cartography_result_preview(
+            &filled, &crate::inventory::Stack::of(ect_item("map"), 1));
+        assert_eq!(processing, None);
+        assert_eq!(clone.count, 2, "cloning yields two maps");
+
+        // A stack without `map_id` has no saved data and produces nothing.
+        let plain = crate::inventory::Stack::of(ect_item("map"), 1);
+        assert!(world.cartography_result_preview(
+            &plain, &crate::inventory::Stack::of(ect_item("paper"), 1)).0.is_empty());
+        // An unrelated additional item produces nothing.
+        assert!(world.cartography_result_preview(
+            &filled, &crate::inventory::Stack::of(ect_item("dirt"), 1)).0.is_empty());
+
+        // The slot rules: map slot needs `map_id`, additional takes only the
+        // three native items, and the result slot never accepts a place.
+        let view_inputs = [crate::inventory::Stack::EMPTY; 2];
+        let mut inv = crate::inventory::PlayerInventory::default();
+        let view = CartographyMenuView {
+            inputs: &mut { view_inputs }, result: crate::inventory::Stack::EMPTY, inv: &mut inv,
+        };
+        assert!(crate::containers::SlotAccess::may_place(
+            &view, crate::containers::CARTOGRAPHY_MAP_SLOT, &filled));
+        assert!(!crate::containers::SlotAccess::may_place(
+            &view, crate::containers::CARTOGRAPHY_MAP_SLOT, &plain));
+        assert!(crate::containers::SlotAccess::may_place(
+            &view, crate::containers::CARTOGRAPHY_ADDITIONAL_SLOT,
+            &crate::inventory::Stack::of(ect_item("paper"), 1)));
+        assert!(!crate::containers::SlotAccess::may_place(
+            &view, crate::containers::CARTOGRAPHY_RESULT_SLOT, &filled));
+    }
+
+    #[test]
     fn an_end_portal_in_the_end_queues_the_return_trip() {
         let mut world = BlockWorld::new(5192);
         world.get_or_generate(0, 0);
@@ -30574,6 +30772,119 @@ mod creative_mode_authority_tests {
 struct StonecutterMenuView<'a> {
     rt: &'a mut crate::crafting::StonecutterRuntime,
     inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+/// `CartographyTableMenu`: MAP(0), ADDITIONAL(1), RESULT(2) then 36 slots.
+struct CartographyMenuView<'a> {
+    inputs: &'a mut [crate::inventory::Stack; 2],
+    result: crate::inventory::Stack,
+    inv: &'a mut crate::inventory::PlayerInventory,
+}
+
+impl CartographyMenuView<'_> {
+    fn inventory_slot(menu_slot: i16) -> Option<usize> {
+        match menu_slot {
+            3..=29 => Some((menu_slot + 6) as usize),
+            30..=38 => Some((menu_slot - 30) as usize),
+            _ => None,
+        }
+    }
+
+    fn menu_slot_of_inventory(inv_slot: usize) -> Option<i16> {
+        match inv_slot {
+            9..=35 => Some(inv_slot as i16 - 6),
+            0..=8 => Some(inv_slot as i16 + 30),
+            _ => None,
+        }
+    }
+}
+
+impl crate::containers::SlotAccess for CartographyMenuView<'_> {
+    fn slot_count(&self) -> i16 { crate::containers::CARTOGRAPHY_SLOTS as i16 + 36 }
+
+    fn get(&self, menu_slot: i16) -> crate::inventory::Stack {
+        match menu_slot {
+            crate::containers::CARTOGRAPHY_MAP_SLOT => self.inputs[0].clone(),
+            crate::containers::CARTOGRAPHY_ADDITIONAL_SLOT => self.inputs[1].clone(),
+            crate::containers::CARTOGRAPHY_RESULT_SLOT => self.result.clone(),
+            _ => Self::inventory_slot(menu_slot)
+                .map(|i| self.inv.slot(i))
+                .unwrap_or(crate::inventory::Stack::EMPTY),
+        }
+    }
+
+    fn set(&mut self, menu_slot: i16, stack: crate::inventory::Stack) {
+        match menu_slot {
+            0..=1 => self.inputs[menu_slot as usize] = stack,
+            // The result is derived; a direct write would create items.
+            crate::containers::CARTOGRAPHY_RESULT_SLOT => {}
+            _ => {
+                if let Some(i) = Self::inventory_slot(menu_slot) {
+                    self.inv.set_slot(i, stack);
+                }
+            }
+        }
+    }
+
+    fn may_place(&self, menu_slot: i16, stack: &crate::inventory::Stack) -> bool {
+        if stack.is_empty() || menu_slot < 0 || menu_slot >= self.slot_count() { return false; }
+        let Some(name) = stack.item
+            .and_then(|id| crate::items::item_registry().name_of(id as usize)) else { return false };
+        match menu_slot {
+            // `Slot#mayPlace`: the map slot needs a `map_id` component; the
+            // additional slot accepts paper, a map or a glass pane.
+            crate::containers::CARTOGRAPHY_MAP_SLOT =>
+                stack.effective_value(component_core::component_ids::MAP_ID).is_some(),
+            crate::containers::CARTOGRAPHY_ADDITIONAL_SLOT =>
+                matches!(name, "paper" | "map" | "glass_pane"),
+            crate::containers::CARTOGRAPHY_RESULT_SLOT => false,
+            _ => true,
+        }
+    }
+
+    fn may_pickup(&self, menu_slot: i16) -> bool {
+        if menu_slot < 0 || menu_slot >= self.slot_count() { return false; }
+        if menu_slot == crate::containers::CARTOGRAPHY_RESULT_SLOT { return !self.result.is_empty(); }
+        true
+    }
+
+    fn is_result_slot(&self, menu_slot: i16) -> bool {
+        menu_slot == crate::containers::CARTOGRAPHY_RESULT_SLOT
+    }
+
+    fn take_result(&mut self, menu_slot: i16, carried: &mut crate::inventory::Stack) -> Vec<i16> {
+        if menu_slot != crate::containers::CARTOGRAPHY_RESULT_SLOT { return Vec::new(); }
+        if self.result.is_empty() { return Vec::new(); }
+        *carried = self.result.clone();
+        // `onTake` removes one map and one additional.
+        let mut changed = vec![crate::containers::CARTOGRAPHY_RESULT_SLOT];
+        for slot in 0..2usize {
+            if !self.inputs[slot].is_empty() {
+                self.inputs[slot].count = self.inputs[slot].count.saturating_sub(1);
+                if self.inputs[slot].count == 0 { self.inputs[slot] = crate::inventory::Stack::EMPTY; }
+                changed.push(slot as i16);
+            }
+        }
+        changed
+    }
+
+    fn quick_move_targets(&self, from: i16) -> Vec<i16> {
+        let player = 3..self.slot_count();
+        match from {
+            0..=2 => player.collect(),
+            3..=38 => vec![
+                crate::containers::CARTOGRAPHY_MAP_SLOT,
+                crate::containers::CARTOGRAPHY_ADDITIONAL_SLOT,
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn hotbar_menu_slot(&self, inv_slot: usize) -> Option<i16> { Self::menu_slot_of_inventory(inv_slot) }
+    fn hotbar_stack(&self, inv_slot: usize) -> crate::inventory::Stack { self.inv.slot(inv_slot) }
+    fn set_hotbar_stack(&mut self, inv_slot: usize, stack: crate::inventory::Stack) {
+        self.inv.set_slot(inv_slot, stack);
+    }
 }
 
 /// `BeaconMenu`: a single payment slot then the 36 player slots.

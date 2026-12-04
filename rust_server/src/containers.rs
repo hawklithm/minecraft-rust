@@ -107,6 +107,13 @@ pub const LOOM_PATTERN_SLOT: i16 = 2;
 pub const LOOM_RESULT_SLOT: i16 = 3;
 /// `MenuType.BEACON` registry id (9th registration; `anvil` = 8).
 pub const MENU_BEACON: u32 = 9;
+/// `MenuType.CARTOGRAPHY_TABLE` registry id (`smoker` = 22).
+pub const MENU_CARTOGRAPHY: u32 = 23;
+/// `CartographyTableMenu`: MAP(0) + ADDITIONAL(1) + RESULT(2).
+pub const CARTOGRAPHY_SLOTS: usize = 3;
+pub const CARTOGRAPHY_MAP_SLOT: i16 = 0;
+pub const CARTOGRAPHY_ADDITIONAL_SLOT: i16 = 1;
+pub const CARTOGRAPHY_RESULT_SLOT: i16 = 2;
 /// `BeaconMenu`: a single payment slot plus the 36 player slots.
 pub const BEACON_SLOTS: usize = 1;
 pub const BEACON_PAYMENT_SLOT: i16 = 0;
@@ -177,6 +184,8 @@ pub enum MenuKind {
     Loom,
     /// `BeaconMenu`: a single payment slot.
     Beacon,
+    /// `CartographyTableMenu`: map + additional and a derived result.
+    Cartography,
 }
 
 impl MenuKind {
@@ -199,6 +208,7 @@ impl MenuKind {
             MenuKind::Smithing => SMITHING_SLOTS,
             MenuKind::Loom => LOOM_SLOTS,
             MenuKind::Beacon => BEACON_SLOTS,
+            MenuKind::Cartography => CARTOGRAPHY_SLOTS,
         }
     }
 
@@ -220,6 +230,7 @@ impl MenuKind {
             MenuKind::Smithing => MENU_SMITHING,
             MenuKind::Loom => MENU_LOOM,
             MenuKind::Beacon => MENU_BEACON,
+            MenuKind::Cartography => MENU_CARTOGRAPHY,
         }
     }
 
@@ -241,6 +252,7 @@ impl MenuKind {
             MenuKind::Smithing => "Upgrade Gear",
             MenuKind::Loom => "Loom",
             MenuKind::Beacon => "Beacon",
+            MenuKind::Cartography => "Cartography Table",
         }
     }
 
@@ -267,6 +279,7 @@ impl MenuKind {
             MenuKind::Smithing => ContainerKind::Chest,
             MenuKind::Loom => ContainerKind::Chest,
             MenuKind::Beacon => ContainerKind::Chest,
+            MenuKind::Cartography => ContainerKind::Chest,
         }
     }
 
@@ -287,6 +300,7 @@ impl MenuKind {
             "smithing_table" => Some(MenuKind::Smithing),
             "loom" => Some(MenuKind::Loom),
             "beacon" => Some(MenuKind::Beacon),
+            "cartography_table" => Some(MenuKind::Cartography),
             _ => None,
         }
     }
