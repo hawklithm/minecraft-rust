@@ -223,9 +223,7 @@ fn attack_other_player(
     if !world.arrow_can_hit_player(Some(attacker), victim) {
         return None;
     }
-    let held = world.inventories.get(&attacker).and_then(|inv| inv.held().item)
-        .and_then(|item| crate::items::item_registry().name_of(item as usize));
-    let base = crate::damage::attack_damage(held);
+    let base = world.player_attack_damage(attacker);
     let (sharp, smite, bane) = world.inventories.get(&attacker)
         .map(|inv| crate::enchantments::damage_enchantment_levels(&inv.held()))
         .unwrap_or((0, 0, 0));
@@ -239,6 +237,7 @@ fn attack_other_player(
     let position = world.players.get(&attacker).copied()?;
     let victim_pos = world.players.get(&victim).copied()?;
     world.reset_attack_ticks(attacker);
+    if amount <= 0.0 { return None; }
     let source = crate::damage::DamageSource {
         position: Some(position),
         cause_entity: Some(attacker_entity as i32),
@@ -3557,14 +3556,7 @@ async fn configuration_stage(
                     // `Player#attack`：伤害 = 物品攻击力 × 强度系数 ×（暴击 1.5）。
                     let hit = {
                         let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        let held = w.inventories.get(&player_key).and_then(|inv| {
-                            let slot = inv.selected();
-                            inv.slot(slot).item
-                        });
-                        let held_path = held.and_then(|item| {
-                            crate::items::item_registry().name_of(item as usize)
-                        });
-                        let base = crate::damage::attack_damage(held_path);
+                        let base = w.player_attack_damage(player_key);
                         // E339: `Player#attack` (Player.java:906-929) keeps the weapon's
                         // charge scale and the enchantment `magicBoost` SEPARATE:
                         //   s = getAttackStrengthScale(0.5)
@@ -3634,8 +3626,12 @@ async fn configuration_stage(
                                 .by_id(mob.entity_type as usize))
                             .map(|kind| kind.track_deltas)
                             .unwrap_or(true);
-                        w.hurt_mob(target, amount, &source)
-                            .map(|h| (h, crit, track_deltas))
+                        if amount > 0.0 {
+                            w.hurt_mob(target, amount, &source)
+                                .map(|h| (h, crit, track_deltas))
+                        } else {
+                            None
+                        }
                     };
                     // 挥臂（CB 3 SWING_MAIN_HAND）
                     let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
@@ -14087,6 +14083,49 @@ mod shutdown_socket_tests {
         assert!(super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true).is_none());
         assert_eq!(world.player_vitals(victim).unwrap().health, health);
         assert!(world.take_damage_events(victim).is_empty());
+    }
+
+    #[test]
+    fn player_melee_uses_strength_and_weakness_attributes() {
+        let mut world = crate::block_interaction::BlockWorld::new(12);
+        let (attacker, victim) = (21, 22);
+        for (key, x) in [(attacker, 8.0), (victim, 9.0)] {
+            world.set_player_pos(key, (x, 65.0, 8.0));
+            world.join_vitals(key);
+            world.join_inventory(key);
+            world.join_player_entity(key);
+        }
+        let strength = crate::mob_effects::MOB_EFFECTS.id_of("strength").unwrap() as u32;
+        let weakness = crate::mob_effects::MOB_EFFECTS.id_of("weakness").unwrap() as u32;
+        let effect = |id, amplifier| crate::mob_effects::ActiveEffect {
+            id,
+            details: component_core::EffectDetails {
+                amplifier, duration: 200, ambient: false, particles: true, icon: true, hidden: None,
+            },
+        };
+        assert_eq!(world.player_attack_damage(attacker), 1.0);
+        world.player_active_effects.entry(attacker).or_default().apply(effect(strength, 1));
+        assert_eq!(world.player_attack_damage(attacker), 7.0);
+        let attacker_id = world.player_entity_ids[&attacker];
+        let victim_id = world.player_entity_ids[&victim];
+        let scale = world.attack_strength_scale(attacker);
+        let expected = crate::damage::total_attack_damage(7.0, 0.0, scale, false);
+        let hit = super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true).unwrap();
+        assert!((hit.health_lost - expected).abs() < 1e-5);
+        world.player_active_effects.get_mut(&attacker).unwrap().remove(strength);
+        world.player_active_effects.get_mut(&attacker).unwrap().apply(effect(weakness, 0));
+        assert_eq!(world.player_attack_damage(attacker), 0.0);
+        let before = world.player_vitals(victim).unwrap();
+        let pending = world.take_damage_events(victim).len();
+        assert_eq!(pending, 1);
+        assert!(super::attack_other_player(&mut world, attacker, victim, attacker_id, victim_id, true).is_none());
+        assert_eq!(world.player_vitals(victim).unwrap(), before);
+        assert!(world.take_damage_events(victim).is_empty());
+        world.player_active_effects.get_mut(&attacker).unwrap().apply(effect(strength, 1));
+        assert_eq!(world.player_attack_damage(attacker), 3.0, "strength and weakness stack additively");
+        world.player_active_effects.get_mut(&attacker).unwrap().remove(weakness);
+        world.player_active_effects.get_mut(&attacker).unwrap().remove(strength);
+        assert_eq!(world.player_attack_damage(attacker), 1.0);
     }
 
     #[test]

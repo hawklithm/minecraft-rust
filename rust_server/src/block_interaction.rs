@@ -2437,6 +2437,26 @@ impl BlockWorld {
         multiplier.max(0.0)
     }
 
+    /// Current attack damage from the modeled held weapon and live effects.
+    /// Strength and weakness are ADD_VALUE attribute modifiers in 26.3.
+    pub fn player_attack_damage(&self, key: u64) -> f32 {
+        let held = self.inventories.get(&key).and_then(|inventory| inventory.held().item)
+            .and_then(|item| crate::items::item_registry().name_of(item as usize));
+        let mut value = crate::damage::attack_damage(held) as f64;
+        if let Some(effects) = self.player_active_effects.get(&key) {
+            for effect in effects.iter() {
+                let Some(definition) = crate::mob_effects::MOB_EFFECTS.by_id(effect.id as usize) else { continue };
+                let Some(modifier) = definition.attribute_modifier else { continue };
+                if modifier.attribute == "ATTACK_DAMAGE"
+                    && modifier.operation == crate::mob_effects::AttributeModifierOperation::AddValue
+                {
+                    value += modifier.amount as f64 * (effect.details.amplifier.max(0) as f64 + 1.0);
+                }
+            }
+        }
+        value.clamp(0.0, 2048.0) as f32
+    }
+
     fn publish_effect_change(&mut self, entity_id: u32, effect_id: u32, effect: Option<&crate::mob_effects::ActiveEffect>) {
         let packet = match effect {
             Some(effect) => (crate::game_packets_data::CB_UPDATE_MOB_EFFECT,
