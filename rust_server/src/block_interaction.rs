@@ -3871,6 +3871,44 @@ impl BlockWorld {
         Ok(())
     }
 
+    /// `BeaconBlockEntity.saveAdditional`: `primary_effect` / `secondary_effect`
+    /// hold the effect id, and `Levels` the last computed base level.
+    fn embed_beacon_effects(&self, chunk: &mut crate::worldgen::WorldChunk) {
+        for be in chunk.block_entities.iter_mut() {
+            if be.id != "minecraft:beacon" { continue; }
+            let pos = (be.x, be.y, be.z);
+            let Some((primary, secondary)) = self.beacon_effects.get(&pos) else { continue };
+            be.data.remove("primary_effect");
+            be.data.remove("secondary_effect");
+            if let Some(primary) = primary {
+                be.data.put_string("primary_effect", &format!("minecraft:{primary}"));
+            }
+            if let Some(secondary) = secondary {
+                be.data.put_string("secondary_effect", &format!("minecraft:{secondary}"));
+            }
+            be.data.put_int("Levels", self.beacon_levels_at(pos));
+        }
+    }
+
+    /// `BeaconBlockEntity.loadEffect`: only effects in `VALID_EFFECTS` survive
+    /// a load; anything else becomes "no effect".
+    fn beacon_effects_from_chunk(chunk: &crate::worldgen::WorldChunk)
+        -> Vec<(Pos, (Option<String>, Option<String>))> {
+        let read = |be: &crate::feature_placement::BlockEntity, key: &str| -> Option<String> {
+            let Some(crate::nbt::Tag::String(name)) = be.data.get(key) else { return None };
+            let path = name.strip_prefix("minecraft:").unwrap_or(&name).to_string();
+            crate::beacon::required_levels(&path).map(|_| path)
+        };
+        chunk.block_entities.iter()
+            .filter(|be| be.id == "minecraft:beacon")
+            .map(|be| {
+                ((be.x, be.y, be.z),
+                    (read(be, "primary_effect"), read(be, "secondary_effect")))
+            })
+            .filter(|(_, (primary, secondary))| primary.is_some() || secondary.is_some())
+            .collect()
+    }
+
     #[cfg(test)]
     fn container_items_from_chunk(chunk:&crate::worldgen::WorldChunk)->Vec<(Pos,Vec<crate::block_entities::ItemStack>)>{Self::container_items_from_chunk_with_context(chunk,&component_core::registry_context::RegistryContext::default()).expect("test container components")}
     fn container_items_from_chunk_with_context(chunk:&crate::worldgen::WorldChunk,context:&impl component_core::persistent::RegistryIds)->Result<Vec<(Pos,Vec<crate::block_entities::ItemStack>)>,String>{
@@ -9996,6 +10034,10 @@ impl BlockWorld {
             );
             self.block_entities.set_slots(pos, &slots);
         }
+        // `BeaconBlockEntity.loadAdditional` restores the two effect names.
+        for (pos, effects) in Self::beacon_effects_from_chunk(&self.chunks[&(cx, cz)]) {
+            self.beacon_effects.insert(pos, effects);
+        }
         if dirty_on_insert {
             self.dirty_chunks.insert((cx, cz));
         }
@@ -10556,6 +10598,7 @@ impl BlockWorld {
             if let Some(chunk) = self.chunks.get(&(cx, cz)) {
                 let mut copy = chunk.clone();
                 self.embed_container_items(&mut copy)?;
+                self.embed_beacon_effects(&mut copy);
                 snapshots.push(copy);
             }
         }
@@ -12522,6 +12565,9 @@ impl BlockWorld {
             "hopper" => Some((crate::block_entities::ContainerKind::Hopper, "minecraft:hopper")),
             _ => None,
         };
+        // `BeaconBlock` is a `BaseEntityBlock` too: it needs a persisted block
+        // entity record so `primary_effect`/`secondary_effect` survive a save.
+        let beacon_block = block_name_of(id) == "beacon";
         let old_id = {
             let chunk = match self.try_get_or_generate(cx, cz) {
                 Ok(chunk) => chunk,
@@ -12580,6 +12626,13 @@ impl BlockWorld {
                         x, y, z, id: entity_id.into(), data: crate::nbt::Compound::new(),
                     });
                 }
+            }
+            if beacon_block
+                && !chunk.block_entities.iter().any(|be| (be.x, be.y, be.z) == pos)
+            {
+                chunk.block_entities.push(crate::feature_placement::BlockEntity {
+                    x, y, z, id: "minecraft:beacon".into(), data: crate::nbt::Compound::new(),
+                });
             }
             previous
         };
@@ -28990,6 +29043,57 @@ mod player_shift_input_tests {
         // refreshes the duration also decrements it once.
         assert_eq!(effect.details.duration, (9 + 2) * 20 - 1, "level 1 duration");
         assert!(effect.details.ambient && effect.details.particles);
+    }
+
+    #[test]
+    fn beacon_effects_and_levels_survive_a_cold_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_beacon_persist_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let key = 542;
+        let pos = (8, 70, 8);
+        {
+            let mut world = BlockWorld::with_storage(5182, &dir);
+            world.get_or_generate(0, 0);
+            world.set_block(pos, crate::worldgen::block_id("beacon").unwrap());
+            let iron = crate::worldgen::block_id("iron_block").unwrap();
+            for x in 7..=9 { for z in 7..=9 { world.set_block((x, 69, z), iron); } }
+            assert_eq!(world.beacon_levels_at(pos), 1);
+            // The placed beacon has a persisted block-entity record.
+            assert!(world.chunks[&(0, 0)].block_entities.iter()
+                .any(|be| (be.x, be.y, be.z) == pos && be.id == "minecraft:beacon"),
+                "placing a beacon must create its block entity record");
+            world.open_container(key, pos, crate::containers::MenuKind::Beacon);
+            world.beacon_sessions.insert(key,
+                crate::inventory::Stack::of(ect_item("iron_ingot"), 1));
+            assert!(world.beacon_apply_effects(key, Some("speed"), None));
+            world.save_world().expect("persist the beacon block entity");
+        }
+        let mut reopened = BlockWorld::with_storage(5182, &dir);
+        assert!(reopened.try_chunk_generation_job_if_missing(0, 0).unwrap().is_none());
+        assert_eq!(reopened.beacon_effects.get(&pos),
+            Some(&(Some("speed".to_string()), None)),
+            "primary_effect round-trips through the block entity NBT");
+        assert_eq!(reopened.beacon_levels_at(pos), 1, "the iron base survives too");
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn beacon_load_drops_effects_outside_the_native_table() {
+        // `BeaconBlockEntity.loadEffect` filters through `VALID_EFFECTS`.
+        let mut chunk = crate::worldgen::generate_chunk(0, 0, 42);
+        let mut data = crate::nbt::Compound::new();
+        data.put_string("primary_effect", "minecraft:invisibility");
+        data.put_string("secondary_effect", "minecraft:speed");
+        chunk.block_entities.push(crate::feature_placement::BlockEntity {
+            x: 4, y: 70, z: 4, id: "minecraft:beacon".into(), data,
+        });
+        let restored = BlockWorld::beacon_effects_from_chunk(&chunk);
+        assert_eq!(restored, vec![((4, 70, 4), (None, Some("speed".to_string())))],
+            "an unknown effect is dropped, a valid one is kept");
     }
 
     #[test]
