@@ -8795,7 +8795,7 @@ impl BlockWorld {
 
     fn register_loaded_redstone_devices(&mut self, cx: i32, cz: i32) {
         let (Some(base_x), Some(base_z)) = (cx.checked_mul(16), cz.checked_mul(16)) else { return };
-        let ids: Vec<u32> = ["redstone_wire", "redstone_block", "lever"].into_iter()
+        let ids: Vec<u32> = ["redstone_wire", "redstone_block", "lever", "redstone_lamp"].into_iter()
             .filter_map(crate::worldgen::block_id).collect();
         let mut positions = Vec::new();
         if let Some(chunk) = self.chunks.get(&(cx, cz)) {
@@ -8827,9 +8827,14 @@ impl BlockWorld {
                 let power = if crate::state_props::state_value(self.state_at(pos), "powered") == Some("true") { 15 } else { 0 };
                 self.redstone.set_static_source(pos, power);
             }
+            "redstone_lamp" => {
+                let lit = crate::state_props::state_value(self.state_at(pos), "lit") == Some("true");
+                self.redstone.set_lamp(pos, lit);
+            }
             _ => {
-                if self.redstone.devices.get(&pos).is_some_and(|device| matches!(device.kind, DeviceKind::Wire | DeviceKind::StaticSource)) {
+                if self.redstone.devices.get(&pos).is_some_and(|device| matches!(device.kind, DeviceKind::Wire | DeviceKind::StaticSource | DeviceKind::Lamp)) {
                     self.redstone.devices.remove(&pos);
+                    self.redstone.cancel_scheduled(pos);
                 }
             }
         }
@@ -12500,6 +12505,15 @@ impl BlockWorld {
                     self.states.remove(&pos);
                     if self.set_chunk_state_exact(pos, state) { self.prop_broadcast.push((pos, state)); }
                 }
+            }
+        }
+        for (pos, event) in &outcome.device_events {
+            let lit = match *event { "lamp_on" => "true", "lamp_off" => "false", _ => continue };
+            let Some(id) = self.block(*pos) else { continue };
+            if block_name_of(id) != "redstone_lamp" { continue; }
+            if let Some(state) = crate::state_props::state_id(id, &[("lit", lit)]) {
+                self.states.remove(pos);
+                if self.set_chunk_state_exact(*pos, state) { self.prop_broadcast.push((*pos, state)); }
             }
         }
         for (pos, _) in &outcome.block_updates { self.queue_adjacent_tnt_power_checks(*pos); }
@@ -25066,6 +25080,55 @@ mod e71_tests {
             for pos in positions {
                 assert_eq!(crate::state_props::state_value(world.state_at(pos), "power"), Some("0"));
             }
+        }
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap();
+        assert!(path.starts_with(&temp) && path != temp);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn redstone_lamp_world_circuit_lights_and_delays_turnoff() {
+        let dir = std::env::temp_dir().join(format!("re_minecraft_lamp_circuit_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let (source, wire_pos, lamp_pos) = ((5, 100, 5), (6, 100, 5), (7, 100, 5));
+        let lamp = block_registry().id_of("redstone_lamp").unwrap() as u32;
+        let wire = block_registry().id_of("redstone_wire").unwrap() as u32;
+        let block = block_registry().id_of("redstone_block").unwrap() as u32;
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.set_block(lamp_pos, lamp);
+            world.set_block(wire_pos, wire);
+            world.set_block(source, block);
+            let outcome = world.tick_redstone();
+            assert!(outcome.device_events.contains(&(lamp_pos, "lamp_on")));
+            assert_eq!(crate::state_props::state_value(world.state_at(lamp_pos), "lit"), Some("true"));
+            world.take_light_updates();
+            assert_eq!(world.block_light_at(lamp_pos), 15);
+            world.save_world().unwrap();
+        }
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+            world.tick_redstone();
+            assert_eq!(crate::state_props::state_value(world.state_at(lamp_pos), "lit"), Some("true"));
+            world.set_block(source, crate::worldgen::AIR);
+            world.tick_redstone(); // schedule four ticks from the detected loss
+            for _ in 0..3 {
+                world.tick_redstone();
+                assert_eq!(crate::state_props::state_value(world.state_at(lamp_pos), "lit"), Some("true"));
+            }
+            world.set_block(source, block); // repowering cancels the pending off at its due tick
+            let repowered = world.tick_redstone();
+            assert!(!repowered.device_events.contains(&(lamp_pos, "lamp_off")));
+            assert_eq!(crate::state_props::state_value(world.state_at(lamp_pos), "lit"), Some("true"));
+            world.set_block(source, crate::worldgen::AIR);
+            world.tick_redstone();
+            for _ in 0..4 { world.tick_redstone(); }
+            assert_eq!(crate::state_props::state_value(world.state_at(lamp_pos), "lit"), Some("false"));
+            world.take_light_updates();
+            assert_eq!(world.block_light_at(lamp_pos), 0);
+            world.save_world().unwrap();
         }
         let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let path = std::fs::canonicalize(&dir).unwrap();

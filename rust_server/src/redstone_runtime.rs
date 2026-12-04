@@ -29,8 +29,8 @@
 //!   no quasi-connectivity, no redstone block events (CB 10), no piston
 //!   moving-block entities (CB 36): piston movement is an instantaneous
 //!   block-id migration with the vanilla 12-block limit.
-//! - World placements and loaded chunks register wire, redstone blocks and
-//!   levers. Other production devices are not yet registered here.
+//! - World placements and loaded chunks register wire, redstone blocks,
+//!   levers and lamps. Other production devices are not yet registered here.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -67,6 +67,7 @@ pub enum DeviceKind {
     Wire,
     Source,
     StaticSource,
+    Lamp,
     Repeater,
     Comparator,
     Piston,
@@ -164,12 +165,23 @@ impl RedstoneRuntime {
         if let Some(device) = self.devices.get_mut(&pos) { device.power = power.clamp(0, MAX_SIGNAL); }
     }
 
+    pub fn set_lamp(&mut self, pos: Pos, lit: bool) {
+        if !self.devices.get(&pos).is_some_and(|d| d.kind == DeviceKind::Lamp) {
+            self.devices.insert(pos, Device::new(DeviceKind::Lamp));
+        }
+        if let Some(device) = self.devices.get_mut(&pos) { device.powered = lit; }
+    }
+
     /// 方块被替换/破坏时移除对应的 daylight_detector Source，
     /// 避免陈旧设备继续参与红线计算。
     pub fn remove_source(&mut self, pos: Pos) {
         if self.devices.get(&pos).map_or(false, |d| d.kind == DeviceKind::Source) {
             self.devices.remove(&pos);
+            self.cancel_scheduled(pos);
         }
+    }
+
+    pub fn cancel_scheduled(&mut self, pos: Pos) {
         self.scheduled.retain(|_, positions| {
             positions.retain(|p| *p != pos);
             !positions.is_empty()
@@ -198,6 +210,11 @@ impl RedstoneRuntime {
 
     /// `Level#scheduleTick(pos, this, delay)`.
     pub fn schedule(&mut self, pos: Pos, delay: u64) {
+        if self.devices.get(&pos).is_some_and(|device| device.kind == DeviceKind::Lamp) { return; }
+        self.schedule_internal(pos, delay);
+    }
+
+    fn schedule_internal(&mut self, pos: Pos, delay: u64) {
         let due = self.game_time + delay.max(1);
         let list = self.scheduled.entry(due).or_default();
         if !list.contains(&pos) {
@@ -240,6 +257,7 @@ impl RedstoneRuntime {
                 if toward == d.facing && d.powered { d.power.clamp(0, MAX_SIGNAL) } else { 0 }
             }
             DeviceKind::Piston => 0,
+            DeviceKind::Lamp => 0,
         }
     }
 
@@ -268,6 +286,19 @@ impl RedstoneRuntime {
         direct.max(self.block_signal_at(pos))
     }
 
+    fn receiver_power(&self, world: &BlockWorld, pos: Pos) -> i32 {
+        UPDATE_ORDER.into_iter().map(|direction| {
+            let source = offset(pos, direction);
+            if self.devices.get(&source).is_some_and(|d| d.kind == DeviceKind::Wire) {
+                let state = world.state_at(source);
+                let connected = |side| crate::state_props::state_value(state, side).is_some_and(|value| value != "none");
+                SignalSource::Wire { power: self.wire_power(source), north: connected("north"),
+                    south: connected("south"), west: connected("west"), east: connected("east") }
+                    .get_signal(direction.opposite())
+            } else { self.signal_from(source, direction.opposite()) }
+        }).max().unwrap_or(0)
+    }
+
     /// `RedstoneWireEvaluator.getIncomingWireSignal` with vertical corner
     /// sampling (neighbour not a conductor -> sample the wire one below).
     pub fn incoming_at(&self, world: &BlockWorld, pos: Pos) -> i32 {
@@ -288,9 +319,8 @@ impl RedstoneRuntime {
         incoming_wire_signal(neighbour_wire, is_conductor, above_conductor, above_wire, below_wire)
     }
 
-    /// One server tick: run due scheduled ticks, then relax the wire network
-    /// to a fixed point (at most 16 passes, one per signal level), then
-    /// schedule device transitions.
+    /// One server tick: settle the modeled wire network, execute due device
+    /// ticks against that state, then schedule or apply device transitions.
     pub fn tick(&mut self, world: &mut BlockWorld) -> RedstoneOutcome {
         let mut outcome = RedstoneOutcome::default();
         self.game_time += 1;
@@ -336,6 +366,45 @@ impl RedstoneRuntime {
                         self.schedule(offset(pos, dir), 1);
                     }
                 }
+            }
+        }
+
+        // ---- Wire relaxation ----------------------------------------------
+        // A signal can travel at most 15 blocks, so 16 passes reach a fixed
+        // point even for a long chain (each pass propagates one hop).
+        for _ in 0..=MAX_SIGNAL {
+            let mut changed = false;
+            let mut wires: Vec<Pos> = self
+                .devices
+                .iter()
+                .filter(|(_, d)| d.kind == DeviceKind::Wire)
+                .map(|(p, _)| *p)
+                .collect();
+            wires.sort_unstable();
+            for pos in wires {
+                let block_signal = self.block_signal_at(pos);
+                let incoming = self.incoming_at(world, pos);
+                let target = calculate_target_strength(block_signal, incoming);
+                let old = self.wire_power(pos);
+                if old != target {
+                    if let Some(d) = self.devices.get_mut(&pos) {
+                        d.power = target;
+                    }
+                    outcome.signal_changes.push((pos, target));
+                    self.total_signal_changes += 1;
+                    self.record_change(pos, &mut outcome, world);
+                    // DefaultRedstoneWireEvaluator: update the 6 neighbours.
+                    for dir in UPDATE_ORDER {
+                        let n = offset(pos, dir);
+                        if self.devices.contains_key(&n) {
+                            self.schedule(n, 1);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
 
@@ -393,51 +462,34 @@ impl RedstoneRuntime {
                         outcome.device_events.push((pos, "piston_retract"));
                     }
                 }
+                DeviceKind::Lamp => {
+                    if d.powered && self.receiver_power(world, pos) == 0 {
+                        d.powered = false;
+                        outcome.device_events.push((pos, "lamp_off"));
+                        self.record_change(pos, &mut outcome, world);
+                    }
+                }
                 _ => {}
             }
             self.devices.insert(pos, d);
         }
 
-        // ---- Wire relaxation ----------------------------------------------
-        // A signal can travel at most 15 blocks, so 16 passes reach a fixed
-        // point even for a long chain (each pass propagates one hop).
-        for _ in 0..=MAX_SIGNAL {
-            let mut changed = false;
-            let mut wires: Vec<Pos> = self
-                .devices
-                .iter()
-                .filter(|(_, d)| d.kind == DeviceKind::Wire)
-                .map(|(p, _)| *p)
-                .collect();
-            wires.sort_unstable();
-            for pos in wires {
-                let block_signal = self.block_signal_at(pos);
-                let incoming = self.incoming_at(world, pos);
-                let target = calculate_target_strength(block_signal, incoming);
-                let old = self.wire_power(pos);
-                if old != target {
-                    if let Some(d) = self.devices.get_mut(&pos) {
-                        d.power = target;
-                    }
-                    outcome.signal_changes.push((pos, target));
-                    self.total_signal_changes += 1;
-                    self.record_change(pos, &mut outcome, world);
-                    // DefaultRedstoneWireEvaluator: update the 6 neighbours.
-                    for dir in UPDATE_ORDER {
-                        let n = offset(pos, dir);
-                        if self.devices.contains_key(&n) {
-                            self.schedule(n, 1);
-                        }
-                    }
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
+        // ---- Device transitions -------------------------------------------
+        let mut lamps: Vec<_> = self.devices.iter().filter(|(_, d)| d.kind == DeviceKind::Lamp)
+            .map(|(pos, _)| *pos).collect();
+        lamps.sort_unstable();
+        for pos in lamps {
+            let powered = self.receiver_power(world, pos) > 0;
+            let lamp = &self.devices[&pos];
+            if powered && !lamp.powered {
+                self.devices.get_mut(&pos).unwrap().powered = true;
+                outcome.device_events.push((pos, "lamp_on"));
+                self.record_change(pos, &mut outcome, world);
+            } else if !powered && lamp.powered && !lamp.scheduled {
+                self.schedule_internal(pos, 4);
+                self.devices.get_mut(&pos).unwrap().scheduled = true;
             }
         }
-
-        // ---- Device transitions -------------------------------------------
         let mut transitions: Vec<(Pos, u64, &'static str)> = Vec::new();
         for (pos, d) in &self.devices {
             match d.kind {

@@ -751,6 +751,67 @@ mod tests {
     }
 
     #[test]
+    fn local_redstone_lamp_circuit_sends_lit_state_and_light() {
+        let world = TestWorld::new();
+        let mut settings = config(&world);
+        settings.world_preset = rust_server::WorldPreset::Flat;
+        settings.allow_commands = true;
+        let mut server = IntegratedServerController::start(settings).unwrap();
+        wait_ready(&mut server);
+        let stream = server.take_host_stream().expect("owned socket");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (result, live) = crate::client::LiveClient::connect_local(stream, "LampOwner").await;
+            let mut live = live.expect("joined");
+            let spawn = if let Some(position) = result.player_position { position.pos } else {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop { for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::PlayerPosition(position) = event { return position.pos; }
+                    }}
+                }).await.expect("spawn")
+            };
+            let lamp = (spawn.0.floor() as i32 + 1, spawn.1.floor() as i32, spawn.2.floor() as i32);
+            // Pinned Native lamp state order is lit=true, lit=false (default).
+            let lit_state = crate::native_block_states::default_state_for_block("redstone_lamp").unwrap() - 1;
+            let (mut saw_lit, mut saw_light) = (false, false);
+            for (x, block) in [(lamp.0, "redstone_lamp"), (lamp.0 + 1, "redstone_wire"),
+                (lamp.0 + 2, "redstone_block")] {
+                let command = format!("/setblock {x} {} {} {block}", lamp.1, lamp.2);
+                let (id, payload) = crate::chat::encode_submission(&command, 0, 0).unwrap();
+                live.send_game_packet(id, &payload).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop { for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::Packet { id, payload } = event {
+                            if id == crate::packet_ids::CB_BLOCK_UPDATE {
+                                if let Some((pos, state)) = crate::world::decode_block_update(&payload) {
+                                    saw_lit |= pos == lamp && state == lit_state;
+                                }
+                            }
+                            if id == crate::packet_ids::CB_LIGHT_UPDATE && saw_lit { saw_light = true; }
+                            if id == crate::packet_ids::CB_SYSTEM_CHAT && String::from_utf8_lossy(&payload).contains("Changed the block") { return; }
+                        }
+                    }}
+                }).await.expect("setblock response");
+            }
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !(saw_lit && saw_light) {
+                    for event in live.poll_game_events(Duration::from_millis(100)).await {
+                        if let crate::client::GameEvent::Packet { id, payload } = event {
+                            if id == crate::packet_ids::CB_BLOCK_UPDATE {
+                                if let Some((pos, state)) = crate::world::decode_block_update(&payload) {
+                                    saw_lit |= pos == lamp && state == lit_state;
+                                }
+                            }
+                            if id == crate::packet_ids::CB_LIGHT_UPDATE && saw_lit { saw_light = true; }
+                        }
+                    }
+                }
+            }).await.expect("lit lamp and light packets");
+        });
+        wait_stopped(&mut server).expect("save isolated world");
+    }
+
+    #[test]
     fn local_teleport_command_updates_client_and_saved_position() {
         use md5::Digest;
         let world = TestWorld::new();
