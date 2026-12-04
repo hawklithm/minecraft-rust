@@ -286,6 +286,14 @@ impl RedstoneRuntime {
         direct.max(self.block_signal_at(pos))
     }
 
+    fn comparator_input_at(&self, world: &BlockWorld, pos: Pos, facing: Direction) -> i32 {
+        let behind = offset(pos, facing.opposite());
+        if world.block(behind) == crate::worldgen::block_id("end_portal_frame") {
+            return if crate::state_props::state_value(world.state_at(behind), "eye") == Some("true") { 15 } else { 0 };
+        }
+        self.input_at(pos, facing)
+    }
+
     fn receiver_power(&self, world: &BlockWorld, pos: Pos) -> i32 {
         UPDATE_ORDER.into_iter().map(|direction| {
             let source = offset(pos, direction);
@@ -434,7 +442,7 @@ impl RedstoneRuntime {
                     }
                 }
                 DeviceKind::Comparator => {
-                    let input = self.input_at(pos, d.facing);
+                    let input = self.comparator_input_at(world, pos, d.facing);
                     let side = self.side_input(pos, d.facing);
                     let output = comparator_output(input, side, d.mode);
                     let powered = comparator_powered(input, side, d.mode);
@@ -500,10 +508,11 @@ impl RedstoneRuntime {
                     }
                 }
                 DeviceKind::Comparator => {
-                    let input = self.input_at(*pos, d.facing);
+                    let input = self.comparator_input_at(world, *pos, d.facing);
                     let side = self.side_input(*pos, d.facing);
                     let output = comparator_output(input, side, d.mode);
-                    if output != d.power && !d.scheduled {
+                    let powered = comparator_powered(input, side, d.mode);
+                    if (output != d.power || powered != d.powered) && !d.scheduled {
                         transitions.push((*pos, 2, "comparator"));
                     }
                 }
@@ -750,6 +759,77 @@ mod tests {
             assert!(rt.devices[&(1, 64, 0)].powered, "repeater delay {delay}");
             assert_eq!(rt.signal_from((1, 64, 0), Direction::East), 15);
         }
+    }
+
+    #[test]
+    fn placed_comparator_reads_end_frame_after_player_inserts_eye() {
+        let mut world = BlockWorld::new(42);
+        let frame_pos = (8,100,8);
+        let comparator_pos = (9,100,8);
+        let frame = crate::worldgen::block_id("end_portal_frame").unwrap();
+        let comparator = crate::worldgen::block_id("comparator").unwrap();
+        assert!(world.set_block_with_props(frame_pos, frame, &[("eye","false"),("facing","north")]));
+        let key = 81;
+        world.set_player_pos(key, (8.5,100.0,7.0));
+        world.set_player_rot(key, 270.0, 0.0);
+        world.join_vitals(key);
+        let item = crate::items::item_registry().id_of("comparator").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(item, 1));
+        let mut interaction = crate::block_interaction::PlayerInteraction::new();
+        interaction.player_key = Some(key);
+        interaction.handle_use_item_on(&mut world, crate::block_interaction::BlockHit {
+            hand: 0, pos: frame_pos, direction: crate::block_interaction::DIR_EAST,
+            click: (1.0,0.5,0.5), inside: false, world_border_hit: false, sequence: 0,
+        });
+        assert_eq!(world.block(comparator_pos), Some(comparator));
+        assert_eq!(crate::state_props::state_value(world.state_at(comparator_pos), "facing"), Some("west"));
+        for _ in 0..4 { world.tick_redstone(); }
+        assert_eq!(world.redstone.devices[&comparator_pos].power, 0);
+        let eye = crate::items::item_registry().id_of("ender_eye").unwrap() as u32;
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(eye, 1));
+        interaction.handle_use_item_on(&mut world, crate::block_interaction::BlockHit {
+            hand: 0, pos: frame_pos, direction: 1, click: (0.5,1.0,0.5),
+            inside: false, world_border_hit: false, sequence: 1,
+        });
+        for _ in 0..4 { world.tick_redstone(); }
+        assert_eq!(world.redstone.devices[&comparator_pos].power, 15);
+        assert_eq!(world.redstone.signal_from(comparator_pos, Direction::East), 15);
+        assert_eq!(crate::state_props::state_value(world.state_at(comparator_pos), "powered"), Some("true"));
+        interaction.handle_use_item_on(&mut world, crate::block_interaction::BlockHit {
+            hand: 0, pos: comparator_pos, direction: 1, click: (0.5,1.0,0.5),
+            inside: false, world_border_hit: false, sequence: 2,
+        });
+        assert_eq!(crate::state_props::state_value(world.state_at(comparator_pos), "mode"), Some("subtract"));
+        assert!(world.set_block_with_props(frame_pos, frame, &[("eye","false"),("facing","north")]));
+        for _ in 0..4 { world.tick_redstone(); }
+        assert_eq!(world.redstone.devices[&comparator_pos].power, 0);
+        assert_eq!(crate::state_props::state_value(world.state_at(comparator_pos), "powered"), Some("false"));
+        world.set_block(comparator_pos, crate::worldgen::AIR);
+        assert!(!world.redstone.devices.contains_key(&comparator_pos));
+    }
+
+    #[test]
+    fn comparator_is_restored_and_rechecks_frame_after_cold_reopen() {
+        let root = std::env::temp_dir().join(format!("re_minecraft_comparator_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let frame = crate::worldgen::block_id("end_portal_frame").unwrap();
+        let comparator = crate::worldgen::block_id("comparator").unwrap();
+        let mut world = BlockWorld::with_storage(42, &root);
+        world.set_block_with_props((8,100,8), frame, &[("eye","true"),("facing","north")]);
+        world.set_block_with_props((9,100,8), comparator, &[("facing","west"),("mode","compare"),("powered","false")]);
+        for _ in 0..4 { world.tick_redstone(); }
+        world.save_world().unwrap();
+        drop(world);
+        let mut cold = BlockWorld::with_storage(42, &root);
+        cold.get_or_generate(0,0);
+        for _ in 0..4 { cold.tick_redstone(); }
+        assert_eq!(cold.redstone.devices[&(9,100,8)].power, 15);
+        assert_eq!(crate::state_props::state_value(cold.state_at((9,100,8)), "powered"), Some("true"));
+        drop(cold);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]

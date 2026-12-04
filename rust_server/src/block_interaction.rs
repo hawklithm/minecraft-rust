@@ -8852,7 +8852,7 @@ impl BlockWorld {
     fn register_loaded_redstone_devices(&mut self, cx: i32, cz: i32) {
         let (Some(base_x), Some(base_z)) = (cx.checked_mul(16), cz.checked_mul(16)) else { return };
         let ids: std::collections::HashSet<u32> = block_registry().iter()
-            .filter(|(_, _, block)| matches!(block.name, "redstone_wire" | "redstone_block" | "lever" | "redstone_lamp")
+            .filter(|(_, _, block)| matches!(block.name, "redstone_wire" | "redstone_block" | "lever" | "redstone_lamp" | "comparator")
                 || block.name.ends_with("_button") || block.name.ends_with("_pressure_plate"))
             .map(|(id, _, _)| id as u32).collect();
         let mut positions = Vec::new();
@@ -8895,8 +8895,32 @@ impl BlockWorld {
                 let lit = crate::state_props::state_value(self.state_at(pos), "lit") == Some("true");
                 self.redstone.set_lamp(pos, lit);
             }
+            "comparator" => {
+                let state = self.state_at(pos);
+                // Native FACING points toward the input; the runtime stores
+                // the opposite, output-facing direction.
+                let facing = match crate::state_props::state_value(state, "facing") {
+                    Some("north") => crate::core::Direction::South,
+                    Some("south") => crate::core::Direction::North,
+                    Some("east") => crate::core::Direction::West,
+                    Some("west") => crate::core::Direction::East,
+                    _ => return,
+                };
+                let mode = if crate::state_props::state_value(state, "mode") == Some("subtract") {
+                    crate::redstone_devices::ComparatorMode::Subtract
+                } else { crate::redstone_devices::ComparatorMode::Compare };
+                if !self.redstone.devices.get(&pos).is_some_and(|device| device.kind == DeviceKind::Comparator) {
+                    self.redstone.place_comparator(pos, facing, mode);
+                    if let Some(device) = self.redstone.devices.get_mut(&pos) {
+                        device.powered = crate::state_props::state_value(state, "powered") == Some("true");
+                    }
+                } else if let Some(device) = self.redstone.devices.get_mut(&pos) {
+                    device.facing = facing;
+                    device.mode = mode;
+                }
+            }
             _ => {
-                if self.redstone.devices.get(&pos).is_some_and(|device| matches!(device.kind, DeviceKind::Wire | DeviceKind::StaticSource | DeviceKind::Lamp)) {
+                if self.redstone.devices.get(&pos).is_some_and(|device| matches!(device.kind, DeviceKind::Wire | DeviceKind::StaticSource | DeviceKind::Lamp | DeviceKind::Comparator)) {
                     self.redstone.devices.remove(&pos);
                     self.redstone.cancel_scheduled(pos);
                 }
@@ -12668,6 +12692,19 @@ impl BlockWorld {
         let mut rt = std::mem::take(&mut self.redstone);
         let mut outcome = rt.tick(self);
         self.redstone = rt;
+        for (pos, event) in &outcome.device_events {
+            if *event != "comparator_refresh" { continue; }
+            let Some(device) = self.redstone.devices.get(pos) else { continue };
+            let powered = if device.powered { "true" } else { "false" };
+            let Some(id) = self.block(*pos) else { continue };
+            let Some((_, properties)) = crate::state_props::state_values(self.state_at(*pos)) else { continue };
+            let updated: Vec<_> = properties.iter().map(|(name, value)|
+                (*name, if *name == "powered" { powered } else { *value })).collect();
+            if let Some(state) = crate::state_props::state_id(id, &updated) {
+                self.states.remove(pos);
+                if self.set_chunk_state_exact(*pos, state) { self.prop_broadcast.push((*pos, state)); }
+            }
+        }
         let changed_wires: std::collections::BTreeMap<_, _> = outcome.signal_changes.iter().copied().collect();
         for (pos, power) in changed_wires {
             let Some(id) = self.block(pos) else { continue };
@@ -13637,6 +13674,20 @@ impl PlayerInteraction {
         if !self.within_interaction_reach(world, hit.pos) {
             return Vec::new();
         }
+        if hit.hand == 0 && world.block(hit.pos).map(block_name_of) == Some("comparator") {
+            if self.player_key.and_then(|key| world.player_vitals(key)).is_some_and(|v|
+                matches!(v.game_mode, crate::vitals::GameMode::Adventure | crate::vitals::GameMode::Spectator)) {
+                return Vec::new();
+            }
+            let id = world.block(hit.pos).unwrap();
+            let Some((_, mut properties)) = crate::state_props::state_values(world.state_at(hit.pos)) else { return Vec::new() };
+            let Some((_, mode)) = properties.iter_mut().find(|(name, _)| *name == "mode") else { return Vec::new() };
+            *mode = if *mode == "compare" { "subtract" } else { "compare" };
+            if world.set_block_with_props(hit.pos, id, &properties) {
+                return vec![Effect::BlockUpdate { pos: hit.pos, block_id: id }];
+            }
+            return Vec::new();
+        }
         if hit.hand == 0 && world.block(hit.pos).is_some_and(|id| block_name_of(id).ends_with("_button")) {
             if self.player_key.and_then(|key| world.player_vitals(key))
                 .is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return Vec::new(); }
@@ -13832,12 +13883,14 @@ impl PlayerInteraction {
                     props.push(("facing", facing));
                 }
             }
-        } else if block_name == "end_portal_frame" {
+        } else if matches!(block_name, "end_portal_frame" | "comparator") {
             let yaw = self.player_key.and_then(|key| world.player_rot.get(&key))
                 .map(|rotation| rotation.0).filter(|value| value.is_finite()).unwrap_or(0.0);
             let facing = ["north", "east", "south", "west"]
                 [((yaw / 90.0 + 0.5).floor() as i32).rem_euclid(4) as usize];
-            props = vec![("eye", "false"), ("facing", facing)];
+            props = if block_name == "end_portal_frame" {
+                vec![("eye", "false"), ("facing", facing)]
+            } else { vec![("facing", facing)] };
         } else {
             props = placement_props(block_name, hit.direction);
         }
