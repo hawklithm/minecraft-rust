@@ -363,7 +363,7 @@ impl<'a> Cursor<'a> {
                     Value::PiercingWeapon(value)
                 }
                 ATTACK_RANGE => Value::AttackRange(AttackRange::decode_wire(self)?),
-                POTION_DURATION_SCALE => Value::Float(FloatBits::from_bits(self.f32()?.to_bits())),
+                POTION_DURATION_SCALE | MINIMUM_ATTACK_CHARGE => Value::Float(FloatBits::from_bits(self.f32()?.to_bits())),
                 LORE => { let n = self.varint()?; if n > 256 || n as usize > self.remaining() { return Err(Error::Limit); }
                     let mut lines = Vec::new(); for _ in 0..n { lines.push(self.nbt()?); } Value::Lore(lines) },
                 RARITY => { let n = self.varint()?; if n > 3 { return Err(Error::Invalid); } Value::Rarity(n) },
@@ -1109,6 +1109,34 @@ mod tests {
         let stack = WireStack { item: Some(1), count: 1, patch };
         write_stack_checked(&mut checked, &stack, 2).unwrap();
         assert_eq!(encoded_stack_len(&stack, 2).unwrap(), checked.len());
+    }
+
+    #[test]
+    fn minimum_attack_charge_preserves_wire_persistent_and_spear_defaults() {
+        use crate::component_ids::MINIMUM_ATTACK_CHARGE as ID;
+        let context = crate::registry_context::RegistryContext::default();
+        let mut patch = Patch::default();
+        patch.set(ID, Value::Float(FloatBits::from_bits(0.5f32.to_bits())));
+        let mut wire = Vec::new();
+        write_patch(&mut wire, &patch);
+        assert_eq!(wire, [1, 0, ID as u8, 0x3f, 0, 0, 0]);
+        assert_eq!(Cursor::new(&wire, 0).patch().unwrap(), patch);
+        let stack = WireStack { item: Some(1450), count: 1, patch: patch.clone() };
+        write_stack_checked(&mut Vec::new(), &stack, crate::prototypes::ITEM_KEYS.len() as u32).unwrap();
+        let stored = crate::persistent::encode_patch(&patch, &context).unwrap();
+        assert_eq!(crate::persistent::decode_patch(&stored, &context).unwrap(), patch);
+        assert!(crate::value_hash::hash(ID, patch.added_value(ID).unwrap(), &context).is_ok());
+        for value in [-0.0f32, -0.5, 1.01, f32::INFINITY, f32::NAN] {
+            patch.set(ID, Value::Float(FloatBits::from_bits(value.to_bits())));
+            assert!(crate::persistent::encode_patch(&patch, &context).is_err(), "{value:?}");
+        }
+        for id in 1447..=1453 {
+            assert_eq!(crate::prototypes::item(id).unwrap().added_value(ID),
+                Some(&Value::Float(FloatBits::from_bits(1.0f32.to_bits()))));
+        }
+        let mut removed = Patch::default();
+        removed.remove(ID);
+        assert!(removed.effective_from(ID, crate::prototypes::item(1450).unwrap()).is_none());
     }
 
     #[test]

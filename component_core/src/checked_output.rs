@@ -144,7 +144,7 @@ impl Size {
             (DYED_COLOR, Value::Color(_)) => self.add(4),
             // POTION_DURATION_SCALE uses an unvalidated raw FLOAT stream codec;
             // the persistent NON_NEGATIVE_FLOAT constraint is checked separately.
-            (POTION_DURATION_SCALE, Value::Float(_)) => self.add(4),
+            (POTION_DURATION_SCALE | MINIMUM_ATTACK_CHARGE, Value::Float(_)) => self.add(4),
             // E395: `ArmorTrim.STREAM_CODEC` uses `ByteBufCodecs.holder`, which
             // writes `registryId + 1` (0 = direct holder).  Must match
             // `lib.rs::trim_holder` / the `Value::ArmorTrim` writer.
@@ -158,7 +158,7 @@ impl Size {
                 for colors in [&value.colors, &value.fade_colors] { self.varint(colors.len() as u32)?; self.add(colors.len().checked_mul(4).ok_or(Error::Limit)?)?; }
                 self.add(2)
             }
-            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | USE_REMAINDER | USE_COOLDOWN | PIERCING_WEAPON | ATTACK_RANGE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | POTION_DURATION_SCALE | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+            (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | USE_REMAINDER | USE_COOLDOWN | PIERCING_WEAPON | ATTACK_RANGE | MINIMUM_ATTACK_CHARGE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | POTION_DURATION_SCALE | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
             _ => Err(Error::Unsupported(id)),
         }
     }

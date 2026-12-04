@@ -19,7 +19,7 @@ pub fn item(item: u32) -> Option<&'static Patch> {
             assert!(patch.removed.is_empty(),"prototype contains a removal");
             patch
         }).collect();
-        use crate::{component_ids::{ATTACK_RANGE, PIERCING_WEAPON}, AttackRange, PiercingWeapon, SoundEventHolder};
+        use crate::{component_ids::{ATTACK_RANGE, PIERCING_WEAPON, MINIMUM_ATTACK_CHARGE}, AttackRange, PiercingWeapon, SoundEventHolder};
         let registry = crate::registry_context::RegistryContext::default();
         // `Item.Properties.spear` in the pinned 26.3 jar sets these typed defaults;
         // IDs come from the protocol-ID-sorted pinned sound registry. This overlay
@@ -41,6 +41,7 @@ pub fn item(item: u32) -> Option<&'static Patch> {
                 hit_sound: Some(SoundEventHolder::Reference(hit_id)),
             }));
             patches[id].set(ATTACK_RANGE, crate::Value::AttackRange(AttackRange::spear_default()));
+            patches[id].set(MINIMUM_ATTACK_CHARGE, Value::Float(crate::FloatBits::from_bits(1.0f32.to_bits())));
         }
         patches
     });

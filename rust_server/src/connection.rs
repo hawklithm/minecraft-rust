@@ -5399,6 +5399,35 @@ mod piercing_sb_attack_gate_tests {
     }
 
     #[test]
+    fn spear_charge_and_damage_follow_builtin_material_and_patch() {
+        let mut world = BlockWorld::new(9);
+        let key = 0x68;
+        let cases = [
+            ("wooden_spear", 1.0, 0.65f32), ("stone_spear", 2.0, 0.75),
+            ("copper_spear", 2.0, 0.85), ("iron_spear", 3.0, 0.95),
+            ("golden_spear", 1.0, 0.95), ("diamond_spear", 4.0, 1.05),
+            ("netherite_spear", 5.0, 1.15),
+        ];
+        for (name, base, duration) in cases {
+            let item = crate::items::item_registry().id_of(name).unwrap() as u32;
+            world.join_inventory(key).set_slot(0, Stack::of(item, 1));
+            assert_eq!(world.player_attack_damage(key), base, "{name}");
+            let delay = crate::damage::attack_delay_ticks(Some(name));
+            assert!((delay - 20.0 / (1.0 / duration)).abs() < 1e-5, "{name}");
+            world.attack_ticks.insert(key, 0);
+            assert!(world.player_cannot_attack_with_item(key), "{name} starts uncharged");
+            world.attack_ticks.insert(key, delay.ceil() as u32);
+            assert!(!world.player_cannot_attack_with_item(key), "{name} finishes charging");
+        }
+        let iron = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+        let mut patch = Patch::default();
+        patch.remove(component_core::component_ids::MINIMUM_ATTACK_CHARGE);
+        world.inventories.get_mut(&key).unwrap().set_slot(0, Stack::with_patch(iron, 1, patch));
+        world.attack_ticks.insert(key, 0);
+        assert!(!world.player_cannot_attack_with_item(key), "removed component suppresses the default gate");
+    }
+
+    #[test]
     fn attack_admission_uses_the_weapon_attack_range_component() {
         // `Player#getAttackRangeWith(weaponItem)`: a spear carries ATTACK_RANGE
         // (2.0 / 4.5 / 2.0 / 6.5 / 0.125 / 0.5), so its reach is far shorter

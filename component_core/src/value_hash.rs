@@ -145,7 +145,7 @@ pub(crate) fn hash_at(component: u32, value: &Value, context: &impl RegistryName
             ops::int(food.saturation_bits as i32),
             ops::int(food.can_always_eat as i32),
         ])),
-        (POTION_DURATION_SCALE, Value::Float(bits)) => {
+        (POTION_DURATION_SCALE | MINIMUM_ATTACK_CHARGE, Value::Float(bits)) => {
             Ok(ops::int(crate::java_float_to_int_bits(bits.to_bits()) as i32))
         }
         // UseCooldown: seconds float + Optional<Identifier> group.
@@ -210,7 +210,7 @@ pub(crate) fn hash_at(component: u32, value: &Value, context: &impl RegistryName
             if value.twinkle { fields.push(field("has_twinkle", ops::boolean(true))); }
             Ok(ops::map(&fields))
         }
-        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | PIERCING_WEAPON | ATTACK_RANGE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | PIERCING_WEAPON | ATTACK_RANGE | MINIMUM_ATTACK_CHARGE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
         _ => Err(Error::Unsupported(component)),
     }
 }

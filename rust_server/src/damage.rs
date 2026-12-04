@@ -408,6 +408,12 @@ pub fn attack_damage(item_path: Option<&str>) -> f32 {
         "iron_shovel" => 4.5,
         "diamond_shovel" => 5.5,
         "netherite_shovel" => 6.5,
+        // Item.Properties.spear: player base 1 plus ToolMaterial damage bonus.
+        "wooden_spear" | "golden_spear" => 1.0,
+        "stone_spear" | "copper_spear" => 2.0,
+        "iron_spear" => 3.0,
+        "diamond_spear" => 4.0,
+        "netherite_spear" => 5.0,
         "trident" => 9.0, // 1.0 + 8.0 baseline, no ToolMaterial bonus
         _ => 1.0,
     }
@@ -421,6 +427,17 @@ pub fn attack_damage(item_path: Option<&str>) -> f32 {
 /// wooden/stone/copper axe `-3.2`..`-3.2`, pickaxes `-2.8`, shovels `-3.0`, hoes
 /// `-3.0`/`-2.0`/`-1.0`/`-4.0`).  A bare hand has no modifier, so 20.0 ticks.
 pub fn attack_delay_ticks(item_path: Option<&str>) -> f32 {
+    // Item.Properties.spear derives ATTACK_SPEED from reciprocal attackDuration.
+    let spear_duration: Option<f32> = match item_path {
+        Some("wooden_spear") => Some(0.65),
+        Some("stone_spear") => Some(0.75),
+        Some("copper_spear") => Some(0.85),
+        Some("iron_spear" | "golden_spear") => Some(0.95),
+        Some("diamond_spear") => Some(1.05),
+        Some("netherite_spear") => Some(1.15),
+        _ => None,
+    };
+    if let Some(duration) = spear_duration { return 20.0 / (1.0 / duration); }
     let speed_baseline = match item_path {
         // swords: -2.4 -> 1.6 attacks/s -> 12.5 ticks
         Some("wooden_sword" | "stone_sword" | "copper_sword" | "iron_sword"
