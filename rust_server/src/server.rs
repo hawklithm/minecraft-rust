@@ -809,6 +809,9 @@ impl ServerState {
             return Err("player runtime ownership or dimension changed".into());
         }
         if world.player_vitals(lease.runtime_key).is_none_or(|v| !v.is_dead()) { return Ok(None); }
+        if world.respawn_dimension(lease.runtime_key) != DimensionKey::Overworld {
+            return Err("non-Overworld respawn point requires its dimension-specific resolver".into());
+        }
         if DimensionKey::from_resource_location(&world.shared_spawn().dimension)? != DimensionKey::Overworld {
             return Err("respawn into a non-Overworld shared spawn is not implemented".into());
         }
@@ -1290,6 +1293,7 @@ mod tests {
                 let mut worlds = state.world.lock().unwrap();
                 let mut stored = crate::storage::StoredPlayer::default();
                 stored.dimension = dimension; stored.pos = Some(pos); stored.rotation = Some((42.0, 10.0));
+                stored.respawn = Some((3, 70, 4, 22.0, 5.0, true)); stored.respawn_dimension = Some(TheNether);
                 worlds.storage.as_mut().unwrap().save_player_uuid(&uuid, &stored).unwrap();
             }
             let mut lease = state.new_player_session(uuid, key);
@@ -1310,6 +1314,8 @@ mod tests {
                 let mut cold = crate::storage::WorldStorage::open(&root);
                 let saved = cold.load_player_uuid_checked(&uuid).unwrap().unwrap();
                 assert_eq!(saved.dimension, dimension); assert_eq!(saved.pos, Some(pos));
+                assert_eq!(saved.respawn_dimension, Some(TheNether));
+                assert_eq!(saved.respawn, Some((3,70,4,22.0,5.0,true)));
             }
             if dimension == TheEnd {
                 state.begin_draining();
@@ -1325,6 +1331,8 @@ mod tests {
             let mut cold = crate::storage::WorldStorage::open(&root);
             let restored = cold.load_player_uuid_checked(&uuid).unwrap().unwrap();
             assert_eq!(restored.dimension, dimension); assert_eq!(restored.pos, Some(pos));
+            assert_eq!(restored.respawn_dimension, Some(TheNether));
+            assert_eq!(restored.respawn, Some((3,70,4,22.0,5.0,true)));
             drop(cold);
             let resolved = std::fs::canonicalize(&root).unwrap();
             assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));

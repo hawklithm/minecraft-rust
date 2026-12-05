@@ -1185,6 +1185,7 @@ pub struct BlockWorld {
     /// 原生 `ServerPlayer#setRespawnPosition`：床头坐标 + 睡时的朝向。
     /// 床被破坏时失效并回落到世界出生点（`findRespawnAndUseSpawnBlock`）。
     pub bed_respawn: std::collections::BTreeMap<u64, (Pos, f32, f32)>,
+    player_respawn_metadata: std::collections::BTreeMap<u64, (crate::storage::DimensionKey, bool)>,
     /// E153: live server-player entity ids, allocated from the same world
     /// counter as mobs, minecarts, projectiles, and item entities.
     pub player_entity_ids: std::collections::BTreeMap<u64, u32>,
@@ -2182,6 +2183,7 @@ end_crystals: std::collections::BTreeMap::new(),
             sleeping_pos: std::collections::BTreeMap::new(),
             sleep_counter: std::collections::BTreeMap::new(),
             bed_respawn: std::collections::BTreeMap::new(),
+            player_respawn_metadata: std::collections::BTreeMap::new(),
             last_world_tick: None,
             sim_phase_timings: SimulationPhaseTimings::default(),
             tick_rate: 20.0,
@@ -2533,7 +2535,7 @@ end_crystals: std::collections::BTreeMap::new(),
             .ok_or_else(|| "active player session is missing its vitals snapshot".to_string())?;
         let (pos, rotation, last_death) = self.stored_pose(key);
         let respawn = self.bed_respawn.get(&key).map(|(pos, yaw, pitch)| {
-            (pos.0, pos.1, pos.2, *yaw, *pitch, false)
+            (pos.0, pos.1, pos.2, *yaw, *pitch, self.player_respawn_metadata.get(&key).is_some_and(|(_, forced)| *forced))
         });
         let stored = crate::storage::StoredPlayer {
             dimension,
@@ -2545,6 +2547,7 @@ end_crystals: std::collections::BTreeMap::new(),
             last_death,
             last_death_dimension: self.last_death_dimension.get(&key).cloned(),
             respawn,
+            respawn_dimension: self.player_respawn_metadata.get(&key).map(|(dimension, _)| *dimension),
             enchantment_seed: self.enchantment_seeds.get(&key).copied().unwrap_or(0),
             recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
@@ -2659,6 +2662,7 @@ end_crystals: std::collections::BTreeMap::new(),
             last_death,
             last_death_dimension,
             respawn,
+            respawn_dimension,
             enchantment_seed,
         } = prepared.stored;
         self.player_session_tokens.insert(key, token);
@@ -2687,8 +2691,9 @@ end_crystals: std::collections::BTreeMap::new(),
             self.last_death_pos.insert(key, last_death);
             self.last_death_dimension.insert(key, last_death_dimension.unwrap_or_else(|| "minecraft:overworld".to_string()));
         }
-        if let Some((x, y, z, yaw, pitch, _forced)) = respawn {
+        if let Some((x, y, z, yaw, pitch, forced)) = respawn {
             self.bed_respawn.insert(key, ((x, y, z), yaw, pitch));
+            self.player_respawn_metadata.insert(key, (respawn_dimension.unwrap_or_default(), forced));
         }
         // `Player.readAdditionalSaveData`: a zero/missing XpSeed draws a fresh
         // value from the player's own random stream.
@@ -2743,6 +2748,7 @@ end_crystals: std::collections::BTreeMap::new(),
         self.last_death_pos.remove(&key);
         self.last_death_dimension.remove(&key);
         self.bed_respawn.remove(&key);
+        self.player_respawn_metadata.remove(&key);
         self.player_names.remove(&key);
         self.player_uuids.remove(&key);
         self.player_dimensions.remove(&key);
@@ -8472,7 +8478,12 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
 
     /// vanilla `die()` -> death screen -> `respawn` (CB 75).
     /// Restores health / food, clears damage timers, keeps xp.
+    pub(crate) fn respawn_dimension(&self, key: u64) -> crate::storage::DimensionKey {
+        self.player_respawn_metadata.get(&key).map_or(crate::storage::DimensionKey::Overworld, |(dimension, _)| *dimension)
+    }
+
     pub fn respawn_player(&mut self, key: u64) -> bool {
+        if self.player_respawn_metadata.get(&key).is_some_and(|(dimension, _)| *dimension != crate::storage::DimensionKey::Overworld) { return false; }
         if !self.vitals.contains_key(&key) {
             return false;
         }
@@ -8513,6 +8524,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             self.player_rot.insert(key, (yaw, pitch));
         } else {
             self.bed_respawn.remove(&key);
+            self.player_respawn_metadata.remove(&key);
             let spawn = self.shared_spawn();
             let rotation = (spawn.yaw, spawn.pitch);
             let target = self.resolved_world_spawn().unwrap_or((
@@ -8677,7 +8689,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         let vitals = self.vitals.get(&key).copied().unwrap_or_default();
         let (pos, rotation, last_death) = self.stored_pose(key);
         let respawn = self.bed_respawn.get(&key).map(|(pos, yaw, pitch)| {
-            (pos.0, pos.1, pos.2, *yaw, *pitch, false)
+            (pos.0, pos.1, pos.2, *yaw, *pitch, self.player_respawn_metadata.get(&key).is_some_and(|(_, forced)| *forced))
         });
         let stored = crate::storage::StoredPlayer {
             dimension,
@@ -8689,6 +8701,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             last_death,
             last_death_dimension: self.last_death_dimension.get(&key).cloned(),
             respawn,
+            respawn_dimension: self.player_respawn_metadata.get(&key).map(|(dimension, _)| *dimension),
             enchantment_seed: self.enchantment_seeds.get(&key).copied().unwrap_or(0),
             recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
             recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
@@ -11981,7 +11994,7 @@ storage.save_end_crystals(&end_crystals)?;
                 let last_death = self.last_death_pos.get(&key).copied();
                 let pos = self.players.get(&key).copied();
                 let respawn = self.bed_respawn.get(&key).map(|(p, yaw, pitch)| {
-                    (p.0, p.1, p.2, *yaw, *pitch, false)
+                    (p.0, p.1, p.2, *yaw, *pitch, self.player_respawn_metadata.get(&key).is_some_and(|(_, forced)| *forced))
                 });
                 if active_session && player_uuid.is_none() {
                     return Err("active player session is missing its authenticated UUID".to_string());
@@ -12002,6 +12015,7 @@ storage.save_end_crystals(&end_crystals)?;
                         last_death,
                         last_death_dimension: self.last_death_dimension.get(&key).cloned(),
                         respawn,
+                        respawn_dimension: self.player_respawn_metadata.get(&key).map(|(dimension, _)| *dimension),
                         enchantment_seed: self.enchantment_seeds.get(&key).copied().unwrap_or(0),
                         recipe_book_known: self.recipe_book_known.get(&key).cloned().unwrap_or_default(),
                         recipe_book_highlight: self.recipe_book_highlight.get(&key).cloned().unwrap_or_default(),
@@ -15001,6 +15015,7 @@ storage.save_end_crystals(&end_crystals)?;
         // 也会设置重生点。
         let rot = self.player_rot.get(&key).copied().unwrap_or((0.0, 0.0));
         self.bed_respawn.insert(key, (hit_pos, rot.0, rot.1));
+        self.player_respawn_metadata.insert(key, (crate::storage::DimensionKey::Overworld, false));
 
         // 默认 BedRule = CAN_SLEEP_WHEN_DARK（EnvironmentAttributes.java:52）：
         // 只在 `Level#isDarkOutside` 为真时才能睡，即 skyDarken >= 4

@@ -748,6 +748,8 @@ pub struct StoredPlayer {
     /// `ServerPlayer#addAdditionalSaveData` 的 `respawn` 键（26.3
     /// `RespawnConfig`）：{dimension, pos:[I;3], angle, forced}。床重生点。
     pub respawn: Option<(i32, i32, i32, f32, f32, bool)>,
+    /// Respawn level; None retains the legacy Overworld default.
+    pub respawn_dimension: Option<DimensionKey>,
     /// `Player.addAdditionalSaveData` `XpSeed` (`enchantmentSeed`). Zero means
     /// the player never opened an enchanting table; the runtime then draws one
     /// on load exactly like `Player.readAdditionalSaveData`.
@@ -865,7 +867,7 @@ pub fn player_data_to_nbt_with_context(player:&StoredPlayer,context:&impl compon
         // `RespawnConfig.CODEC` 的 XML-shaped NBT（dimension + pos + angle
         // + forced）；与 `LevelData.RespawnData` 共享 GlobalPos 布局。
         let mut respawn = Compound::new();
-        respawn.put_string("dimension", "minecraft:overworld");
+        respawn.put_string("dimension", player.respawn_dimension.unwrap_or(DimensionKey::Overworld).as_resource_location());
         respawn.put_int_array("pos", vec![x, y, z]);
         respawn.put_float("yaw", yaw);
         respawn.put_float("pitch", pitch);
@@ -991,7 +993,7 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         }
         Some(_) => return Err("LastDeathLocation must be a compound".into()),
     };
-    validate_player_global_dimension(root, "respawn")?;
+    let respawn_dimension = validate_player_global_dimension(root, "respawn")?;
     let mut entries: Vec<(usize, crate::inventory::Stack)> = Vec::new();
     if let Some(Tag::List(list)) = root.get("Inventory") {
         for tag in list {
@@ -1175,22 +1177,23 @@ pub fn player_data_from_nbt_with_context(root:&Compound,context:&impl component_
         last_death,
         last_death_dimension,
         respawn,
+        respawn_dimension,
         enchantment_seed: int_or(root, "XpSeed", 0),
     })
 }
 
-fn validate_player_global_dimension(root: &Compound, key: &str) -> Result<(), String> {
-    let Some(value) = root.get(key) else { return Ok(()); };
+fn validate_player_global_dimension(root: &Compound, key: &str) -> Result<Option<DimensionKey>, String> {
+    let Some(value) = root.get(key) else { return Ok(None); };
     let Tag::Compound(record) = value else { return Err(format!("player {key} must be a compound")); };
     let dimension = match record.get("dimension") {
         Some(Tag::String(value)) => DimensionKey::from_resource_location(value)?,
         Some(_) => return Err(format!("player {key}.dimension must be a string resource location")),
         None => return Err(format!("player {key}.dimension is missing")),
     };
-    if dimension != DimensionKey::Overworld {
-        return Err(format!("player {key} dimension {} cannot be represented by the Overworld-only player session", dimension.as_resource_location()));
+    if !matches!(record.get("pos"), Some(Tag::IntArray(pos)) if pos.len() == 3) {
+        return Err(format!("player {key}.pos must contain three coordinates"));
     }
-    Ok(())
+    Ok(Some(dimension))
 }
 
 // ---------------------------------------------------------------------------
@@ -5987,7 +5990,7 @@ mod tests {
     }
 
     #[test]
-    fn player_dimension_codec_rejects_unsupported_session_and_respawn_dimensions() {
+    fn player_dimension_codec_validates_session_and_respawn_dimensions() {
         let context = component_core::registry_context::RegistryContext::default();
         let mut root = Compound::new();
         root.put_string("Dimension", "minecraft:the_end");
@@ -6006,7 +6009,7 @@ mod tests {
             nested.put_string("dimension", "minecraft:the_nether");
             nested.put_int_array("pos", vec![1, 64, 2]);
             root.put_compound(key, nested);
-            assert!(player_data_from_nbt_with_context(&root, &context).is_err(), "{key}");
+            assert_eq!(player_data_from_nbt_with_context(&root, &context).unwrap().respawn_dimension, Some(DimensionKey::TheNether), "{key}");
         }
         let mut malformed = Compound::new();
         malformed.put_string("Dimension", "minecraft:overworld");
