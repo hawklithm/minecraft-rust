@@ -6153,31 +6153,39 @@ fn update_sim_after_teleport_ack(sim_player: &mut Option<crate::simulation::SimP
     }
 }
 
-/// Load the platform chunks before changing the player's dimension.
-async fn prepare_end_platform(state: &Arc<ServerState>) -> Result<(), std::io::Error> {
-    use crate::storage::DimensionKey;
-    let spawn = crate::dimension_travel::END_SPAWN_POINT;
-    let blocks = crate::dimension_travel::end_platform((spawn.0, spawn.1 - 1, spawn.2));
-    let chunks: std::collections::BTreeSet<_> = blocks.iter().map(|(x, _, z, _)| (x >> 4, z >> 4)).collect();
+/// Load or generate destination chunks without holding the world mutex during CPU work.
+async fn prepare_travel_chunks(
+    state: &Arc<ServerState>, dimension: crate::storage::DimensionKey,
+    chunks: std::collections::BTreeSet<(i32, i32)>,
+) -> Result<(), std::io::Error> {
     let jobs = {
         let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
         let mut jobs = Vec::new();
         for (x, z) in chunks {
-            if let Some(job) = worlds.request_dimension_chunk(DimensionKey::TheEnd, x, z)
+            if let Some(job) = worlds.request_dimension_chunk(dimension, x, z)
                 .map_err(std::io::Error::other)? { jobs.push(job); }
         }
         jobs
     };
     if !jobs.is_empty() {
-        let task = spawn_dimension_chunk_generation(DimensionKey::TheEnd, jobs)
+        let task = spawn_dimension_chunk_generation(dimension, jobs)
             .map_err(std::io::Error::other)?;
         let generated = task.await.map_err(std::io::Error::other)?;
         let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
         for (x, z, chunk) in generated {
-            worlds.publish_dimension_chunk(DimensionKey::TheEnd, x, z, chunk)
+            worlds.publish_dimension_chunk(dimension, x, z, chunk)
                 .map_err(std::io::Error::other)?;
         }
     }
+    Ok(())
+}
+
+/// Load the platform chunks before changing the player's dimension.
+async fn prepare_end_platform(state: &Arc<ServerState>) -> Result<(), std::io::Error> {
+    let spawn = crate::dimension_travel::END_SPAWN_POINT;
+    let blocks = crate::dimension_travel::end_platform((spawn.0, spawn.1 - 1, spawn.2));
+    let chunks = blocks.iter().map(|(x, _, z, _)| (x >> 4, z >> 4)).collect();
+    prepare_travel_chunks(state, crate::storage::DimensionKey::TheEnd, chunks).await?;
     let obsidian = crate::worldgen::block_id("obsidian")
         .ok_or_else(|| std::io::Error::other("obsidian is not registered"))?;
     let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -6188,9 +6196,85 @@ async fn prepare_end_platform(state: &Arc<ServerState>) -> Result<(), std::io::E
     Ok(())
 }
 
+async fn prepare_fallback_portal(
+    state: &Arc<ServerState>, dimension: crate::storage::DimensionKey,
+    corner: (i32, i32, i32), axis: crate::portals::Axis,
+) -> Result<(), std::io::Error> {
+    use crate::storage::DimensionKey;
+    if !matches!(dimension, DimensionKey::Overworld | DimensionKey::TheNether) {
+        return Err(std::io::Error::other("unsupported Nether portal destination"));
+    }
+    let obsidian = crate::worldgen::block_id("obsidian").ok_or_else(|| std::io::Error::other("obsidian missing"))?;
+    let portal = crate::worldgen::block_id("nether_portal").ok_or_else(|| std::io::Error::other("nether portal missing"))?;
+    let portal_state = crate::state_props::state_id(portal, &[("axis", axis.axis_name())])
+        .ok_or_else(|| std::io::Error::other("nether portal axis state missing"))?;
+    let mut blocks = Vec::new();
+    let mut push = |offset: (i32, i32, i32), state: u32| -> Result<(), std::io::Error> {
+        let pos = (corner.0.checked_add(offset.0), corner.1.checked_add(offset.1), corner.2.checked_add(offset.2));
+        let (Some(x), Some(y), Some(z)) = pos else { return Err(std::io::Error::other("portal coordinate overflow")); };
+        blocks.push(((x, y, z), state));
+        Ok(())
+    };
+    for offset in crate::dimension_travel::frame_offsets(axis) { push(offset, crate::block_states::state_of(obsidian))?; }
+    let (dx, dz) = match axis { crate::portals::Axis::X => (1, 0), crate::portals::Axis::Z => (0, 1) };
+    for width in 0..crate::dimension_travel::PORTAL_INTERIOR_WIDTH {
+        for height in 0..crate::dimension_travel::PORTAL_INTERIOR_HEIGHT {
+            push((width * dx, height, width * dz), portal_state)?;
+        }
+    }
+    let chunks = blocks.iter().map(|((x, _, z), _)| (x >> 4, z >> 4)).collect();
+    prepare_travel_chunks(state, dimension, chunks).await?;
+    let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+    for (pos, desired) in blocks {
+        match dimension {
+            DimensionKey::TheNether => { worlds.set_nether_state(pos, desired).map_err(std::io::Error::other)?; }
+            DimensionKey::Overworld => {
+                let id = crate::block_states::block_of_state(desired).ok_or_else(|| std::io::Error::other("portal state missing"))?;
+                if id == portal {
+                    worlds.legacy_overworld_mut().set_block_with_props(pos, id, &[("axis", axis.axis_name())]);
+                } else {
+                    worlds.legacy_overworld_mut().set_block(pos, id);
+                }
+                if worlds.legacy_overworld().block(pos).is_none() || worlds.legacy_overworld().state_at(pos) != desired {
+                    return Err(std::io::Error::other(format!("failed to place portal block at {pos:?}")));
+                }
+            }
+            DimensionKey::TheEnd => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod end_platform_transfer_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cold_nether_exit_builds_axis_z_across_chunk_boundary_and_persists() {
+        let root = std::env::temp_dir().join(format!("mc_nether_exit_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let state = crate::server::ServerState::new_with_properties_path_at_world(
+            Default::default(), root.join("server.properties"), root.clone());
+        let corner = (8, 90, 15);
+        prepare_fallback_portal(&state, crate::storage::DimensionKey::TheNether, corner, crate::portals::Axis::Z).await.unwrap();
+        let portal = crate::worldgen::block_id("nether_portal").unwrap();
+        let expected = crate::state_props::state_id(portal, &[("axis", "z")]).unwrap();
+        let seed = {
+            let mut worlds = state.world.lock().unwrap();
+            for z in 15..=16 { for y in 90..=92 {
+                assert_eq!(worlds.nether_state((8, y, z)), Some(expected));
+            } }
+            worlds.save_nether_runtime().unwrap();
+            worlds.seed
+        };
+        drop(state);
+        let mut cold = crate::world_set::WorldSet::from_legacy_overworld(
+            crate::block_interaction::BlockWorld::with_storage(seed, &root));
+        for z in [0, 1] { assert!(matches!(cold.request_nether_chunk(0, z).unwrap(), crate::world_set::NetherChunkRequest::Ready)); }
+        for z in 15..=16 { for y in 90..=92 { assert_eq!(cold.nether_state((8, y, z)), Some(expected)); } }
+        drop(cold);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn cold_destination_generates_both_chunks_before_building_platform() {
@@ -6267,8 +6351,8 @@ async fn perform_dimension_travel(
             sent_chunks, view_center, chunk_generation, movement_session, sim_player).await;
     }
     let approximate = travel::approximate_exit(request.from, to, entity);
-    let (position, yaw) = {
-        let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+    let (found, min_y, max_y) = {
+        let worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
         let (min_y, max_y) = match to {
             crate::storage::DimensionKey::Overworld => {
                 (worlds.legacy_overworld().min_y(), worlds.legacy_overworld().max_y())
@@ -6302,44 +6386,19 @@ async fn perform_dimension_travel(
                 }
             }
         }
-        let exit = match found {
-            Some(corner) => corner,
-            None => {
-                let Some(y) = travel::fallback_y(approximate.1, min_y, max_y) else {
-                    return Ok(());
-                };
-                let corner = (approximate.0, y, approximate.2);
-                let (Some(obsidian), Some(portal)) =
-                    (crate::worldgen::block_id("obsidian"), crate::worldgen::block_id("nether_portal"))
-                else { return Ok(()) };
-                for (ox, oy, oz) in travel::frame_offsets(request.entry_axis) {
-                    let pos = (corner.0 + ox, corner.1 + oy, corner.2 + oz);
-                    match to {
-                        crate::storage::DimensionKey::Overworld => {
-                            worlds.legacy_overworld_mut().set_block(pos, obsidian);
-                        }
-                        _ => { let _ = worlds.set_nether_block(pos, obsidian); }
-                    }
-                }
-                let (dx, dz) = match request.entry_axis {
-                    crate::portals::Axis::X => (1, 0),
-                    crate::portals::Axis::Z => (0, 1),
-                };
-                for width in 0..travel::PORTAL_INTERIOR_WIDTH {
-                    for height in 0..travel::PORTAL_INTERIOR_HEIGHT {
-                        let pos = (corner.0 + width * dx, corner.1 + height, corner.2 + width * dz);
-                        match to {
-                            crate::storage::DimensionKey::Overworld => {
-                                worlds.legacy_overworld_mut().set_block_with_props(
-                                    pos, portal, &[("axis", request.entry_axis.axis_name())]);
-                            }
-                            _ => { let _ = worlds.set_nether_block(pos, portal); }
-                        }
-                    }
-                }
-                corner
-            }
-        };
+        (found, min_y, max_y)
+    };
+    let exit = if let Some(corner) = found {
+        corner
+    } else {
+        let y = travel::fallback_y(approximate.1, min_y, max_y)
+            .ok_or_else(|| std::io::Error::other("no valid portal height"))?;
+        let corner = (approximate.0, y, approximate.2);
+        prepare_fallback_portal(state, to, corner, request.entry_axis).await?;
+        corner
+    };
+    let (position, yaw) = {
+        let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
         let rectangle = travel::PortalRectangle {
             min_corner: exit,
             axis1_size: travel::PORTAL_INTERIOR_WIDTH,
