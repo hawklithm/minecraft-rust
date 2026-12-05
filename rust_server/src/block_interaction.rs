@@ -1428,6 +1428,7 @@ pub(crate) end_crystals: std::collections::BTreeMap<u32, crate::end_crystal::End
     pub player_portal_cooldowns: std::collections::BTreeMap<u64, i32>,
     /// Loaded non-Overworld states sampled by WorldSet at the simulation boundary.
     pub(crate) portal_dimension_states: std::collections::BTreeMap<(crate::storage::DimensionKey, Pos), u32>,
+    pub(crate) dimension_water_samples: std::collections::BTreeMap<u64, PlayerWaterSampleResult>,
     /// Queued `Entity.changeDimension` transfers, consumed by the connection.
     pub pending_dimension_travel: std::collections::BTreeMap<u64, crate::dimension_travel::PendingTravel>,
     /// `MapIndex` + `MapItemSavedData` registry (`ServerLevel.setMapData`).
@@ -1595,12 +1596,30 @@ impl PlayerWaterTracker {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlayerWaterSampleResult {
+pub(crate) enum PlayerWaterSampleResult {
     Known(PlayerWaterSample),
     /// Native resets its previous trackers before the missing-chunk gate.
     ResetDry,
     /// Dynamic support or invalid state can't be assigned a safe water result.
     Unknown,
+}
+
+pub(crate) trait PlayerFluidView {
+    fn min_y(&self) -> i32;
+    fn max_y(&self) -> i32;
+    fn chunk_loaded(&self, x: i32, z: i32) -> bool;
+    fn block(&self, pos: Pos) -> Option<u32>;
+    fn state_at(&self, pos: Pos) -> u32;
+    fn fluid_occupancy_state(&self, pos: Pos) -> Option<crate::fluid_dynamics::FluidState>;
+}
+
+impl PlayerFluidView for BlockWorld {
+    fn min_y(&self) -> i32 { BlockWorld::min_y(self) }
+    fn max_y(&self) -> i32 { BlockWorld::max_y(self) }
+    fn chunk_loaded(&self, x: i32, z: i32) -> bool { self.chunks.contains_key(&(x, z)) }
+    fn block(&self, pos: Pos) -> Option<u32> { BlockWorld::block(self, pos) }
+    fn state_at(&self, pos: Pos) -> u32 { BlockWorld::state_at(self, pos) }
+    fn fluid_occupancy_state(&self, pos: Pos) -> Option<crate::fluid_dynamics::FluidState> { BlockWorld::fluid_occupancy_state(self, pos) }
 }
 
 impl BlockWorld {
@@ -2200,6 +2219,7 @@ end_crystals: std::collections::BTreeMap::new(),
             player_portal_processes: std::collections::BTreeMap::new(),
             player_portal_cooldowns: std::collections::BTreeMap::new(),
             portal_dimension_states: std::collections::BTreeMap::new(),
+            dimension_water_samples: std::collections::BTreeMap::new(),
             pending_dimension_travel: std::collections::BTreeMap::new(),
             map_registry: crate::maps::MapRegistry::new(),
             enchanting_offers: std::collections::BTreeMap::new(),
@@ -8259,6 +8279,8 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         self.player_on_ground.insert(key, false);
         self.player_fall_distance.insert(key, 0.0);
         self.player_known_movement.remove(&key);
+        self.player_water_trackers.remove(&key);
+        self.dimension_water_samples.remove(&key);
         self.player_portal_processes.remove(&key);
         self.player_portal_cooldowns.insert(
             key, crate::dimension_travel::DIMENSION_CHANGING_DELAY);
@@ -14021,7 +14043,7 @@ storage.save_end_crystals(&end_crystals)?;
     /// Refresh each live player's EntityFluidInteraction snapshot once per
     /// logical server tick. This is deliberately separate from packet handling:
     /// checkMovementStatistics reads the preceding entity-tick observation.
-    fn tick_player_fluid_interactions(&mut self) {
+    pub(crate) fn tick_player_fluid_interactions(&mut self) {
         let keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
         for key in keys {
             let pose_latched_unknown = self.player_pose_unknown.contains(&key)
@@ -14036,24 +14058,16 @@ storage.save_end_crystals(&end_crystals)?;
                 });
                 continue;
             };
-            let dimension = self.player_dimensions.get(&key).copied();
-            if dimension != Some(crate::storage::DimensionKey::Overworld) {
-                self.player_water_trackers.insert(key, PlayerWaterTracker {
-                    knowledge: PlayerWaterKnowledge::Unknown,
-                    pose: PlayerPoseKnowledge::Unknown,
-                    sampled_game_time: Some(self.clock.game_time),
-                });
-                continue;
-            }
-
             // Native's loaded gate resets trackers even when the prior tick was
             // wet. For poses that change the horizontal interaction box (sleep
             // and vehicles here), do not guess which chunks Native would test.
             let unsupported_pose = pose_latched_unknown || sleeping || passenger;
             let sample_result = if sleeping || passenger {
                 PlayerWaterSampleResult::Unknown
-            } else {
+            } else if self.player_dimensions.get(&key) == Some(&crate::storage::DimensionKey::Overworld) {
                 self.player_water_sample_for_tick(x, y, z, y + 1.62)
+            } else {
+                self.dimension_water_samples.get(&key).copied().unwrap_or(PlayerWaterSampleResult::Unknown)
             };
             let (knowledge, pose) = match sample_result {
                 PlayerWaterSampleResult::ResetDry => (
@@ -14090,7 +14104,7 @@ storage.save_end_crystals(&end_crystals)?;
     /// `hasFluidAndLoaded` only needs the one-block horizontal margin for its
     /// chunk gate. `Some(false)` means Native resets the interaction tracker;
     /// `None` means the box coordinates cannot be represented safely.
-    fn player_fluid_chunks_loaded(&self, x: f64, y: f64, z: f64) -> Option<bool> {
+    fn player_fluid_chunks_loaded<V: PlayerFluidView>(view: &V, x: f64, y: f64, z: f64) -> Option<bool> {
         const HALF_WIDTH: f64 = 0.3;
         const DEFLATE: f64 = 0.001;
         if !x.is_finite() || !y.is_finite() || !z.is_finite() {
@@ -14114,7 +14128,7 @@ storage.save_end_crystals(&end_crystals)?;
         let cz1 = z1.checked_add(1)? >> 4;
         for cx in cx0..=cx1 {
             for cz in cz0..=cz1 {
-                if self.chunks.get(&(cx, cz)).is_none() {
+                if !view.chunk_loaded(cx, cz) {
                     return Some(false);
                 }
             }
@@ -14129,10 +14143,16 @@ storage.save_end_crystals(&end_crystals)?;
         z: f64,
         eye_y: f64,
     ) -> PlayerWaterSampleResult {
-        match self.player_fluid_chunks_loaded(x, y, z) {
+        Self::player_water_sample_for_view(self, x, y, z, eye_y)
+    }
+
+    pub(crate) fn player_water_sample_for_view<V: PlayerFluidView>(
+        view: &V, x: f64, y: f64, z: f64, eye_y: f64,
+    ) -> PlayerWaterSampleResult {
+        match Self::player_fluid_chunks_loaded(view, x, y, z) {
             Some(false) => PlayerWaterSampleResult::ResetDry,
             None => PlayerWaterSampleResult::Unknown,
-            Some(true) => self.sample_player_water(x, y, z, eye_y)
+            Some(true) => Self::sample_player_water_from(view, x, y, z, eye_y)
                 .map(PlayerWaterSampleResult::Known)
                 .unwrap_or(PlayerWaterSampleResult::Unknown),
         }
@@ -14150,6 +14170,10 @@ storage.save_end_crystals(&end_crystals)?;
         z: f64,
         eye_y: f64,
     ) -> Option<PlayerWaterSample> {
+        Self::sample_player_water_from(self, x, y, z, eye_y)
+    }
+
+    fn sample_player_water_from<V: PlayerFluidView>(view: &V, x: f64, y: f64, z: f64, eye_y: f64) -> Option<PlayerWaterSample> {
         const HALF_WIDTH: f64 = 0.3;
         const PLAYER_HEIGHT: f64 = 1.8;
         const DEFLATE: f64 = 0.001;
@@ -14180,7 +14204,7 @@ storage.save_end_crystals(&end_crystals)?;
         let (loaded_z0, loaded_z1) = (z0.checked_sub(1)? >> 4, z1.checked_add(1)? >> 4);
         for cx in loaded_x0..=loaded_x1 {
             for cz in loaded_z0..=loaded_z1 {
-                self.chunks.get(&(cx, cz))?;
+                if !view.chunk_loaded(cx, cz) { return None; }
             }
         }
 
@@ -14189,8 +14213,8 @@ storage.save_end_crystals(&end_crystals)?;
         for bx in x0..=x1 {
             for by in y0..=y1 {
                 for bz in z0..=z1 {
-                    if by >= self.min_y() && by < self.max_y() {
-                        self.block((bx, by, bz))?;
+                    if by >= view.min_y() && by < view.max_y() {
+                        view.block((bx, by, bz))?;
                     }
                 }
             }
@@ -14201,7 +14225,7 @@ storage.save_end_crystals(&end_crystals)?;
             for by in y0..=y1 {
                 for bz in z0..=z1 {
                     let pos = (bx, by, bz);
-                    let Some(fluid) = self.fluid_occupancy_state(pos)
+                    let Some(fluid) = view.fluid_occupancy_state(pos)
                         .filter(|fluid| fluid.kind == crate::fluids::FluidKind::Water)
                     else { continue };
                     let own_height = crate::fluids::own_height(fluid.get_amount()) as f64;
@@ -14210,10 +14234,10 @@ storage.save_end_crystals(&end_crystals)?;
                     let mut fluid_top = own_height;
                     if body_min >= own_height {
                         let above = (bx, by + 1, bz);
-                        if above.1 >= self.min_y() && above.1 < self.max_y() {
-                            self.block(above)?;
+                        if above.1 >= view.min_y() && above.1 < view.max_y() {
+                            view.block(above)?;
                         }
-                        if self.fluid_occupancy_state(above)
+                        if view.fluid_occupancy_state(above)
                             .is_some_and(|other| other.kind == crate::fluids::FluidKind::Water)
                         {
                             fluid_top = 1.0;
@@ -14240,12 +14264,12 @@ storage.save_end_crystals(&end_crystals)?;
         let mut eye_in_water = false;
         let mut eye_unknown = false;
         for by in first_eye_cell_y..=eye_cell_y {
-            if by < y0 || by > y1 || by < self.min_y() || by >= self.max_y() {
+            if by < y0 || by > y1 || by < view.min_y() || by >= view.max_y() {
                 continue;
             }
             let pos = (eye_x, by, eye_z);
-            self.block(pos)?;
-            let Some(fluid) = self.fluid_occupancy_state(pos)
+            view.block(pos)?;
+            let Some(fluid) = view.fluid_occupancy_state(pos)
                 .filter(|fluid| fluid.kind == crate::fluids::FluidKind::Water)
             else { continue };
             let local_eye_y = eye_y - by as f64;
@@ -14262,10 +14286,10 @@ storage.save_end_crystals(&end_crystals)?;
                 continue;
             }
             let above = (eye_x, by + 1, eye_z);
-            if above.1 >= self.min_y() && above.1 < self.max_y() {
-                self.block(above)?;
+            if above.1 >= view.min_y() && above.1 < view.max_y() {
+                view.block(above)?;
             }
-            if self.fluid_occupancy_state(above)
+            if view.fluid_occupancy_state(above)
                 .is_some_and(|other| other.kind == crate::fluids::FluidKind::Water)
             {
                 eye_in_water = local_eye_y <= 1.0;
@@ -14273,7 +14297,7 @@ storage.save_end_crystals(&end_crystals)?;
             } else if fluid.source {
                 // Native camera height extends source fluid only for a FULL
                 // sturdy DOWN face; dynamic states remain Unknown.
-                match component_core::sturdy_faces::table().ok()?.full_down(self.state_at(above)) {
+                match component_core::sturdy_faces::table().ok()?.full_down(view.state_at(above)) {
                     Some(true) => {
                         eye_in_water = true;
                         break;

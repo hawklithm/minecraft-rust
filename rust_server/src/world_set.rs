@@ -43,6 +43,39 @@ pub struct WorldSet {
     nether_last_autosave_attempt: Option<std::time::Instant>,
 }
 
+struct DimensionFluidView<'a> {
+    worlds: &'a WorldSet,
+    dimension: DimensionKey,
+}
+
+impl crate::block_interaction::PlayerFluidView for DimensionFluidView<'_> {
+    fn min_y(&self) -> i32 { 0 }
+    fn max_y(&self) -> i32 { 256 }
+    fn chunk_loaded(&self, x: i32, z: i32) -> bool { self.worlds.loaded_dimension_chunk(self.dimension, x, z).is_some() }
+    fn block(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
+        match self.dimension { DimensionKey::TheNether => self.worlds.nether_block(pos), DimensionKey::TheEnd => self.worlds.end_block(pos), DimensionKey::Overworld => None }
+    }
+    fn state_at(&self, pos: crate::block_interaction::Pos) -> u32 {
+        match self.dimension { DimensionKey::TheNether => self.worlds.nether_state(pos), DimensionKey::TheEnd => self.worlds.end_state(pos), DimensionKey::Overworld => None }.unwrap_or(0)
+    }
+    fn fluid_occupancy_state(&self, pos: crate::block_interaction::Pos) -> Option<crate::fluid_dynamics::FluidState> {
+        use crate::block_interaction::PlayerFluidView;
+        use crate::fluid_dynamics::FluidState;
+        use crate::fluids::FluidKind;
+        let id = self.block(pos)?;
+        let state = self.state_at(pos);
+        if id == crate::worldgen::WATER || id == crate::worldgen::LAVA {
+            let kind = if id == crate::worldgen::WATER { FluidKind::Water } else { FluidKind::Lava };
+            let level = crate::state_props::state_value(state, "level")?.parse::<u8>().ok()?;
+            if level == 0 { Some(FluidState::source(kind)) }
+            else if level <= 15 { Some(FluidState::flowing(kind, 8 - (level & 7), level >= 8)) }
+            else { None }
+        } else if crate::state_props::state_value(state, "waterlogged") == Some("true") {
+            Some(FluidState::source(FluidKind::Water))
+        } else { None }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetherWorldgenKind {
     NativeNoiseFill26_3,
@@ -522,16 +555,20 @@ impl WorldSet {
         }
     }
 
-    /// Refresh only loaded blocks near non-Overworld players, before the shared tick.
-    pub(crate) fn refresh_player_portal_samples(&mut self) {
+    /// Sample loaded portal and fluid states for non-Overworld players before the shared tick.
+    pub(crate) fn refresh_dimension_player_samples(&mut self) {
         let positions: Vec<_> = self.legacy_overworld.player_entity_ids.keys().filter_map(|key| {
             let dimension = self.legacy_overworld.player_dimension(*key);
             if dimension == DimensionKey::Overworld { return None; }
             let &(x, y, z) = self.legacy_overworld.players.get(key)?;
-            Some((dimension, (x.floor() as i32, y.floor() as i32, z.floor() as i32)))
+            Some((*key, dimension, (x, y, z)))
         }).collect();
         let mut samples = BTreeMap::new();
-        for (dimension, (x, y, z)) in positions {
+        let mut water_samples = BTreeMap::new();
+        for (key, dimension, (x, y, z)) in positions {
+            let view = DimensionFluidView { worlds: self, dimension };
+            water_samples.insert(key, BlockWorld::player_water_sample_for_view(&view, x, y, z, y + 1.62));
+            let (x, y, z) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
             for dy in 0..2 {
                 let Some(y) = y.checked_add(dy) else { continue };
                 let pos = (x, y, z);
@@ -544,6 +581,7 @@ impl WorldSet {
             }
         }
         self.legacy_overworld.portal_dimension_states = samples;
+        self.legacy_overworld.dimension_water_samples = water_samples;
     }
 
     /// Replace only the legacy world. The Nether region backend is rebuilt
@@ -964,7 +1002,7 @@ mod tests {
             worlds.legacy_overworld_mut().test_set_player_dimension(key, dimension);
             worlds.legacy_overworld_mut().set_player_game_mode(key, crate::vitals::GameMode::Creative);
         }
-        worlds.refresh_player_portal_samples();
+        worlds.refresh_dimension_player_samples();
         worlds.legacy_overworld_mut().tick_player_portals();
         let pending = &worlds.legacy_overworld().pending_dimension_travel;
         assert_eq!(pending[&1].kind, crate::dimension_travel::PortalKind::End);
@@ -972,6 +1010,56 @@ mod tests {
         assert_eq!(pending[&2].kind, crate::dimension_travel::PortalKind::Nether);
         assert_eq!(pending[&2].entry_axis, crate::portals::Axis::Z);
         assert!(!pending.contains_key(&3));
+        drop(worlds);
+        remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn player_water_tracker_reads_the_actual_dimension_and_resets_on_missing_chunks() {
+        use crate::block_interaction::{PlayerPoseKnowledge, PlayerWaterKnowledge, PlayerWaterSample};
+        let root = test_dir("water_dimension_samples");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(end) = worlds.request_end_chunk(0, 0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(end.generate()).unwrap();
+        let NetherChunkRequest::Generate(nether) = worlds.request_nether_chunk(0, 0).unwrap() else { panic!("fresh Nether"); };
+        worlds.publish_nether_chunk_if_missing(nether.generate()).unwrap();
+        for y in 200..=201 { worlds.set_end_block((8, y, 8), crate::worldgen::WATER).unwrap(); }
+        for y in 200..=201 { worlds.set_nether_block((8, y, 8), crate::worldgen::AIR).unwrap(); }
+        let shallow = crate::state_props::state_id(crate::worldgen::WATER, &[("level", "7")]).unwrap();
+        worlds.set_end_state((10, 200, 8), shallow).unwrap();
+        let slab = crate::worldgen::block_id("oak_slab").unwrap();
+        let wet_slab = crate::state_props::state_id(slab, &[("type", "bottom"), ("waterlogged", "true")]).unwrap();
+        worlds.set_end_state((11, 200, 8), wet_slab).unwrap();
+        let view = DimensionFluidView { worlds: &worlds, dimension: DimensionKey::TheEnd };
+        let shallow_fluid = crate::block_interaction::PlayerFluidView::fluid_occupancy_state(&view, (10, 200, 8)).unwrap();
+        assert_eq!((shallow_fluid.source, shallow_fluid.amount, shallow_fluid.falling), (false, 1, false));
+        assert!(crate::block_interaction::PlayerFluidView::fluid_occupancy_state(&view, (11, 200, 8)).unwrap().source);
+        for (key, dimension, pos) in [
+            (1, DimensionKey::TheEnd, (8.5, 200.0, 8.5)),
+            (2, DimensionKey::TheNether, (8.5, 200.0, 8.5)),
+            (3, DimensionKey::TheEnd, (80.5, 200.0, 8.5)),
+        ] {
+            let world = worlds.legacy_overworld_mut();
+            world.player_entity_ids.insert(key, key as u32);
+            world.players.insert(key, pos);
+            world.test_set_player_dimension(key, dimension);
+        }
+        worlds.refresh_dimension_player_samples();
+        worlds.legacy_overworld_mut().tick_player_fluid_interactions();
+        let wet = worlds.legacy_overworld().player_water_tracker(1);
+        assert_eq!(wet.knowledge, PlayerWaterKnowledge::Known(PlayerWaterSample { body_in_water: true, eye_in_water: true }));
+        assert_eq!(wet.pose, PlayerPoseKnowledge::Standing);
+        for key in [2, 3] {
+            assert_eq!(worlds.legacy_overworld().player_water_tracker(key).knowledge,
+                PlayerWaterKnowledge::Known(PlayerWaterSample { body_in_water: false, eye_in_water: false }));
+        }
+        // Switching dimensions at the same coordinates cannot reuse the old wet sample.
+        worlds.legacy_overworld_mut().commit_dimension_travel(1, DimensionKey::TheNether, (8.5, 200.0, 8.5), 0.0);
+        assert_eq!(worlds.legacy_overworld().player_water_tracker(1).knowledge, PlayerWaterKnowledge::Unknown);
+        worlds.refresh_dimension_player_samples();
+        worlds.legacy_overworld_mut().tick_player_fluid_interactions();
+        assert_eq!(worlds.legacy_overworld().player_water_tracker(1).knowledge,
+            PlayerWaterKnowledge::Known(PlayerWaterSample { body_in_water: false, eye_in_water: false }));
         drop(worlds);
         remove_test_dir_safely(&root);
     }
