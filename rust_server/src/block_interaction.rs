@@ -12260,6 +12260,21 @@ storage.save_end_crystals(&end_crystals)?;
         true
     }
 
+    /// Change a loaded block's state without replacing its block or resetting its properties.
+    pub(crate) fn update_existing_block_state(&mut self, pos: Pos, state: u32) -> bool {
+        let Some(block) = self.block(pos) else { return false };
+        if crate::block_states::block_of_state(state) != Some(block) { return false; }
+        let previous = self.state_at(pos);
+        if previous == state { return true; }
+        if !self.set_chunk_state_exact(pos, state) { return false; }
+        self.states.remove(&pos);
+        self.note_light_state_change(pos, previous, state);
+        self.notify_block_change(pos);
+        self.refresh_heightmap_column(pos.0, pos.2);
+        self.prop_broadcast.push((pos,state));
+        true
+    }
+
     /// Rebuild heightmaps with valid out-of-band native block-state overrides.
     /// State overlays are keyed by world position; only overlays whose state
     /// still belongs to the current block are passed through to the chunk.

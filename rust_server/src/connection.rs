@@ -3749,6 +3749,17 @@ async fn configuration_stage(
                 // the default PlayerInteraction has an empty hand (vanilla
                 // PASS) and still records the sequence ack.
                 if let Some(hit) = crate::block_interaction::decode_use_item_on(&payload) {
+                    let overworld_anchor_handled = {
+                        let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        worlds.player_dimension(player_key) == crate::storage::DimensionKey::Overworld
+                            && worlds.block(hit.pos) == crate::worldgen::block_id("respawn_anchor")
+                            && admit_use_item_on(&worlds, &mut interaction, hit, movement_session.has_client_loaded())
+                            && try_overworld_respawn_anchor_use(worlds.legacy_overworld_mut(), player_key, hit)
+                    };
+                    if overworld_anchor_handled {
+                        sync_inventory(conn, &state, player_key).await;
+                        continue;
+                    }
                     let corrections = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         if dimension_block_correction(&world, player_key, hit.pos).is_some()
@@ -8905,6 +8916,48 @@ fn supported_dimension_cube(name: &str) -> bool {
 
 /// Handle the anchor before ordinary block placement, including the native
 /// main-hand pass-through when the offhand holds charge fuel.
+fn try_overworld_respawn_anchor_use(world: &mut crate::block_interaction::BlockWorld, key: u64, hit: crate::block_interaction::BlockHit) -> bool {
+    let Some(anchor)=crate::worldgen::block_id("respawn_anchor") else { return false };
+    if world.block(hit.pos) != Some(anchor) { return false; }
+    if world.player_vitals(key).is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return true; }
+    let Some(charges)=crate::state_props::state_value(world.state_at(hit.pos),"charges").and_then(|v| v.parse::<u8>().ok()).filter(|v| *v<=4) else { return true };
+    let Some(inventory)=world.inventories.get(&key) else { return true };
+    let slot=match hit.hand { 0=>inventory.selected(), 1=>crate::inventory::SLOT_OFFHAND, _=>return true };
+    let held=inventory.slot(slot);
+    let is_fuel=|item: &crate::inventory::Stack| item.count>0 && item.item.and_then(|id| crate::items::item_registry().name_of(id as usize))==Some("glowstone");
+    if charges<4 && is_fuel(&held) {
+        let next=(charges+1).to_string();
+        let Some(state)=crate::state_props::state_id(anchor,&[("charges",&next)]) else { return true };
+        if !world.update_existing_block_state(hit.pos,state) { return true; }
+        if world.player_vitals(key).is_none_or(|v| v.game_mode != crate::vitals::GameMode::Creative) {
+            if let Some(inventory)=world.inventories.get_mut(&key) { inventory.set_slot(slot,held.with_count(held.count-1)); inventory.bump_state(); }
+            queue_player_hands_equipment_update(world,key);
+        }
+        world.broadcast_block(crate::block_interaction::CB_BLOCK_UPDATE,crate::block_interaction::encode_block_update_state(hit.pos,state),hit.pos);
+        if let Some(id)=crate::sound_particle::sound_holder_wire_id("block.respawn_anchor.charge") {
+            let pos=(hit.pos.0 as f64+0.5,hit.pos.1 as f64+0.5,hit.pos.2 as f64+0.5);
+            let seed=world.next_sound_seed();
+            world.broadcast_entity(CB_SOUND,crate::game_packets_extra::encode_sound(id,4,pos,1.0,1.0,seed),pos,16.0);
+        }
+        return true;
+    }
+    if hit.hand==0 && charges<4 && is_fuel(&inventory.slot(crate::inventory::SLOT_OFFHAND)) { return true; }
+    if charges==0 { return false; }
+    let water=|pos| world.fluid_occupancy_state(pos).filter(|f| f.kind == crate::fluids::FluidKind::Water);
+    let (x,y,z)=hit.pos;
+    let above=y.checked_add(1).and_then(|y| water((x,y,z))).is_some();
+    let shielded=above || [(-1i32,0i32),(1,0),(0,-1),(0,1)].into_iter().any(|(dx,dz)| {
+        let (Some(x),Some(z),Some(below))=(x.checked_add(dx),z.checked_add(dz),y.checked_sub(1)) else { return false };
+        water((x,y,z)).is_some_and(|fluid| fluid.source || (fluid.get_amount()>=2 && water((x,below,z)).is_none()))
+    });
+    if !world.set_block(hit.pos,crate::worldgen::AIR) { return true; }
+    world.broadcast_block(crate::block_interaction::CB_BLOCK_UPDATE,
+        crate::block_interaction::encode_block_update_state(hit.pos,crate::block_states::state_of(crate::worldgen::AIR)),hit.pos);
+    let outcome=crate::mob_ai::explode_respawn_anchor(world,hit.pos,shielded);
+    queue_ai_outcome(world,&outcome);
+    true
+}
+
 fn try_nether_respawn_anchor_use(
     worlds: &mut crate::world_set::WorldSet, key: u64, hit: crate::block_interaction::BlockHit,
 ) -> bool {
@@ -9228,6 +9281,42 @@ fn queue_player_hands_equipment_update(
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn overworld_anchor_charges_then_explodes_with_water_protection_and_dimension_isolation() {
+        use crate::storage::DimensionKey::TheEnd;
+        for wet in [false,true] {
+            let mut world=crate::block_interaction::BlockWorld::new(42);
+            world.get_or_generate(0,0);
+            let pos=(8,100,8); let anchor=crate::worldgen::block_id("respawn_anchor").unwrap();
+            for x in 4..=12 { for y in 98..=104 { for z in 4..=12 { world.set_block((x,y,z),crate::worldgen::AIR); } } }
+            assert!(world.set_block(pos,anchor));
+            let dirt=crate::worldgen::block_id("dirt").unwrap();
+            world.set_block((9,100,8),dirt);
+            if wet { world.set_block((8,101,8),crate::worldgen::WATER); }
+            for key in [1,2] {
+                world.set_player_pos(key,(7.5,100.0,8.5));
+                world.join_vitals(key); world.join_inventory(key); world.register_broadcast_listener(key);
+            }
+            world.test_set_player_dimension(2,TheEnd);
+            let glowstone=crate::items::item_registry().id_of("glowstone").unwrap() as u32;
+            world.inventories.get_mut(&1).unwrap().set_slot(crate::inventory::SLOT_OFFHAND,crate::inventory::Stack::of(glowstone,2));
+            let hit=crate::block_interaction::BlockHit { hand:0,pos,direction:2,click:(0.5,0.5,0.0),inside:false,world_border_hit:false,sequence:1 };
+            assert!(try_overworld_respawn_anchor_use(&mut world,1,hit));
+            assert_eq!(crate::state_props::state_value(world.state_at(pos),"charges"),Some("0"));
+            assert!(try_overworld_respawn_anchor_use(&mut world,1,crate::block_interaction::BlockHit { hand:1,..hit }));
+            assert_eq!(crate::state_props::state_value(world.state_at(pos),"charges"),Some("1"));
+            assert_eq!(world.inventories[&1].slot(crate::inventory::SLOT_OFFHAND).count,1);
+            world.inventories.get_mut(&1).unwrap().set_slot(crate::inventory::SLOT_OFFHAND,crate::inventory::Stack::EMPTY);
+            assert!(try_overworld_respawn_anchor_use(&mut world,1,hit));
+            assert_eq!(world.block(pos),Some(crate::worldgen::AIR));
+            assert!(world.player_vitals(1).unwrap().health<20.0);
+            assert_eq!(world.player_vitals(2).unwrap().health,20.0);
+            assert_eq!(world.block((9,100,8))==Some(dirt),wet,"water shield protects nearby dirt");
+            assert!(world.take_broadcast(1).iter().any(|(id,_)| *id==crate::game_packets_data::CB_EXPLODE));
+            assert!(!world.take_broadcast(2).iter().any(|(id,_)| *id==crate::game_packets_data::CB_EXPLODE));
+        }
+    }
 
     #[test]
     fn nether_anchor_charges_from_the_correct_hand_and_sets_persistent_spawn() {

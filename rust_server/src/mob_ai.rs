@@ -942,7 +942,7 @@ impl MobAi {
                 Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) { continue; }
             let center = (tnt.pos.0, tnt.pos.1 + 0.06125, tnt.pos.2);
             let before = outcome.block_updates.len();
-            let impulses = explode_impl(world, center, 4.0, Some(id), tnt.owner, true, false, outcome, || self.next_float());
+            let impulses = explode_impl(world, center, 4.0, Some(id), tnt.owner, true, false, None, outcome, || self.next_float());
             for (target, pos, impulse) in impulses.mobs {
                 let brain = self.brains.entry(target).or_insert_with(|| MobBrain::new(pos));
                 brain.kb_x += impulse.0; brain.vel_y += impulse.1; brain.kb_z += impulse.2;
@@ -1005,7 +1005,7 @@ pub fn explode(
 pub(crate) fn explode_end_crystal(world: &mut BlockWorld, id: u32, center: (f64, f64, f64), owner: Option<u32>) -> AiOutcome {
     let mut random = MobAi::new(world.seed ^ world.clock.game_time as u64);
     let mut outcome = AiOutcome::default();
-    let impulses = explode_impl(world, center, 6.0, Some(id), owner, false, true, &mut outcome, || random.next_float());
+    let impulses = explode_impl(world, center, 6.0, Some(id), owner, false, true, None, &mut outcome, || random.next_float());
     for (target, pos, impulse) in impulses.mobs {
         let velocity = {
             let brain = world.mob_ai.brains.entry(target).or_insert_with(|| MobBrain::new(pos));
@@ -1018,6 +1018,24 @@ pub(crate) fn explode_end_crystal(world: &mut BlockWorld, id: u32, center: (f64,
     outcome.removed.push(id);
     outcome.explosions.push(ExplosionInfo { id, pos: center, radius: 6.0, powered: false,
         block_count: outcome.block_updates.len() as i32, player_knockback: impulses.players, interacts_with_blocks: true });
+    outcome
+}
+
+/// A block-type bad-respawn-point blast. The anchor is removed by the caller.
+pub(crate) fn explode_respawn_anchor(world: &mut BlockWorld, pos: Pos, water_shielded: bool) -> AiOutcome {
+    let center=(pos.0 as f64+0.5,pos.1 as f64+0.5,pos.2 as f64+0.5);
+    let mut random=MobAi::new(world.seed ^ world.clock.game_time as u64);
+    let mut outcome=AiOutcome::default();
+    let impulses=explode_impl(world,center,5.0,None,None,false,true,Some((pos,water_shielded)),&mut outcome,|| random.next_float());
+    for (target, pos, impulse) in impulses.mobs {
+        let brain=world.mob_ai.brains.entry(target).or_insert_with(|| MobBrain::new(pos));
+        brain.kb_x+=impulse.0; brain.vel_y+=impulse.1; brain.kb_z+=impulse.2;
+        let velocity=(brain.kb_x,brain.vel_y,brain.kb_z);
+        world.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_MOTION,
+            crate::damage::encode_set_entity_motion(target as i32,velocity),pos,160.0);
+    }
+    outcome.explosions.push(ExplosionInfo { id:0,pos:center,radius:5.0,powered:false,
+        block_count:outcome.block_updates.len() as i32,player_knockback:impulses.players,interacts_with_blocks:true });
     outcome
 }
 
@@ -1043,7 +1061,7 @@ fn explode_with_random(
     outcome: &mut AiOutcome,
     mut next_float: impl FnMut() -> f32,
 ) -> BlastImpulses {
-    explode_impl(world, center, radius, source_id, source_id, false, false, outcome, &mut next_float)
+    explode_impl(world, center, radius, source_id, source_id, false, false, None, outcome, &mut next_float)
 }
 
 fn explode_impl(
@@ -1054,6 +1072,7 @@ fn explode_impl(
     owner_id: Option<u32>,
     tnt: bool,
     block_explosion: bool,
+    anchor_blast: Option<(Pos, bool)>,
     outcome: &mut AiOutcome,
     mut next_float: impl FnMut() -> f32,
 ) -> BlastImpulses {
@@ -1074,7 +1093,7 @@ fn explode_impl(
             crate::damage::DamageEntityKind::Player
         } else if owner_id.is_some() { crate::damage::DamageEntityKind::NonPlayerLiving }
             else { crate::damage::DamageEntityKind::None },
-        ..crate::damage::DamageSource::of_type(if source_id.is_some() && owner_id.is_some() { "player_explosion" } else { "explosion" })
+        ..crate::damage::DamageSource::of_type(if anchor_blast.is_some() { "bad_respawn_point" } else if source_id.is_some() && owner_id.is_some() { "player_explosion" } else { "explosion" })
     };
     // Explosion damage removes other end crystals without detonating them again.
     let hit_crystals: Vec<_> = world.end_crystals.values().filter(|crystal|
@@ -1148,7 +1167,9 @@ fn explode_impl(
             // stops the ray until chunk management supplies that terrain.
             let Some(block) = world.block(pos) else { break };
             let fluid = world.fluid_occupancy_state(pos).is_some();
-            if block != AIR || fluid {
+            if anchor_blast.is_some_and(|(anchor,wet)| wet && pos == anchor) {
+                power -= (100.0 + 0.3) * 0.3;
+            } else if block != AIR || fluid {
                 let resistance = crate::block_interaction::block_registry().by_id(block as usize)
                     .map_or(0.0, |block| block.explosion_resistance)
                     .max(if fluid { 100.0 } else { 0.0 });
@@ -1159,6 +1180,7 @@ fn explode_impl(
             power -= 0.22500001;
         }
     } } }
+    let fire_candidates = anchor_blast.map(|_| targets.iter().copied().collect::<Vec<_>>());
     for pos in targets {
         if world.block(pos).is_some_and(|id| crate::block_interaction::block_registry().name_of(id as usize) == Some("tnt")) {
             let fuse = 10 + (next_float() * 20.0) as i32;
@@ -1175,6 +1197,14 @@ fn explode_impl(
             else if tnt { "minecraft:tnt_explosion_drop_decay" } else { "minecraft:mob_explosion_drop_decay" };
         if world.destroy_block_by_explosion_with_rule(pos, radius, decay_rule).unwrap_or(false) {
             outcome.block_updates.push((pos, AIR));
+        }
+    }
+    if let Some(candidates) = fire_candidates {
+        for pos in candidates {
+            let below = pos.1.checked_sub(1).map(|y| (pos.0,y,pos.2));
+            if next_float() < 1.0 / 3.0 && below.and_then(|p| world.block(p)).is_some_and(crate::worldgen::is_solid) && world.place_fire(pos) {
+                outcome.block_updates.push((pos, world.block(pos).unwrap_or(AIR)));
+            }
         }
     }
     impulses
