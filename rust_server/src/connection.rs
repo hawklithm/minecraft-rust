@@ -3662,8 +3662,12 @@ async fn configuration_stage(
                 if let Some(packet) = crate::block_interaction::decode_player_action(&payload) {
                     if is_block_destroy_action(packet.action) {
                         let correction = {
-                            let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                            dimension_block_correction(&world, player_key, packet.pos)
+                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            let correction = dimension_block_correction(&world, player_key, packet.pos);
+                            if correction.is_some() && movement_session.has_client_loaded() {
+                                try_dimension_creative_destroy(&mut world, &interaction, player_key, &packet);
+                                dimension_block_correction(&world, player_key, packet.pos)
+                            } else { correction }
                         };
                         if let Some(state_id) = correction {
                             interaction.cancel_pending_block_break();
@@ -8680,6 +8684,43 @@ fn dimension_block_correction(
     }
 }
 
+/// Creative destruction in a non-Overworld level. Block entities and level
+/// side effects remain the responsibility of the dimension runtime; its setter
+/// rejects unsupported block-entity replacement rather than erasing NBT.
+fn try_dimension_creative_destroy(
+    worlds: &mut crate::world_set::WorldSet, interaction: &crate::block_interaction::PlayerInteraction,
+    player_key: u64, packet: &crate::block_interaction::PlayerAction,
+) {
+    use crate::storage::DimensionKey;
+    use crate::block_interaction::Action;
+    let dimension = worlds.player_dimension(player_key);
+    if dimension == DimensionKey::Overworld || packet.action != Action::StartDestroyBlock
+        || worlds.player_vitals(player_key).map(|v| v.game_mode) != Some(crate::vitals::GameMode::Creative)
+        || !interaction.within_interaction_reach(worlds.legacy_overworld(), packet.pos)
+    { return; }
+    let Some(before) = dimension_block_correction(worlds, player_key, packet.pos).flatten() else { return; };
+    let air = crate::block_states::state_of(crate::worldgen::AIR);
+    if before == air { return; }
+    let replacement = if crate::state_props::state_values(before).is_some_and(|(_, properties)|
+        properties.iter().any(|(name, value)| *name == "waterlogged" && *value == "true")) {
+        crate::worldgen::block_id("water").map(crate::block_states::state_of).unwrap_or(air)
+    } else { air };
+    let result = match dimension {
+        DimensionKey::TheNether => worlds.set_nether_state(packet.pos, replacement),
+        DimensionKey::TheEnd => worlds.set_end_state(packet.pos, replacement),
+        DimensionKey::Overworld => unreachable!(),
+    };
+    // A relight error may occur after the setter changed the chunk; announce
+    // the actual state in either case, while retaining the error for operators.
+    if let Err(error) = result { eprintln!("dimension block destruction failed: {error}"); }
+    if let Some(after) = dimension_block_correction(worlds, player_key, packet.pos).flatten() {
+        if after != before {
+            worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
+                crate::block_interaction::encode_block_update_state(packet.pos, after), packet.pos, dimension);
+        }
+    }
+}
+
 fn admit_use_item_on(
     world: &crate::block_interaction::BlockWorld,
     interaction: &mut crate::block_interaction::PlayerInteraction,
@@ -8858,6 +8899,65 @@ fn queue_player_hands_equipment_update(
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn creative_destroy_updates_only_the_players_dimension_and_watchers() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd, TheNether};
+        use crate::world_set::{EndChunkRequest, WorldSet};
+        use crate::block_interaction::{Action, PlayerAction, PlayerInteraction};
+        let root = std::env::temp_dir().join(format!("minecraft_dimension_destroy_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut worlds = WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0, 0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let pos = (8, 100, 8);
+        let stone = crate::worldgen::block_id("end_stone").unwrap();
+        worlds.set_end_block(pos, stone).unwrap();
+        for (key, dimension, chunk) in [(1, TheEnd, (0,0)), (2, TheEnd, (0,0)), (3, Overworld, (0,0)), (4, TheNether, (0,0)), (5, TheEnd, (1,0))] {
+            worlds.register_broadcast_listener(key);
+            worlds.test_set_player_dimension(key, dimension);
+            worlds.set_player_pos(key, (8.5, 100.0, 8.5));
+            worlds.set_player_tracked_chunks(key, &[chunk].into_iter().collect());
+        }
+        worlds.join_vitals(1);
+        let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(1);
+        let packet = PlayerAction { action: Action::StartDestroyBlock, pos, direction: 1, sequence: 4 };
+        let before = worlds.end_state(pos).unwrap();
+        try_dimension_creative_destroy(&mut worlds, &interaction, 1, &packet);
+        assert_eq!(worlds.end_state(pos), Some(before), "survival must not instant break");
+        worlds.set_player_game_mode(1, crate::vitals::GameMode::Creative);
+        worlds.set_player_pos(1, (80.0, 100.0, 80.0));
+        try_dimension_creative_destroy(&mut worlds, &interaction, 1, &packet);
+        assert_eq!(worlds.end_state(pos), Some(before), "out of reach must not break");
+        worlds.set_player_pos(1, (8.5, 100.0, 8.5));
+        try_dimension_creative_destroy(&mut worlds, &interaction, 1, &PlayerAction { action: Action::StopDestroyBlock, ..packet.clone() });
+        assert_eq!(worlds.end_state(pos), Some(before), "only the start action breaks in creative");
+        try_dimension_creative_destroy(&mut worlds, &interaction, 1, &packet);
+        let air = crate::block_states::state_of(crate::worldgen::AIR);
+        assert_eq!(worlds.end_state(pos), Some(air));
+        let payload = crate::block_interaction::encode_block_update_state(pos, air);
+        for key in [1,2] {
+            let packets = worlds.take_broadcast(key);
+            assert!(packets.contains(&(crate::block_interaction::CB_BLOCK_UPDATE,payload.clone())));
+        }
+        for key in [3,4,5] {
+            assert!(!worlds.take_broadcast(key).iter().any(|(id, _)| *id == crate::block_interaction::CB_BLOCK_UPDATE));
+        }
+        let crate::world_set::NetherChunkRequest::Generate(job) = worlds.request_nether_chunk(0, 0).unwrap() else { panic!("fresh Nether"); };
+        worlds.publish_nether_chunk_if_missing(job.generate()).unwrap();
+        worlds.set_nether_block(pos, crate::worldgen::block_id("netherrack").unwrap()).unwrap();
+        worlds.join_vitals(4);
+        worlds.set_player_game_mode(4, crate::vitals::GameMode::Creative);
+        interaction.player_key = Some(4);
+        try_dimension_creative_destroy(&mut worlds, &interaction, 4, &packet);
+        assert_eq!(worlds.nether_state(pos), Some(air));
+        assert_eq!(worlds.end_state(pos), Some(air));
+        assert!(worlds.take_broadcast(4).contains(&(crate::block_interaction::CB_BLOCK_UPDATE,payload)));
+        for key in [1,2,3,5] {
+            assert!(!worlds.take_broadcast(key).iter().any(|(id, _)| *id == crate::block_interaction::CB_BLOCK_UPDATE));
+        }
+        drop(worlds); let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn cross_dimension_block_correction_never_uses_overworld_state() {

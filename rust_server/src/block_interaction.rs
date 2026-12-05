@@ -12455,11 +12455,17 @@ storage.save_end_crystals(&end_crystals)?;
     /// E150：方块更新按接收者 chunk 视图过滤（距离不设上限）。
     /// 依据 `ServerChunkCache.blockChanged` —— 只有跟踪该区块的玩家收到 CB 9。
     pub fn broadcast_block(&mut self, packet_id: u32, payload: Vec<u8>, pos: Pos) {
+        self.broadcast_block_in_dimension(packet_id, payload, pos, crate::storage::DimensionKey::Overworld);
+    }
+
+    pub(crate) fn broadcast_block_in_dimension(
+        &mut self, packet_id: u32, payload: Vec<u8>, pos: Pos, dimension: crate::storage::DimensionKey,
+    ) {
         self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: Some((pos.0 as f64, pos.1 as f64, pos.2 as f64)),
-            dimension: Some(crate::storage::DimensionKey::Overworld),
+            dimension: Some(dimension),
             range: f64::INFINITY,
             except: None,
             only: None,
