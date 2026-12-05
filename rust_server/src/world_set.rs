@@ -650,7 +650,46 @@ impl WorldSet {
         -> crate::block_interaction::WorldSimulationBatch
     where F: FnMut(&mut BlockWorld, &crate::block_interaction::WorldSimulationStep) {
         let view = DimensionItemView { nether: self.nether_runtime.as_ref(), end: self.end_runtime.as_ref() };
-        self.legacy_overworld.tick_simulation_at_with_dimension_view(now,Some(&view),on_step)
+        let batch = self.legacy_overworld.tick_simulation_at_with_dimension_view(now,Some(&view),on_step);
+        for step in &batch.steps { self.tick_end_fire(step.game_time); }
+        batch
+    }
+
+    /// Store a fire tick in its native chunk list, preserving every other tick.
+    pub(crate) fn schedule_end_fire(&mut self, pos: crate::block_interaction::Pos, due: i64) -> Result<(),String> {
+        let runtime=self.end_runtime.as_mut().ok_or("End storage unavailable")?;
+        let key=(pos.0>>4,pos.2>>4);
+        let chunk=runtime.chunks.get_mut(&key).ok_or("End fire chunk not loaded")?;
+        let delay=i32::try_from(due.checked_sub(chunk.native_last_update).ok_or("End fire tick overflow")?)
+            .map_err(|_|"End fire tick delay is not representable")?;
+        let list=chunk.native_block_ticks.get_or_insert_with(Vec::new);
+        if list.iter().any(|tag| matches!(tag,crate::nbt::Tag::Compound(c)
+            if c.get_string("i")==Some("minecraft:fire") && c.get_int("x")==Some(pos.0)
+                && c.get_int("y")==Some(pos.1) && c.get_int("z")==Some(pos.2))) { return Ok(()); }
+        let mut tick=crate::nbt::Compound::new();
+        tick.put_string("i","minecraft:fire").put_int("x",pos.0).put_int("y",pos.1)
+            .put_int("z",pos.2).put_int("t",delay).put_int("p",0);
+        list.push(crate::nbt::Tag::Compound(tick));
+        runtime.dirty.insert(key);
+        Ok(())
+    }
+
+    fn tick_end_fire(&mut self, now: i64) {
+        let mut due=Vec::new();
+        let Some(runtime)=self.end_runtime.as_mut() else { return };
+        for (&key,chunk) in &mut runtime.chunks {
+            let Some(ticks)=chunk.native_block_ticks.as_mut() else { continue };
+            ticks.retain(|tag| {
+                let crate::nbt::Tag::Compound(tick)=tag else { return true };
+                if tick.get_string("i")!=Some("minecraft:fire") { return true; }
+                let (Some(x),Some(y),Some(z),Some(delay),Some(_priority))=(tick.get_int("x"),tick.get_int("y"),tick.get_int("z"),tick.get_int("t"),tick.get_int("p")) else { return true };
+                if (x>>4,z>>4)!=key || !(0..256).contains(&y) { return true; }
+                let Some(trigger)=chunk.native_last_update.checked_add(i64::from(delay)) else { return true };
+                if trigger>now { return true; }
+                due.push((x,y,z)); runtime.dirty.insert(key); false
+            });
+        }
+        for pos in due { crate::dimension_fire::tick_end_fire(self,pos,now); }
     }
 
     /// Replace only the legacy world. The Nether region backend is rebuilt

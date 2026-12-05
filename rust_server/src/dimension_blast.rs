@@ -128,7 +128,7 @@ pub(crate) fn explode_end_anchor(world: &mut WorldSet, anchor: Pos) -> Result<()
         }
     }
     // Respawn-anchor explosions ignite one third of affected air cells above a
-    // solid support. Fire ticking in non-Overworld dimensions is still pending.
+    // solid support. Normal fire is scheduled in its native chunk tick list.
     let mut fire_edits=Vec::new();
     for pos in fire_candidates {
         if rng.next_int_bounded_vanilla(3)!=0 || world.end_block(pos)!=Some(crate::worldgen::AIR) { continue; }
@@ -149,6 +149,10 @@ pub(crate) fn explode_end_anchor(world: &mut WorldSet, anchor: Pos) -> Result<()
             if world.end_state(pos)==Some(state) {
                 world.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
                     crate::block_interaction::encode_block_update_state(pos,state),pos,dimension);
+                if crate::block_states::block_of_state(state)==crate::worldgen::block_id("fire") {
+                    let due=world.clock.game_time.saturating_add(30+i64::from(rng.next_int_bounded_vanilla(10)));
+                    if let Err(error)=world.schedule_end_fire(pos,due) { eprintln!("End fire scheduling failed at {pos:?}: {error}"); }
+                }
             }
         }
     }
@@ -212,6 +216,9 @@ mod tests {
         let fires:Vec<_>=(4..=12).flat_map(|x|(4..=12).map(move |z|(x,100,z)))
             .filter(|&pos|world.end_block(pos)==Some(fire)).collect();
         assert!(!fires.is_empty(),"blast creates fire above the surviving floor");
+        let fire_tick_count=|world:&WorldSet| world.loaded_dimension_chunk(TheEnd,0,0).unwrap().native_block_ticks.as_ref().unwrap().iter()
+            .filter(|tag|matches!(tag,crate::nbt::Tag::Compound(c) if c.get_string("i")==Some("minecraft:fire"))).count();
+        assert_eq!(fire_tick_count(&world),fires.len());
         let packets=world.take_broadcast(1);
         for &pos in &fires {
             assert!(packets.contains(&(crate::block_interaction::CB_BLOCK_UPDATE,
@@ -221,6 +228,7 @@ mod tests {
         world.save_world().unwrap(); drop(world);
         let mut cold=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
         assert!(matches!(cold.request_end_chunk(0,0).unwrap(),EndChunkRequest::Ready));
+        assert_eq!(fire_tick_count(&cold),fires.len());
         for pos in fires { assert_eq!(cold.end_block(pos),Some(fire)); }
         drop(cold); let _=std::fs::remove_dir_all(root);
     }
