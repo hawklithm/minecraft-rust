@@ -8277,18 +8277,15 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
 
     /// `NetherPortalBlock.entityInside` for one player: record the portal the
     /// player overlaps this tick. A portal on cooldown only refreshes it.
-    fn player_portal_inside(&mut self, key: u64, pos: (f64, f64, f64)) -> Option<Pos> {
-        // `EndPortalBlock` only teleports from the End; `NetherPortalBlock`
-        // works in every dimension this server models.
+    fn player_portal_inside(&mut self, key: u64, pos: (f64, f64, f64)) -> Option<(Pos, crate::dimension_travel::PortalKind)> {
         let end_portal = crate::worldgen::block_id("end_portal");
         let nether_portal = crate::worldgen::block_id("nether_portal");
-        let dimension = self.player_dimension(key);
         // The block containing the player's feet, then the one above.
         let base = (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32);
         for dy in 0..2 {
             let cell = (base.0, base.1 + dy, base.2);
-            let _kind = match (self.block(cell), end_portal) {
-                (Some(id), Some(end)) if id == end && dimension == crate::storage::DimensionKey::TheEnd =>
+            let kind = match (self.block(cell), end_portal) {
+                (Some(id), Some(end)) if id == end =>
                     crate::dimension_travel::PortalKind::End,
                 (Some(id), _) if Some(id) == nether_portal =>
                     crate::dimension_travel::PortalKind::Nether,
@@ -8297,7 +8294,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             if self.player_portal_cooldowns.get(&key).copied().unwrap_or(0) > 0 {
                 self.player_portal_cooldowns.insert(
                     key, crate::dimension_travel::DIMENSION_CHANGING_DELAY);
-                return Some(cell);
+                return Some((cell, kind));
             }
             match self.player_portal_processes.get_mut(&key) {
                 Some(process) if process.entry_position == cell => {
@@ -8314,7 +8311,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
                         key, crate::dimension_travel::PortalProcess::new(cell));
                 }
             }
-            return Some(cell);
+            return Some((cell, kind));
         }
         None
     }
@@ -8326,8 +8323,8 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         let keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
         for key in keys {
             let Some(&pos) = self.players.get(&key) else { continue };
-            let inside = self.player_portal_inside(key, pos).is_some();
-            if !inside {
+            let portal = self.player_portal_inside(key, pos);
+            if portal.is_none() {
                 // Outside: `processPortalTeleportation` decays by 4 and clears
                 // an expired process.
                 if let Some(process) = self.player_portal_processes.get_mut(&key) {
@@ -8338,7 +8335,10 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             }
             let invulnerable = self.vitals.get(&key)
                 .is_some_and(|vitals| vitals.abilities.invulnerable);
-            let delay = crate::dimension_travel::portal_transition_time(true, invulnerable);
+            let delay = match portal.unwrap().1 {
+                crate::dimension_travel::PortalKind::End => 0,
+                crate::dimension_travel::PortalKind::Nether => crate::dimension_travel::portal_transition_time(true, invulnerable),
+            };
             let completed = self.player_portal_processes.get_mut(&key)
                 .is_some_and(|process| process.process(true, delay));
             if !completed { continue; }
@@ -30771,7 +30771,7 @@ mod player_shift_input_tests {
     }
 
     #[test]
-    fn an_end_portal_in_the_end_queues_the_return_trip() {
+    fn end_portal_queues_entry_and_return_without_nether_delay() {
         let mut world = BlockWorld::new(5192);
         world.get_or_generate(0, 0);
         let key = 552;
@@ -30779,26 +30779,25 @@ mod player_shift_input_tests {
         world.set_block((8, 64, 8), end_portal);
         world.player_entity_ids.insert(key, 952);
         world.players.insert(key, (8.5, 64.0, 8.5));
-        world.player_dimensions.insert(key, crate::storage::DimensionKey::TheEnd);
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
         world.vitals.insert(key, crate::vitals::Vitals::default());
-        // The End portal block teleports from the End to the respawn
-        // dimension (Overworld by default) with the native 80-tick delay.
-        for _ in 0..90 { world.tick_player_portals(); }
+        // EndPortalBlock uses Portal's default zero-tick transition in either direction.
+        world.tick_player_portals();
         let request = world.pending_dimension_travel.get(&key)
-            .expect("an End portal in the End queues a return").clone();
+            .expect("an End portal in the Overworld queues entry").clone();
         assert_eq!(request.kind, crate::dimension_travel::PortalKind::End);
-        assert_eq!(request.from, crate::storage::DimensionKey::TheEnd);
-        assert_eq!(request.to, crate::storage::DimensionKey::Overworld);
+        assert_eq!(request.from, crate::storage::DimensionKey::Overworld);
+        assert_eq!(request.to, crate::storage::DimensionKey::TheEnd);
 
-        // The same block in the Overworld is inert: `EndPortalBlock` only acts
-        // from the End.
+        // The End-side fixture reuses the BlockWorld block, not the End runtime.
         world.pending_dimension_travel.remove(&key);
         world.player_portal_processes.remove(&key);
         world.player_portal_cooldowns.remove(&key);
-        world.player_dimensions.insert(key, crate::storage::DimensionKey::Overworld);
-        for _ in 0..90 { world.tick_player_portals(); }
-        assert!(!world.pending_dimension_travel.contains_key(&key),
-            "an End portal in the Overworld does not teleport");
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::TheEnd);
+        world.tick_player_portals();
+        let request = world.pending_dimension_travel.get(&key).expect("End portal queues return");
+        assert_eq!(request.kind, crate::dimension_travel::PortalKind::End);
+        assert_eq!(request.to, crate::storage::DimensionKey::Overworld);
     }
 
     #[test]

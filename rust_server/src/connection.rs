@@ -6153,9 +6153,64 @@ fn update_sim_after_teleport_ack(sim_player: &mut Option<crate::simulation::SimP
     }
 }
 
-/// `NetherPortalBlock.getExitPortal` + `ServerPlayer.changeDimension`: resolve
-/// the destination runtime, reuse or build the exit portal, then send the
-/// native `respawn` + `player_position` pair and reset the chunk view.
+/// Load the platform chunks before changing the player's dimension.
+async fn prepare_end_platform(state: &Arc<ServerState>) -> Result<(), std::io::Error> {
+    use crate::storage::DimensionKey;
+    let spawn = crate::dimension_travel::END_SPAWN_POINT;
+    let blocks = crate::dimension_travel::end_platform((spawn.0, spawn.1 - 1, spawn.2));
+    let chunks: std::collections::BTreeSet<_> = blocks.iter().map(|(x, _, z, _)| (x >> 4, z >> 4)).collect();
+    let jobs = {
+        let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = Vec::new();
+        for (x, z) in chunks {
+            if let Some(job) = worlds.request_dimension_chunk(DimensionKey::TheEnd, x, z)
+                .map_err(std::io::Error::other)? { jobs.push(job); }
+        }
+        jobs
+    };
+    if !jobs.is_empty() {
+        let task = spawn_dimension_chunk_generation(DimensionKey::TheEnd, jobs)
+            .map_err(std::io::Error::other)?;
+        let generated = task.await.map_err(std::io::Error::other)?;
+        let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        for (x, z, chunk) in generated {
+            worlds.publish_dimension_chunk(DimensionKey::TheEnd, x, z, chunk)
+                .map_err(std::io::Error::other)?;
+        }
+    }
+    let obsidian = crate::worldgen::block_id("obsidian")
+        .ok_or_else(|| std::io::Error::other("obsidian is not registered"))?;
+    let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+    for (x, y, z, is_obsidian) in blocks {
+        worlds.set_end_block((x, y, z), if is_obsidian { obsidian } else { crate::worldgen::AIR })
+            .map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod end_platform_transfer_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cold_destination_generates_both_chunks_before_building_platform() {
+        let root = std::env::temp_dir().join(format!("mc_end_platform_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let state = crate::server::ServerState::new_with_properties_path_at_world(
+            Default::default(), root.join("server.properties"), root.clone());
+        prepare_end_platform(&state).await.unwrap();
+        let worlds = state.world.lock().unwrap();
+        let obsidian = crate::worldgen::block_id("obsidian").unwrap();
+        for (x, y, z, is_floor) in crate::dimension_travel::end_platform((100, 49, 0)) {
+            assert_eq!(worlds.end_block((x, y, z)), Some(if is_floor { obsidian } else { crate::worldgen::AIR }));
+        }
+        drop(worlds);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Resolve the destination and send respawn and position packets.
 #[allow(clippy::too_many_arguments)]
 async fn perform_dimension_travel(
     conn: &mut GameConnection,
@@ -6194,18 +6249,7 @@ async fn perform_dimension_travel(
             // A `ServerPlayer` is lowered one block so it stands on the floor.
             let position = (position.0, position.1 - 1.0, position.2);
             let yaw = -90.0; // Direction.WEST.toYRot()
-            {
-                let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(obsidian) = crate::worldgen::block_id("obsidian") {
-                    let air = crate::worldgen::AIR;
-                    for (x, y, z, is_obsidian) in travel::end_platform(
-                        (spawn.0, spawn.1 - 1, spawn.2))
-                    {
-                        let _ = worlds.set_end_block(
-                            (x, y, z), if is_obsidian { obsidian } else { air });
-                    }
-                }
-            }
+            prepare_end_platform(state).await?;
             (position, yaw)
         } else {
             let spawn = state.world.lock().unwrap_or_else(|e| e.into_inner()).shared_spawn();
