@@ -54,6 +54,9 @@ pub(crate) fn explode_end_anchor(world: &mut WorldSet, anchor: Pos) -> Result<()
         Some((key,pos,d,exposure))
     }).collect();
     let mut targets=std::collections::BTreeSet::new();
+    // Fire can appear in an already empty cell traversed by the blast as well
+    // as in a destroyed block. Keep these positions separately from loot.
+    let mut fire_candidates=std::collections::BTreeSet::new();
     for x in 0..16 { for y in 0..16 { for z in 0..16 {
         if x!=0 && x!=15 && y!=0 && y!=15 && z!=0 && z!=15 { continue; }
         let d=((x as f32/15.0*2.0-1.0) as f64,(y as f32/15.0*2.0-1.0) as f64,(z as f32/15.0*2.0-1.0) as f64);
@@ -71,7 +74,10 @@ pub(crate) fn explode_end_anchor(world: &mut WorldSet, anchor: Pos) -> Result<()
                     .map_or(0.0,|block|block.explosion_resistance).max(if has_fluid {100.0} else {0.0});
                 power-=(resistance+0.3)*0.3;
             }
-            if power>0.0 && block!=crate::worldgen::AIR && !crate::worldgen::is_fluid(block) { targets.insert(pos); }
+            if power>0.0 {
+                fire_candidates.insert(pos);
+                if block!=crate::worldgen::AIR && !crate::worldgen::is_fluid(block) { targets.insert(pos); }
+            }
             point=(point.0+step.0,point.1+step.1,point.2+step.2); power-=0.22500001;
         }
     }}}
@@ -96,7 +102,8 @@ pub(crate) fn explode_end_anchor(world: &mut WorldSet, anchor: Pos) -> Result<()
         edits.push((pos,crate::block_states::state_of(crate::worldgen::AIR)));
         rewards.push((pos,drops));
     }
-    let centers=edits.iter().map(|(pos,_)| (pos.0>>4,pos.2>>4)).collect::<std::collections::BTreeSet<_>>();
+    let centers=edits.iter().map(|(pos,_)| (pos.0>>4,pos.2>>4))
+        .chain(fire_candidates.iter().map(|pos| (pos.0>>4,pos.2>>4))).collect::<std::collections::BTreeSet<_>>();
     let lights=crate::connection::snapshot_dimension_light(world,dimension,centers);
     let result=world.set_dimension_states_batch(dimension,&edits);
     if let Err(error)=result {
@@ -109,7 +116,6 @@ pub(crate) fn explode_end_anchor(world: &mut WorldSet, anchor: Pos) -> Result<()
                 crate::block_interaction::encode_block_update_state(*pos,crate::block_states::state_of(crate::worldgen::AIR)),*pos,dimension);
         }
     }
-    crate::connection::broadcast_dimension_light_changes(world,dimension,lights);
     for (pos,drops) in rewards {
         if world.end_block(pos)!=Some(crate::worldgen::AIR) { continue; }
         for drop in drops {
@@ -121,6 +127,32 @@ pub(crate) fn explode_end_anchor(world: &mut WorldSet, anchor: Pos) -> Result<()
             world.dropped_items.insert(id,entity); world.pending_item_spawns.push(id);
         }
     }
+    // Respawn-anchor explosions ignite one third of affected air cells above a
+    // solid support. Fire ticking in non-Overworld dimensions is still pending.
+    let mut fire_edits=Vec::new();
+    for pos in fire_candidates {
+        if rng.next_int_bounded_vanilla(3)!=0 || world.end_block(pos)!=Some(crate::worldgen::AIR) { continue; }
+        let Some(below)=pos.1.checked_sub(1).and_then(|y|world.end_block((pos.0,y,pos.2))) else { continue };
+        if !crate::worldgen::is_solid(below) { continue; }
+        let name=crate::blocks_data::BLOCK_DATA.get(below as usize).map(|entry|entry.0);
+        let fire=if matches!(name,Some("soul_sand" | "soul_soil")) { "soul_fire" } else { "fire" };
+        let Some(state)=crate::block_states::state_of_name(fire) else { continue };
+        if world.loaded_dimension_chunk(dimension,pos.0>>4,pos.2>>4)
+            .is_some_and(|chunk|chunk.block_entities.iter().any(|be|(be.x,be.y,be.z)==pos)) { continue; }
+        fire_edits.push((pos,state));
+    }
+    if !fire_edits.is_empty() {
+        if let Err(error)=world.set_dimension_states_batch(dimension,&fire_edits) {
+            eprintln!("End anchor fire placement failed: {error}");
+        }
+        for (pos,state) in fire_edits {
+            if world.end_state(pos)==Some(state) {
+                world.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
+                    crate::block_interaction::encode_block_update_state(pos,state),pos,dimension);
+            }
+        }
+    }
+    crate::connection::broadcast_dimension_light_changes(world,dimension,lights);
     let source=crate::damage::DamageSource { position:Some(center),no_knockback:true,
         ..crate::damage::DamageSource::of_type("bad_respawn_point") };
     let mut impulses=std::collections::BTreeMap::new();
@@ -146,4 +178,50 @@ pub(crate) fn explode_end_anchor(world: &mut WorldSet, anchor: Pos) -> Result<()
         world.send_to(key,crate::game_packets_data::CB_EXPLODE,payload);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn end_anchor_ignites_supported_air_and_persists_and_isolates_broadcast() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd};
+        use crate::world_set::{EndChunkRequest, WorldSet};
+        let root=std::env::temp_dir().join(format!("end_anchor_fire_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        let EndChunkRequest::Generate(job)=world.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        world.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let anchor=(8,100,8);
+        let bedrock=crate::block_states::state_of(crate::worldgen::block_id("bedrock").unwrap());
+        let air=crate::block_states::state_of(crate::worldgen::AIR);
+        let charged=crate::state_props::state_id(crate::worldgen::block_id("respawn_anchor").unwrap(),&[("charges","1")]).unwrap();
+        let mut edits=Vec::new();
+        for x in 4..=12 { for z in 4..=12 {
+            edits.push(((x,99,z),bedrock));
+            for y in 100..=104 { edits.push(((x,y,z),if (x,y,z)==anchor { charged } else { air })); }
+        }}
+        world.set_dimension_states_batch(TheEnd,&edits).unwrap();
+        for (key,dimension) in [(1,TheEnd),(2,Overworld)] {
+            world.set_player_pos(key,(8.5,110.0,8.5)); world.test_set_player_dimension(key,dimension);
+            world.register_broadcast_listener(key); world.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        explode_end_anchor(&mut world,anchor).unwrap();
+        let fire=crate::worldgen::block_id("fire").unwrap();
+        let fires:Vec<_>=(4..=12).flat_map(|x|(4..=12).map(move |z|(x,100,z)))
+            .filter(|&pos|world.end_block(pos)==Some(fire)).collect();
+        assert!(!fires.is_empty(),"blast creates fire above the surviving floor");
+        let packets=world.take_broadcast(1);
+        for &pos in &fires {
+            assert!(packets.contains(&(crate::block_interaction::CB_BLOCK_UPDATE,
+                crate::block_interaction::encode_block_update_state(pos,world.end_state(pos).unwrap()))));
+        }
+        assert!(world.take_broadcast(2).iter().all(|(id,_)|*id!=crate::block_interaction::CB_BLOCK_UPDATE));
+        world.save_world().unwrap(); drop(world);
+        let mut cold=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        assert!(matches!(cold.request_end_chunk(0,0).unwrap(),EndChunkRequest::Ready));
+        for pos in fires { assert_eq!(cold.end_block(pos),Some(fire)); }
+        drop(cold); let _=std::fs::remove_dir_all(root);
+    }
 }
