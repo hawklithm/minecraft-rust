@@ -7813,11 +7813,12 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         // position with scale 0, tracking on, unlimited off.
         if held.item == item_id_of("map").map(|id| id as u32) {
             let Some(&(x, y, z)) = self.players.get(&key) else { return false };
-            let dimension = self.player_dimension(key).as_resource_location().to_string();
+            let map_dimension = self.player_dimension(key);
+            let dimension = map_dimension.as_resource_location();
             // createFresh aligns scale-zero maps to the 128-block grid.
             let center = |coordinate: f64| ((coordinate.floor() as i32 + 64).div_euclid(128)) * 128;
             let map_id = self.map_registry.create(
-                &dimension, center(x), center(z), 0, true, false);
+                dimension, center(x), center(z), 0, true, false);
             let mut map = crate::inventory::Stack::of(
                 item_id_of("filled_map").map(|id| id as u32)
                     .unwrap_or_else(|| held.item.unwrap_or(0)), 1);
@@ -7836,12 +7837,10 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
                 inv.set_slot(slot, map);
             } else {
                 inv.set_slot(slot, remaining);
-            if inv.add_stack(map.clone()) != 0 {
-                    self.dropped_items.insert(
-                        self.next_entity_id,
-                        crate::inventory::DroppedItem::from_stack(
-                            self.next_entity_id, (x, y, z), map));
-                    self.next_entity_id += 1;
+                if inv.add_stack(map.clone()) != 0 {
+                    // EmptyMapItem drops a produced map from the player when
+                    // inventory insertion fails, in that player's dimension.
+                    self.drop_from_player(key, map, false, false);
                 }
             }
             if let Some(sound) = crate::sound_particle::sound_holder_wire_id(
@@ -7849,7 +7848,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
                 let seed = self.sound_seed_generator.next_long();
                 let packet = crate::game_packets_extra::encode_sound(
                     sound, 0, (x, y, z), 1.0, 1.0, seed);
-                self.broadcast_entity(crate::game_packets_data::CB_SOUND, packet, (x, y, z), 16.0);
+                self.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_SOUND, packet, (x, y, z), 16.0, None, map_dimension);
             }
             return true;
         }
@@ -31139,6 +31138,38 @@ mod player_shift_input_tests {
         let data = world.map_registry.get(0).unwrap();
         assert_eq!((data.dimension.as_str(), data.center_x, data.center_z), ("minecraft:the_end", -128, 128));
         assert_eq!(world.inventories[&key].total_items(), 2);
+    }
+
+    #[test]
+    fn empty_map_full_inventory_drops_and_sounds_in_players_dimension() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd, TheNether};
+        let dir = std::env::temp_dir().join(format!("map_full_inventory_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world = BlockWorld::with_storage(5204, &dir);
+        world.component_context = crate::registry_snapshot::RegistrySnapshot::embedded_26_3().unwrap().context;
+        for (key, dimension) in [(1, TheEnd), (2, TheNether), (3, Overworld)] {
+            world.players.insert(key, (8.5, 100.0, 8.5));
+            world.player_dimensions.insert(key, dimension);
+            world.vitals.insert(key, crate::vitals::Vitals::default());
+            world.register_broadcast_listener(key);
+            world.set_player_chunk_view(key, (0, 0));
+            let inv = world.join_inventory(key);
+            for slot in 0..36 { inv.set_slot(slot, crate::inventory::Stack::of(ect_item("dirt"), 64)); }
+            inv.set_slot(0, crate::inventory::Stack::of(ect_item("map"), 2));
+        }
+        assert!(world.start_using_item(1, 0));
+        assert_eq!(world.inventories[&1].slot(0).count, 1);
+        assert_eq!(world.dropped_items.len(), 1);
+        let dropped = world.dropped_items.values().next().unwrap();
+        assert_eq!(dropped.dimension, TheEnd);
+        assert!(map_id_of(&dropped.stack).is_some());
+        assert_eq!(world.pending_item_spawns.len(), 1);
+        assert!(world.take_broadcast(1).iter().any(|(id, _)| *id == crate::game_packets_data::CB_SOUND));
+        for key in [2, 3] { assert!(world.take_broadcast(key).iter().all(|(id, _)| *id != crate::game_packets_data::CB_SOUND)); }
+        world.save_world().unwrap(); drop(world);
+        let cold = BlockWorld::with_storage(5204, &dir);
+        assert!(cold.dropped_items.values().any(|item| item.dimension == TheEnd && map_id_of(&item.stack).is_some()));
+        drop(cold); let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

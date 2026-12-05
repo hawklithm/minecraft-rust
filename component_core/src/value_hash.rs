@@ -109,6 +109,7 @@ pub(crate) fn hash_at(component: u32, value: &Value, context: &impl RegistryName
         (MAX_STACK_SIZE, Value::Int(value)) if (1..=99).contains(value) => Ok(ops::int(*value)),
         (MAX_DAMAGE, Value::Int(value)) if *value > 0 => Ok(ops::int(*value)),
         (DAMAGE | REPAIR_COST, Value::Int(value)) if *value >= 0 => Ok(ops::int(*value)),
+        (MAP_ID, Value::Int(value)) => Ok(ops::int(*value)),
         (ENCHANTABLE, Value::Int(value)) if *value > 0 => Ok(ops::map(&[field("value", ops::int(*value))])),
         (UNBREAKABLE | INTANGIBLE_PROJECTILE, Value::Unit) => Ok(ops::map(&[])),
         (CONSUMABLE, Value::Consumable(value)) => {
@@ -211,7 +212,7 @@ pub(crate) fn hash_at(component: u32, value: &Value, context: &impl RegistryName
             if value.twinkle { fields.push(field("has_twinkle", ops::boolean(true))); }
             Ok(ops::map(&fields))
         }
-        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | ENCHANTABLE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | PIERCING_WEAPON | ATTACK_RANGE | MINIMUM_ATTACK_CHARGE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
+        (CUSTOM_DATA | MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | ENCHANTABLE | UNBREAKABLE | INTANGIBLE_PROJECTILE | FOOD | CONSUMABLE | PIERCING_WEAPON | ATTACK_RANGE | MINIMUM_ATTACK_CHARGE | CUSTOM_NAME | ITEM_NAME | LORE | RARITY | ENCHANTMENTS | REPAIR_COST | MAP_ID | STORED_ENCHANTMENTS | POTION_CONTENTS | DYED_COLOR | TRIM | FIREWORK_EXPLOSION, _) => Err(Error::Invalid),
         _ => Err(Error::Unsupported(component)),
     }
 }

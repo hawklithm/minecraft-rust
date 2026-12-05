@@ -83,6 +83,7 @@ fn modeled(id: u32) -> bool {
             | RARITY
             | ENCHANTMENTS
             | REPAIR_COST
+            | MAP_ID
             | STORED_ENCHANTMENTS
             | POTION_CONTENTS
             | POTION_DURATION_SCALE
@@ -498,7 +499,7 @@ fn encode_value(id: u32, value: &Value, context: &impl RegistryNames, depth: usi
 }
 fn decode_value(id: u32, tag: &Tag, context: &impl RegistryIds, depth: usize) -> Result<Value, Error> {
     let value = match id {
-        MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => Value::Int(number(tag)?),
+        MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST | MAP_ID => Value::Int(number(tag)?),
         ENCHANTABLE => Value::Int(number(fields(tag)?.get(&key("value")).ok_or(Error::Invalid)?)?),
         UNBREAKABLE | INTANGIBLE_PROJECTILE => {
             fields(tag)?;

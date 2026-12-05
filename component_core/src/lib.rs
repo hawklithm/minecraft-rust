@@ -314,6 +314,7 @@ impl<'a> Cursor<'a> {
                 }
                 MAX_STACK_SIZE | MAX_DAMAGE | DAMAGE | REPAIR_COST => { let n = self.varint()?;
                     if n > i32::MAX as u32 { return Err(Error::Invalid); } Value::Int(n as i32) },
+                MAP_ID => Value::Int(self.varint()? as i32),
                 ENCHANTABLE => { let n = self.varint()?; if n == 0 || n > i32::MAX as u32 { return Err(Error::Invalid); } Value::Int(n as i32) },
                 UNBREAKABLE | INTANGIBLE_PROJECTILE => Value::Unit,
                 FOOD => {
@@ -925,6 +926,24 @@ mod tests {
     /// Native contract (javap, local 26.3 jar): `FoodProperties` is
     /// `(int nutrition, float saturation, boolean canAlwaysEat)` and its
     /// `DIRECT_STREAM_CODEC` is `ByteBufCodecs.VAR_INT, FLOAT, BOOL` in that order.
+    #[test]
+    fn map_id_round_trips_wire_persistent_and_hash() {
+        use crate::component_ids::MAP_ID;
+        let context = crate::registry_context::RegistryContext::default();
+        for id in [0, 123456, -1] {
+            let mut patch = Patch::default();
+            patch.set(MAP_ID, Value::Int(id));
+            let mut wire = Vec::new();
+            write_patch(&mut wire, &patch);
+            assert_eq!(Cursor::new(&wire, 0).patch().unwrap(), patch);
+            let tag = crate::persistent::encode_patch(&patch, &context).unwrap();
+            assert_eq!(crate::persistent::decode_patch(&tag, &context).unwrap(), patch);
+            assert!(crate::value_hash::hash(MAP_ID, &Value::Int(id), &context).is_ok());
+            let stack = WireStack { item: Some(1), count: 1, patch };
+            assert!(write_stack_checked(&mut Vec::new(), &stack, 2).is_ok());
+        }
+    }
+
     #[test]
     fn food_component_round_trips_wire_persistent_and_hash() {
         use crate::persistent::{decode_patch, encode_patch};
