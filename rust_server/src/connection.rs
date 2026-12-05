@@ -4279,8 +4279,18 @@ async fn configuration_stage(
             Ok(Ok(Some((SB_CLIENT_COMMAND, payload)))) if game_entered => {
                 let action = crate::death::decode_client_command(&payload);
                 if action == Some(crate::death::CLIENT_COMMAND_PERFORM_RESPAWN) {
-                    let respawn = state.commit_player_respawn(lease, |world| {
-                        let dimension = crate::storage::DimensionKey::Overworld;
+                    let expected = {
+                        let worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        worlds.respawn_configuration(player_key)
+                    };
+                    if let Some((crate::storage::DimensionKey::TheNether, pos, _, _, _)) = expected {
+                        let mut chunks = std::collections::BTreeSet::new();
+                        for dx in -1i32..=1 { for dz in -1i32..=1 {
+                            if let (Some(x), Some(z)) = (pos.0.checked_add(dx), pos.2.checked_add(dz)) { chunks.insert((x >> 4, z >> 4)); }
+                        }}
+                        prepare_travel_chunks(&state, crate::storage::DimensionKey::TheNether, chunks).await?;
+                    }
+                    let respawn = state.commit_player_respawn(lease, expected, |world, dimension| {
                         let seed = world.seed as i64;
                         let mode = world.player_vitals(player_key).map_or(0, |v| v.game_mode.id());
                         let last_death = world.death_global_position(player_key);
@@ -6261,7 +6271,7 @@ async fn prepare_travel_chunks(
 
 // Capture loaded light fields around every affected chunk before a batch edit.
 // Dimension relighting can change neighboring chunks up to two chunks away.
-fn snapshot_dimension_light(
+pub(crate) fn snapshot_dimension_light(
     worlds: &crate::world_set::WorldSet, dimension: crate::storage::DimensionKey,
     centers: impl IntoIterator<Item = (i32, i32)>,
 ) -> Vec<((i32, i32), crate::chunk_packet::LightUpdateData)> {
@@ -6278,7 +6288,7 @@ fn snapshot_dimension_light(
         .map(|chunk| ((x, z), chunk.light_data_with_profile(profile)))).collect()
 }
 
-fn broadcast_dimension_light_changes(
+pub(crate) fn broadcast_dimension_light_changes(
     worlds: &mut crate::world_set::WorldSet, dimension: crate::storage::DimensionKey,
     previous: Vec<((i32, i32), crate::chunk_packet::LightUpdateData)>,
 ) {

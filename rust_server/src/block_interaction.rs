@@ -8487,11 +8487,19 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         self.player_respawn_metadata.get(&key).map_or(crate::storage::DimensionKey::Overworld, |(dimension, _)| *dimension)
     }
 
-    pub fn respawn_player(&mut self, key: u64) -> bool {
-        if self.player_respawn_metadata.get(&key).is_some_and(|(dimension, _)| *dimension != crate::storage::DimensionKey::Overworld) { return false; }
-        if !self.vitals.contains_key(&key) {
-            return false;
-        }
+    pub(crate) fn respawn_configuration(&self, key: u64) -> Option<(crate::storage::DimensionKey, Pos, f32, f32, bool)> {
+        let (pos, yaw, pitch) = *self.bed_respawn.get(&key)?;
+        let (dimension, forced) = self.player_respawn_metadata.get(&key).copied().unwrap_or((crate::storage::DimensionKey::Overworld, false));
+        Some((dimension, pos, yaw, pitch, forced))
+    }
+
+    pub(crate) fn clear_respawn_configuration(&mut self, key: u64) {
+        self.bed_respawn.remove(&key);
+        self.player_respawn_metadata.remove(&key);
+    }
+
+    fn reset_respawn_vitals(&mut self, key: u64) -> bool {
+        if !self.vitals.contains_key(&key) { return false; }
         self.player_shift_key_down.remove(&key);
         self.player_pose_unknown.remove(&key);
         self.player_sprinting.remove(&key);
@@ -8515,6 +8523,20 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         vitals.last_hurt = 0.0;
         vitals.reset_abilities_for_respawn();
         self.player_effect_tick_counts.insert(key, 0);
+        self.clear_player_active_effects(key);
+        true
+    }
+
+    pub(crate) fn respawn_player_at(&mut self, key: u64, position: (f64, f64, f64), rotation: (f32, f32)) -> bool {
+        if !self.reset_respawn_vitals(key) { return false; }
+        self.players.insert(key, position);
+        self.player_rot.insert(key, rotation);
+        true
+    }
+
+    pub fn respawn_player(&mut self, key: u64) -> bool {
+        if self.respawn_dimension(key) != crate::storage::DimensionKey::Overworld { return false; }
+        if !self.reset_respawn_vitals(key) { return false; }
         // 原生 `findRespawnAndUseSpawnBlock`：床重生点只在两块床仍在原处时
         // 有效；否则回落到世界出生点。床头坐标 + 睡时的朝向。
         let respawn = self.bed_respawn.get(&key).copied().filter(|(head, _, _)| {
@@ -8540,7 +8562,6 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             self.players.insert(key, target);
             self.player_rot.insert(key, rotation);
         }
-        self.clear_player_active_effects(key);
         true
     }
 
