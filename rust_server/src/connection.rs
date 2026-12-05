@@ -17839,8 +17839,8 @@ mod shutdown_socket_tests {
         let _ = std::fs::remove_dir_all(storage_root);
     }
 
-    #[tokio::test]
-    async fn production_connection_continues_chunk_streaming_after_end_transfer() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn production_connection_enters_end_portal_and_streams_destination() {
         let storage_root = std::env::temp_dir().join(format!(
             "re_minecraft_transfer_pipeline_{}_{}",
             std::process::id(),
@@ -17923,13 +17923,18 @@ mod shutdown_socket_tests {
 
         let mut saw_play_packet = false;
         for _ in 0..200 {
-            let (id, _) = tokio::time::timeout(
+            let (id, payload) = tokio::time::timeout(
                 std::time::Duration::from_secs(90),
                 read_client_frame(&mut peer, true, threshold),
             )
             .await
             .expect("play packet arrives");
+            if id == CB_KEEP_ALIVE { peer.write_all(&client_frame(true, threshold, SB_KEEP_ALIVE, &payload)).await.unwrap(); }
             if id == CB_PLAYER_POSITION {
+                let mut offset = 0;
+                let teleport = p::read_varint(&payload, &mut offset);
+                let mut ack = Vec::new(); p::write_varint(&mut ack, teleport);
+                peer.write_all(&client_frame(true, threshold, SB_ACCEPT_TELEPORTATION, &ack)).await.unwrap();
                 saw_play_packet = true;
                 break;
             }
@@ -17940,20 +17945,28 @@ mod shutdown_socket_tests {
         {
             let mut world = state.world.lock().unwrap();
             let position = world.players[&player_key];
-            world.pending_dimension_travel.insert(player_key, crate::dimension_travel::PendingTravel {
-                from: crate::storage::DimensionKey::Overworld,
-                to: crate::storage::DimensionKey::TheEnd,
-                entry_portal: (position.0 as i32, position.1 as i32, position.2 as i32),
-                entry_axis: crate::portals::Axis::X,
-                entity: (position.0 as i64, position.1 as i64, position.2 as i64),
-                kind: crate::dimension_travel::PortalKind::End,
-            });
+            let cell = (position.0.floor() as i32, position.1.floor() as i32, position.2.floor() as i32);
+            let portal = crate::worldgen::block_id("end_portal").unwrap();
+            assert!(world.set_block(cell, portal), "place the test portal in the isolated world");
+            let now = std::time::Instant::now();
+            world.refresh_player_portal_samples();
+            world.tick_simulation_at_with(now, |world, step| apply_world_simulation_step(world, step));
+            world.refresh_player_portal_samples();
+            world.tick_simulation_at_with(now + std::time::Duration::from_millis(50),
+                |world, step| apply_world_simulation_step(world, step));
+            assert!(world.pending_dimension_travel.contains_key(&player_key), "production simulation queues the portal transfer");
         }
         let mut saw_respawn = false;
         let mut saw_end_center = false;
         for _ in 0..1000 {
             let (id, payload) = tokio::time::timeout(std::time::Duration::from_secs(90),
                 read_client_frame(&mut peer, true, threshold)).await.expect("transfer packet arrives");
+            if id == CB_KEEP_ALIVE { peer.write_all(&client_frame(true, threshold, SB_KEEP_ALIVE, &payload)).await.unwrap(); }
+            if id == CB_PLAYER_POSITION {
+                let mut offset = 0; let teleport = p::read_varint(&payload, &mut offset);
+                let mut ack = Vec::new(); p::write_varint(&mut ack, teleport);
+                peer.write_all(&client_frame(true, threshold, SB_ACCEPT_TELEPORTATION, &ack)).await.unwrap();
+            }
             if id == CB_RESPAWN {
                 let mut off = 0;
                 assert_eq!(p::read_varint(&payload, &mut off), 2);
@@ -17973,6 +17986,7 @@ mod shutdown_socket_tests {
         loop {
             let (id, payload) = tokio::time::timeout(std::time::Duration::from_secs(120),
                 read_client_frame(&mut peer, true, threshold)).await.expect("End chunk batch arrives");
+            if id == CB_KEEP_ALIVE { peer.write_all(&client_frame(true, threshold, SB_KEEP_ALIVE, &payload)).await.unwrap(); }
             if id == crate::game_packets_data::CB_LEVEL_CHUNK_WITH_LIGHT {
                 assert!(payload.len() >= 8);
                 let x = i32::from_be_bytes(payload[0..4].try_into().unwrap());
