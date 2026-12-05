@@ -1139,6 +1139,16 @@ fn apply_creative_slot(
     if inventory_slot >= crate::inventory::SLOT_COUNT {
         return Err("unsupported-player-inventory-slot");
     }
+    // The creative catalog is the authority for which items a creative client
+    // may place: vanilla's creative screen only offers catalog entries, so an
+    // item outside every tab is refused here rather than trusted.
+    if !stack.is_empty() {
+        if let Some(item) = stack.item {
+            if item != 0 && !crate::creative::catalog_contains(item) {
+                return Err("item-not-in-creative-catalog");
+            }
+        }
+    }
     world.join_inventory(player_key).set_slot(inventory_slot, stack);
     Ok(CreativeSlotOutcome::SetInventorySlot(inventory_slot))
 }
@@ -10946,6 +10956,37 @@ mod dispatch_player_command_tests {
     }
 
     #[test]
+    fn creative_command_exposes_the_tab_catalog_and_search() {
+        let (state, dir) = state_with_ops();
+        let response = run_command(&state, "creative tabs");
+        assert!(response.contains("14 creative tabs"), "got {response:?}");
+        assert!(response.contains("building_blocks"), "got {response:?}");
+        assert!(response.contains("op_blocks"), "got {response:?}");
+
+        // A populated category reports its display-stack count.
+        let blocks = run_command(&state, "creative items building_blocks");
+        assert!(blocks.contains("display stack(s)"), "got {blocks:?}");
+        assert!(!blocks.contains("builds 0 "), "building_blocks must not be empty");
+        // A tab that generates no server contents reports zero.
+        assert!(run_command(&state, "creative items hotbar").contains("builds 0 "));
+        // Unknown tabs are rejected.
+        assert!(run_command(&state, "creative items nope").contains("Unknown creative tab"));
+
+        // Search is case-insensitive and reports item names.
+        let hits = run_command(&state, "creative search diamond");
+        assert!(hits.contains("result(s)"), "got {hits:?}");
+        assert!(hits.to_ascii_lowercase().contains("diamond"), "got {hits:?}");
+        assert!(run_command(&state, "creative search zzzz_nothing").contains("No creative search"));
+
+        // Bad usage is rejected.
+        assert!(run_command(&state, "creative").contains("Usage"));
+        assert!(run_command(&state, "creative items").contains("Usage"));
+        assert!(run_command(&state, "creative search").contains("Usage"));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn datapack_command_lists_reloads_and_toggles_packs() {
         let dir = std::env::temp_dir().join(format!(
             "re_minecraft_datapack_{}_{}",
@@ -11999,6 +12040,66 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 Err(error) => format!("Reload failed: {error}"),
             }
         }
+        // `CreativeModeTabs` catalog inspection: `/creative tabs` lists the 14
+        // registered tabs with their row/column, `/creative items <tab>` reports
+        // how many display stacks the tab builds for the caller's permissions,
+        // and `/creative search <query>` returns the creative search hits.
+        "creative" => match parts.get(1).copied() {
+            Some("tabs") => {
+                if parts.len() > 2 {
+                    return "Usage: creative tabs".into();
+                }
+                let rows: Vec<String> = crate::creative::CREATIVE_TABS
+                    .iter()
+                    .map(|tab| {
+                        format!(
+                            "{} ({:?} {})",
+                            tab.id,
+                            tab.row,
+                            tab.column
+                        )
+                    })
+                    .collect();
+                format!("{} creative tabs: {}", rows.len(), rows.join(", "))
+            }
+            Some("items") => {
+                let Some(id) = parts.get(2).copied() else {
+                    return "Usage: creative items <tab>".into();
+                };
+                if parts.len() > 3 {
+                    return "Usage: creative items <tab>".into();
+                }
+                let Some(tab) = crate::creative::tab(id) else {
+                    return format!("Unknown creative tab {id}");
+                };
+                let params = crate::creative::DisplayParameters {
+                    has_permissions: true,
+                };
+                let contents = crate::creative::build_contents(tab, params);
+                format!("{} builds {} display stack(s)", tab.id, contents.len())
+            }
+            Some("search") => {
+                let Some(query) = parts.get(2).copied() else {
+                    return "Usage: creative search <query>".into();
+                };
+                let hits = crate::creative::search(query);
+                if hits.is_empty() {
+                    format!("No creative search results for {query}")
+                } else {
+                    let names: Vec<String> = hits
+                        .iter()
+                        .filter_map(|stack| {
+                            stack
+                                .item
+                                .and_then(|id| crate::items::item_registry().name_of(id as usize))
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    format!("{} creative search result(s): {}", hits.len(), names.join(", "))
+                }
+            }
+            _ => "Usage: creative <tabs|items <tab>|search <query>>".into(),
+        },
         // MC30 decorative entities: `/summon <type> <x> <y> <z>` for the
         // display / interaction entity types. Vanilla's `SummonCommand` also
         // takes an NBT argument; this slice spawns the position-only form and
@@ -16684,6 +16785,34 @@ mod creative_inventory_packet_tests {
         let mut stack = crate::inventory::Stack::of(item as u32, 1);
         stack.set_custom_name(crate::inventory::ItemName::from_anvil_request("Creative chest").unwrap());
         stack
+    }
+
+    #[test]
+    fn creative_slot_refuses_items_outside_the_catalog() {
+        let mut world = crate::block_interaction::BlockWorld::new(42);
+        world.register_player_name(PLAYER, "CatalogGate");
+        world.set_player_game_mode(PLAYER, crate::vitals::GameMode::Creative);
+        let stone = crate::items::item_registry().id_of_persisted("minecraft:stone").unwrap() as u32;
+
+        // A catalog item is accepted.
+        assert_eq!(
+            apply_creative_slot(&mut world, PLAYER, 36, crate::inventory::Stack::of(stone, 64)),
+            Ok(CreativeSlotOutcome::SetInventorySlot(0))
+        );
+        // An item id outside the item registry is refused by the catalog gate.
+        let bogus = crate::items::item_registry().len() as u32 + 100;
+        assert_eq!(
+            apply_creative_slot(&mut world, PLAYER, 37, crate::inventory::Stack::of(bogus, 1)),
+            Err("item-not-in-creative-catalog")
+        );
+        // The refusal did not overwrite the slot.
+        assert!(world.inventories[&PLAYER].slot(1).is_empty());
+        // An empty stack (clearing a slot) is still allowed.
+        assert_eq!(
+            apply_creative_slot(&mut world, PLAYER, 36, crate::inventory::Stack::EMPTY),
+            Ok(CreativeSlotOutcome::SetInventorySlot(0))
+        );
+        assert!(world.inventories[&PLAYER].slot(0).is_empty());
     }
 
     #[test]
