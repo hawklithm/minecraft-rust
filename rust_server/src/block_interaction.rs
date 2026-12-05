@@ -1406,6 +1406,8 @@ pub(crate) end_crystals: std::collections::BTreeMap<u32, crate::end_crystal::End
     pub player_portal_processes: std::collections::BTreeMap<u64, crate::dimension_travel::PortalProcess>,
     /// `Entity.portalCooldown` per player.
     pub player_portal_cooldowns: std::collections::BTreeMap<u64, i32>,
+    /// Loaded non-Overworld states sampled by WorldSet at the simulation boundary.
+    pub(crate) portal_dimension_states: std::collections::BTreeMap<(crate::storage::DimensionKey, Pos), u32>,
     /// Queued `Entity.changeDimension` transfers, consumed by the connection.
     pub pending_dimension_travel: std::collections::BTreeMap<u64, crate::dimension_travel::PendingTravel>,
     /// `MapIndex` + `MapItemSavedData` registry (`ServerLevel.setMapData`).
@@ -2177,6 +2179,7 @@ end_crystals: std::collections::BTreeMap::new(),
             beacon_effects: std::collections::BTreeMap::new(),
             player_portal_processes: std::collections::BTreeMap::new(),
             player_portal_cooldowns: std::collections::BTreeMap::new(),
+            portal_dimension_states: std::collections::BTreeMap::new(),
             pending_dimension_travel: std::collections::BTreeMap::new(),
             map_registry: crate::maps::MapRegistry::new(),
             enchanting_offers: std::collections::BTreeMap::new(),
@@ -8245,15 +8248,9 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
     /// `Entity.changeDimension` request: the destination and the entry portal.
     /// The exit portal is resolved by the connection, which owns the
     /// per-dimension runtimes.
-    fn queue_dimension_travel(&mut self, key: u64, entry: Pos, axis: crate::portals::Axis) {
+    fn queue_dimension_travel(&mut self, key: u64, entry: Pos, axis: crate::portals::Axis, kind: crate::dimension_travel::PortalKind) {
         use crate::dimension_travel as travel;
         let from = self.player_dimension(key);
-        let kind = if self.block(entry).and_then(|id| crate::worldgen::block_name(id).strip_prefix("minecraft:").map(str::to_string))
-            .as_deref() == Some("end_portal") {
-            travel::PortalKind::End
-        } else {
-            travel::PortalKind::Nether
-        };
         let to = match kind {
             travel::PortalKind::End => {
                 // The respawn dimension defaults to the Overworld when the
@@ -8275,6 +8272,15 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         });
     }
 
+    fn player_portal_state(&self, key: u64, pos: Pos) -> Option<u32> {
+        let dimension = self.player_dimension(key);
+        if dimension == crate::storage::DimensionKey::Overworld {
+            self.block(pos).map(|_| self.state_at(pos))
+        } else {
+            self.portal_dimension_states.get(&(dimension, pos)).copied()
+        }
+    }
+
     /// `NetherPortalBlock.entityInside` for one player: record the portal the
     /// player overlaps this tick. A portal on cooldown only refreshes it.
     fn player_portal_inside(&mut self, key: u64, pos: (f64, f64, f64)) -> Option<(Pos, crate::dimension_travel::PortalKind)> {
@@ -8284,7 +8290,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         let base = (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32);
         for dy in 0..2 {
             let cell = (base.0, base.1 + dy, base.2);
-            let kind = match (self.block(cell), end_portal) {
+            let kind = match (self.player_portal_state(key, cell).and_then(crate::block_states::block_of_state), end_portal) {
                 (Some(id), Some(end)) if id == end =>
                     crate::dimension_travel::PortalKind::End,
                 (Some(id), _) if Some(id) == nether_portal =>
@@ -8344,13 +8350,13 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             if !completed { continue; }
             let Some(process) = self.player_portal_processes.remove(&key) else { continue };
             let entry = process.entry_position;
-            let axis = match crate::state_props::state_value(self.state_at(entry), "axis") {
+            let axis = match self.player_portal_state(key, entry).and_then(|state| crate::state_props::state_value(state, "axis")) {
                 Some("z") => crate::portals::Axis::Z,
                 _ => crate::portals::Axis::X,
             };
             self.player_portal_cooldowns.insert(
                 key, crate::dimension_travel::DIMENSION_CHANGING_DELAY);
-            self.queue_dimension_travel(key, entry, axis);
+            self.queue_dimension_travel(key, entry, axis, portal.unwrap().1);
         }
     }
 
@@ -30789,11 +30795,12 @@ mod player_shift_input_tests {
         assert_eq!(request.from, crate::storage::DimensionKey::Overworld);
         assert_eq!(request.to, crate::storage::DimensionKey::TheEnd);
 
-        // The End-side fixture reuses the BlockWorld block, not the End runtime.
+        // The End-side state is supplied by the dimension sampling boundary.
         world.pending_dimension_travel.remove(&key);
         world.player_portal_processes.remove(&key);
         world.player_portal_cooldowns.remove(&key);
         world.player_dimensions.insert(key, crate::storage::DimensionKey::TheEnd);
+        world.portal_dimension_states.insert((crate::storage::DimensionKey::TheEnd, (8, 64, 8)), crate::block_states::state_of(end_portal));
         world.tick_player_portals();
         let request = world.pending_dimension_travel.get(&key).expect("End portal queues return");
         assert_eq!(request.kind, crate::dimension_travel::PortalKind::End);

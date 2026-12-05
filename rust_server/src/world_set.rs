@@ -514,6 +514,30 @@ impl WorldSet {
         &mut self.legacy_overworld
     }
 
+    /// Refresh only loaded blocks near non-Overworld players, before the shared tick.
+    pub(crate) fn refresh_player_portal_samples(&mut self) {
+        let positions: Vec<_> = self.legacy_overworld.player_entity_ids.keys().filter_map(|key| {
+            let dimension = self.legacy_overworld.player_dimension(*key);
+            if dimension == DimensionKey::Overworld { return None; }
+            let &(x, y, z) = self.legacy_overworld.players.get(key)?;
+            Some((dimension, (x.floor() as i32, y.floor() as i32, z.floor() as i32)))
+        }).collect();
+        let mut samples = BTreeMap::new();
+        for (dimension, (x, y, z)) in positions {
+            for dy in 0..2 {
+                let Some(y) = y.checked_add(dy) else { continue };
+                let pos = (x, y, z);
+                let state = match dimension {
+                    DimensionKey::TheNether => self.nether_state(pos),
+                    DimensionKey::TheEnd => self.end_state(pos),
+                    DimensionKey::Overworld => None,
+                };
+                if let Some(state) = state { samples.insert((dimension, pos), state); }
+            }
+        }
+        self.legacy_overworld.portal_dimension_states = samples;
+    }
+
     /// Replace only the legacy world. The Nether region backend is rebuilt
     /// against the replacement's root and seed; no data is migrated.
     #[cfg(test)]
@@ -904,6 +928,44 @@ mod tests {
             native_fluid_ticks: Some(Vec::new()),
             native_structures: None,
         }
+    }
+
+    #[test]
+    fn portal_tick_samples_each_players_actual_loaded_dimension() {
+        let root = test_dir("portal_dimension_samples");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(end) = worlds.request_end_chunk(0, 0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(end.generate()).unwrap();
+        let NetherChunkRequest::Generate(nether) = worlds.request_nether_chunk(0, 0).unwrap() else { panic!("fresh Nether"); };
+        worlds.publish_nether_chunk_if_missing(nether.generate()).unwrap();
+        let pos = (8, 200, 8);
+        let end = crate::worldgen::block_id("end_portal").unwrap();
+        let nether = crate::worldgen::block_id("nether_portal").unwrap();
+        let nether_z = crate::state_props::state_id(nether, &[("axis", "z")]).unwrap();
+        worlds.set_end_block(pos, end).unwrap();
+        worlds.set_nether_state(pos, nether_z).unwrap();
+        // Overworld has no portal at these coordinates; the unloaded End chunk
+        // must also never fall back to that unrelated world's blocks.
+        for (key, dimension, player_pos) in [
+            (1, DimensionKey::TheEnd, (8.5, 200.0, 8.5)),
+            (2, DimensionKey::TheNether, (8.5, 200.0, 8.5)),
+            (3, DimensionKey::TheEnd, (80.5, 200.0, 8.5)),
+        ] {
+            worlds.legacy_overworld_mut().player_entity_ids.insert(key, key as u32);
+            worlds.legacy_overworld_mut().players.insert(key, player_pos);
+            worlds.legacy_overworld_mut().test_set_player_dimension(key, dimension);
+            worlds.legacy_overworld_mut().set_player_game_mode(key, crate::vitals::GameMode::Creative);
+        }
+        worlds.refresh_player_portal_samples();
+        worlds.legacy_overworld_mut().tick_player_portals();
+        let pending = &worlds.legacy_overworld().pending_dimension_travel;
+        assert_eq!(pending[&1].kind, crate::dimension_travel::PortalKind::End);
+        assert_eq!(pending[&1].to, DimensionKey::Overworld);
+        assert_eq!(pending[&2].kind, crate::dimension_travel::PortalKind::Nether);
+        assert_eq!(pending[&2].entry_axis, crate::portals::Axis::Z);
+        assert!(!pending.contains_key(&3));
+        drop(worlds);
+        remove_test_dir_safely(&root);
     }
 
     fn external_nether_chunk() -> WorldChunk {

@@ -8136,6 +8136,7 @@ pub async fn run_world_ticker(
                 let mut world = state.world.lock().unwrap_or_else(|error| error.into_inner());
                 let lock_wait = lock_started.elapsed();
                 let sim_started = std::time::Instant::now();
+                world.refresh_player_portal_samples();
                 let batch = world.tick_simulation_at_with(tick_started, |world, step| {
                     apply_world_simulation_step(world, step);
                 });
