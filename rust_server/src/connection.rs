@@ -278,6 +278,7 @@ fn publish_player_melee_hit(
     victim_pos: (f64, f64, f64), source: &crate::damage::DamageSource,
     outcome: &crate::damage::DamageOutcome,
 ) {
+    let dimension = world.player_dimension(victim);
     // Queue combat visuals to all tracking players, while the shared death
     // queue still owns death messages and drop materialization exactly once.
     if let Some(event) = world.pending_damage.iter_mut().rev().find(|event|
@@ -287,19 +288,19 @@ fn publish_player_melee_hit(
     }
     if outcome.took_full_damage {
         let payload = crate::damage::encode_damage_event(victim_entity as i32, source, source.position);
-        world.broadcast_entity(CB_DAMAGE_EVENT, payload, victim_pos, 160.0);
+        world.broadcast_entity_except_in_dimension(CB_DAMAGE_EVENT, payload, victim_pos, 160.0, None, dimension);
         let payload = crate::damage::encode_hurt_animation(victim_entity as i32, outcome.hurt_yaw);
-        world.broadcast_entity(CB_HURT_ANIMATION, payload, victim_pos, 160.0);
+        world.broadcast_entity_except_in_dimension(CB_HURT_ANIMATION, payload, victim_pos, 160.0, None, dimension);
         let payload = crate::game_packets_extra::encode_animate(victim_entity, 1);
-        world.broadcast_entity(CB_ANIMATE, payload, victim_pos, 160.0);
+        world.broadcast_entity_except_in_dimension(CB_ANIMATE, payload, victim_pos, 160.0, None, dimension);
         if let Some(velocity) = outcome.knockback {
             let payload = crate::damage::encode_set_entity_motion(victim_entity as i32, velocity);
-            world.broadcast_entity(CB_SET_ENTITY_MOTION, payload, victim_pos, 160.0);
+            world.broadcast_entity_except_in_dimension(CB_SET_ENTITY_MOTION, payload, victim_pos, 160.0, None, dimension);
         }
     }
     if outcome.died {
         let payload = crate::death::encode_entity_event(victim_entity as i32, crate::death::ENTITY_EVENT_DEATH);
-        world.broadcast_entity(CB_ENTITY_EVENT, payload, victim_pos, 160.0);
+        world.broadcast_entity_except_in_dimension(CB_ENTITY_EVENT, payload, victim_pos, 160.0, None, dimension);
     }
 }
 
@@ -374,7 +375,8 @@ fn perform_sword_sweep(world: &mut crate::block_interaction::BlockWorld, attacke
             && in_range(pos) && area.intersects(&crate::block_interaction::player_aabb(pos)))
             .then_some((key, id, pos))
     }).collect();
-    let mobs: Vec<_> = world.mobs.values().filter(|mob| mob.id != primary_id && in_range(mob.pos())
+    let mobs: Vec<_> = world.mobs.values().filter(|mob| world.player_dimension(attacker) == crate::storage::DimensionKey::Overworld
+        && mob.id != primary_id && in_range(mob.pos())
         && area.intersects(&crate::block_interaction::mob_aabb(mob.pos(), mob.entity_type)))
         .map(|mob| (mob.id, mob.entity_type)).collect();
     let level = crate::enchantments::level_with_context(&stack, "sweeping_edge", &world.component_context);
@@ -18757,6 +18759,37 @@ mod shutdown_socket_tests {
             super::attack_other_player(&mut world, 21, 22, attacker, victim, true).unwrap().health_lost
         };
         assert!((hit(true) - hit(false) - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn melee_targets_and_damage_events_stay_in_the_same_dimension() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd, TheNether};
+        let mut world = crate::block_interaction::BlockWorld::new(12);
+        for (key, dimension, x) in [(1, TheEnd, 8.0), (2, TheEnd, 9.0), (3, Overworld, 9.0), (4, TheNether, 9.0)] {
+            world.set_player_pos(key, (x, 65.0, 8.0)); world.join_vitals(key);
+            world.join_inventory(key); world.join_player_entity(key); world.register_broadcast_listener(key);
+            world.test_set_player_dimension(key, dimension);
+            world.set_player_tracked_chunks(key, &[(0,0)].into_iter().collect());
+        }
+        let attacker = world.player_entity_ids[&1]; let victim = world.player_entity_ids[&2];
+        for key in [3,4] {
+            assert_eq!(super::sb_attack_admission(&world, 1, world.player_entity_ids[&key], false), super::AttackAdmission::NoTarget);
+            assert!(!world.arrow_can_hit_player(Some(1), key));
+        }
+        assert_eq!(super::sb_attack_admission(&world, 1, victim, false), super::AttackAdmission::Admitted);
+        assert!(super::attack_other_player(&mut world, 1, 2, attacker, victim, true).unwrap().health_lost > 0.0);
+        for key in [1,2] {
+            assert!(world.take_broadcast(key).iter().any(|(id,_)| *id == CB_DAMAGE_EVENT));
+        }
+        for key in [3,4] {
+            assert!(!world.take_broadcast(key).iter().any(|(id,_)| *id == CB_DAMAGE_EVENT));
+            assert_eq!(world.player_vitals(key).unwrap().health,20.0);
+        }
+        world.test_set_player_dimension(2, TheNether);
+        let health = world.player_vitals(2).unwrap().health;
+        assert!(super::attack_other_player(&mut world, 1, 2, attacker, victim, true).is_none());
+        assert_eq!(world.player_vitals(2).unwrap().health, health, "dimension change between admission and damage must be rechecked");
+        assert!(crate::piercing::living_targets(&world, 1).is_empty(), "other dimensions must not use Overworld terrain for spear rays");
     }
 
     #[test]

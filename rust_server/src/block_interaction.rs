@@ -3720,6 +3720,7 @@ end_crystals: std::collections::BTreeMap::new(),
             return false;
         }
         let Some(owner) = owner else { return true };
+        if self.player_dimension(owner) != self.player_dimension(target) { return false; }
         let pvp_enabled = match self.game_rules.get("minecraft:pvp") {
             Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(enabled))) => enabled,
             Ok(None) => true,
@@ -6874,6 +6875,7 @@ end_crystals: std::collections::BTreeMap::new(),
         if let Some((&other_key, _)) = self.player_entity_ids.iter()
             .find(|(key, id)| **key != player_key && **id == target_id)
         {
+            if self.player_dimension(player_key) != self.player_dimension(other_key) { return None; }
             let pos = self.players.get(&other_key).copied()?;
             return Some((
                 crate::attack_admission::AttackTargetClass::Other,
@@ -6881,6 +6883,10 @@ end_crystals: std::collections::BTreeMap::new(),
                 (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
             ));
         }
+        // These legacy entity maps belong to the Overworld. Non-Overworld
+        // entities need their own runtime lookup; never target a same-id entity
+        // from another level while that lookup is absent.
+        if self.player_dimension(player_key) != crate::storage::DimensionKey::Overworld { return None; }
         if let Some(mob) = self.mobs.get(&target_id) {
             let pos = mob.pos();
             return Some((

@@ -330,6 +330,8 @@ fn mob_hit_t(world: &BlockWorld, id: u32, start: (f64, f64, f64), end: (f64, f64
 }
 
 fn player_hit_t(world: &BlockWorld, key: u64, start: (f64, f64, f64), end: (f64, f64, f64)) -> Option<f64> {
+    // This projectile collection belongs to the legacy Overworld.
+    if world.player_dimension(key) != crate::storage::DimensionKey::Overworld { return None; }
     let pos = world.players.get(&key)?;
     let hw = 0.3 + ARROW_HIT_INFLATE;
     segment_aabb_t(
@@ -557,6 +559,7 @@ impl BlockWorld {
             return false;
         }
         let touching = |key: &u64, pos: &(f64, f64, f64)| {
+            if self.player_dimension(*key) != crate::storage::DimensionKey::Overworld { return false; }
             let vitals = self.vitals.get(key);
             let alive = vitals.map_or(true, |v| !v.is_dead());
             let not_spectator = vitals.map_or(true, |v| {
@@ -863,7 +866,8 @@ impl BlockWorld {
                     let owner=self.player_entity_ids.get(&pearl.owner).copied();
                     if let Some(explosion)=self.detonate_end_crystal(crystal,owner) { out.crystal_explosions.push(explosion); }
                 }
-                if self.player_vitals(pearl.owner).is_some_and(|v| !v.is_dead())
+                if self.player_dimension(pearl.owner) == crate::storage::DimensionKey::Overworld
+                    && self.player_vitals(pearl.owner).is_some_and(|v| !v.is_dead())
                     && self.queue_command_teleport(pearl.owner, from, false, false, None) {
                     let source=crate::damage::DamageSource::of_type("ender_pearl");
                     self.hurt_player(pearl.owner,5.0,&source);
@@ -1054,6 +1058,22 @@ mod tests {
         arrow.y = arrow_pos.1;
         arrow.z = arrow_pos.2;
         w.tick_projectiles().removed.contains(&id)
+    }
+
+    #[test]
+    fn overworld_arrow_cannot_hit_or_be_picked_up_across_dimensions() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd};
+        let mut world = air_world();
+        spawn_test_player(&mut world, 1, (0.0, 100.0, 0.0));
+        world.test_set_player_dimension(1, TheEnd);
+        let start = (0.0, 101.0, -1.0); let end = (0.0, 101.0, 1.0);
+        assert!(player_hit_t(&world,1,start,end).is_none());
+        let id = world.shoot_arrow(None, (0.0,100.0,0.0), (0.0,0.0,0.0));
+        let mut arrow = world.projectiles[&id].clone(); arrow.in_ground = true; arrow.shake_time = 0;
+        assert!(!world.pickup_ground_arrow(&arrow));
+        world.test_set_player_dimension(1, Overworld);
+        assert!(player_hit_t(&world,1,start,end).is_some());
+        assert!(world.pickup_ground_arrow(&arrow));
     }
 
     #[test]

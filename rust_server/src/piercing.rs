@@ -79,6 +79,10 @@ fn clip_including_border(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> 
 /// Dynamic shapes and nonliving entity
 /// interactions are not yet fully represented by the server's world model.
 pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
+    // This ray currently reads the legacy Overworld's block and entity maps.
+    // Do not attack through another level's terrain until it accepts a
+    // dimension-owned collision view.
+    if world.player_dimension(attacker) != crate::storage::DimensionKey::Overworld { return Vec::new(); }
     let Some(&(x, y, z)) = world.players.get(&attacker) else { return Vec::new() };
     let (yaw, pitch) = world.player_rot.get(&attacker).copied().unwrap_or((0.0, 0.0));
     if !yaw.is_finite() || !pitch.is_finite() { return Vec::new(); }
