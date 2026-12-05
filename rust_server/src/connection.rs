@@ -4283,12 +4283,12 @@ async fn configuration_stage(
                         let worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         worlds.respawn_configuration(player_key)
                     };
-                    if let Some((crate::storage::DimensionKey::TheNether, pos, _, _, _)) = expected {
+                    if let Some((dimension @ (crate::storage::DimensionKey::TheNether | crate::storage::DimensionKey::TheEnd), pos, _, _, _)) = expected {
                         let mut chunks = std::collections::BTreeSet::new();
                         for dx in -1i32..=1 { for dz in -1i32..=1 {
                             if let (Some(x), Some(z)) = (pos.0.checked_add(dx), pos.2.checked_add(dz)) { chunks.insert((x >> 4, z >> 4)); }
                         }}
-                        prepare_travel_chunks(&state, crate::storage::DimensionKey::TheNether, chunks).await?;
+                        prepare_travel_chunks(&state, dimension, chunks).await?;
                     }
                     let respawn = state.commit_player_respawn(lease, expected, |world, dimension| {
                         let seed = world.seed as i64;
@@ -4302,7 +4302,10 @@ async fn configuration_stage(
                         )?;
                         Ok((payload, world.shared_spawn()))
                     }).map_err(std::io::Error::other)?;
-                    if let Some(((payload, shared_spawn), target, (yaw, pitch))) = respawn {
+                    if let Some(((payload, shared_spawn), target, (yaw, pitch), missing_respawn_block)) = respawn {
+                        if missing_respawn_block {
+                            conn.write_packet_plain(CB_GAME_EVENT, &crate::worldclock::encode_game_event(0, 0.0)).await?;
+                        }
                         conn.write_packet_plain(CB_RESPAWN, &payload).await?;
                         conn.write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION,
                             &crate::game_login::encode_set_default_spawn_position(&shared_spawn)).await?;

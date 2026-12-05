@@ -799,7 +799,7 @@ impl ServerState {
         &self, lease: &crate::session::PlayerSessionLease,
         expected: Option<(crate::storage::DimensionKey, crate::block_interaction::Pos, f32, f32, bool)>,
         prepare: impl FnOnce(&crate::block_interaction::BlockWorld, crate::storage::DimensionKey) -> Result<T, String>,
-    ) -> Result<Option<(T, (f64, f64, f64), (f32, f32))>, String> {
+    ) -> Result<Option<(T, (f64, f64, f64), (f32, f32), bool)>, String> {
         use crate::storage::DimensionKey;
         let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
         if admission.is_draining() { return Err("server is stopping".into()); }
@@ -841,7 +841,10 @@ impl ServerState {
                             if worlds.nether_block((x,y,z)) == Some(crate::worldgen::AIR)
                                 && worlds.nether_block((x,above,z)) == Some(crate::worldgen::AIR)
                                 && worlds.nether_block((x,below,z)).is_some_and(crate::block_interaction::BlockWorld::is_spawn_support_block) {
-                                target = Some(((x as f64 + 0.5,y as f64,z as f64 + 0.5),(yaw,pitch)));
+                                let dx = (pos.0 - x) as f64;
+                                let dz = (pos.2 - z) as f64;
+                                let angle = (dz.atan2(dx).to_degrees() - 90.0 + 180.0).rem_euclid(360.0) - 180.0;
+                                target = Some(((x as f64 + 0.5,y as f64,z as f64 + 0.5),(angle as f32,0.0)));
                                 if !forced {
                                     let next = (charges - 1).to_string();
                                     anchor_update = Some((pos,crate::state_props::state_id(anchor.unwrap(), &[("charges", &next)]).ok_or("missing anchor state")?));
@@ -850,14 +853,28 @@ impl ServerState {
                             }
                         }
                     }
-                } else if forced {
-                    return Err("forced non-anchor Nether respawn is not implemented".into());
                 }
-            } else if dimension != DimensionKey::Overworld && forced {
-                return Err("forced non-Overworld respawn is not implemented".into());
+            }
+            if forced && dimension == DimensionKey::TheEnd && worlds.loaded_dimension_chunk(dimension, pos.0 >> 4, pos.2 >> 4).is_none() {
+                return Err("respawn destination chunk was not prepared".into());
+            }
+            if forced && target.is_none() && !(dimension == DimensionKey::TheNether && worlds.nether_block(pos) == crate::worldgen::block_id("respawn_anchor")) {
+                let above = pos.1.checked_add(1).map(|y| (pos.0, y, pos.2));
+                let block_at = |p| match dimension {
+                    DimensionKey::Overworld => worlds.block(p),
+                    DimensionKey::TheNether => worlds.nether_block(p),
+                    DimensionKey::TheEnd => worlds.end_block(p),
+                };
+                // shortcut: air is a verified subset of native non-solid/non-liquid blocks; use per-state solidity when available.
+                let blocks = [block_at(pos), above.and_then(block_at)];
+                if blocks == [Some(crate::worldgen::AIR); 2] {
+                    target = Some(((pos.0 as f64 + 0.5, pos.1 as f64 + 0.1, pos.2 as f64 + 0.5), (yaw, pitch)));
+                } else if !blocks.iter().flatten().any(|id| *id == crate::worldgen::WATER || *id == crate::worldgen::LAVA || crate::block_interaction::BlockWorld::is_spawn_support_block(*id)) {
+                    return Err("forced respawn block solidity is unsupported".into());
+                }
             }
         }
-        let destination = if target.is_some() { DimensionKey::TheNether } else { DimensionKey::Overworld };
+        let destination = if target.is_some() { config.expect("target has a respawn configuration").0 } else { DimensionKey::Overworld };
         let prepared = prepare(worlds.legacy_overworld_mut(), destination)?;
         if let Some((pos, state)) = anchor_update {
             let lights = crate::connection::snapshot_dimension_light(&worlds, destination, [(pos.0 >> 4, pos.2 >> 4)]);
@@ -879,10 +896,12 @@ impl ServerState {
             }
             assert!(world.respawn_player(lease.runtime_key));
         }
+        let missing_respawn_block = config.is_some() && world.respawn_configuration(lease.runtime_key).is_none();
         let position = world.players[&lease.runtime_key];
         let rotation = world.player_rot[&lease.runtime_key];
         if from != destination { world.commit_dimension_travel(lease.runtime_key, destination, position, rotation.0); }
-        Ok(Some((prepared, position, rotation)))
+        else { world.set_player_tracked_chunks(lease.runtime_key, &std::collections::BTreeSet::new()); }
+        Ok(Some((prepared, position, rotation, missing_respawn_block)))
     }
 
     /// Token-own the complete World cleanup, online-list removal and done
@@ -1323,8 +1342,8 @@ mod tests {
             assert!(state.commit_player_respawn::<()>(&lease, None, |_, _| Err("encoding failed".into())).is_err());
             assert_eq!(state.player_session_dimension(&lease),Some(dimension));
             assert!(state.world.lock().unwrap().player_vitals(key).unwrap().is_dead());
-            let (prepared,position,rotation) = state.commit_player_respawn(&lease, None, |_, _| Ok(17)).unwrap().unwrap();
-            assert_eq!(prepared,17); assert_eq!(state.player_session_dimension(&lease),Some(Overworld));
+            let (prepared,position,rotation,missing) = state.commit_player_respawn(&lease, None, |_, _| Ok(17)).unwrap().unwrap();
+            assert!(!missing); assert_eq!(prepared,17); assert_eq!(state.player_session_dimension(&lease),Some(Overworld));
             let worlds = state.world.lock().unwrap();
             assert_eq!(worlds.player_dimension(key),Overworld); assert_eq!(worlds.players[&key],position);
             assert_eq!(worlds.player_rot[&key],rotation); assert!(!worlds.player_vitals(key).unwrap().is_dead());
@@ -1371,8 +1390,8 @@ mod tests {
         assert!(state.commit_player_respawn::<()>(&lease,config,|_,_| Err("packet preparation failed".into())).is_err());
         assert_eq!(state.world.lock().unwrap().nether_state(pos),Some(charged));
         assert_eq!(state.player_session_dimension(&lease),Some(Overworld));
-        let (dimension,position,_)=state.commit_player_respawn(&lease,config,|_,dimension| Ok(dimension)).unwrap().unwrap();
-        assert_eq!(dimension,TheNether); assert_eq!(position,(8.5,100.0,7.5));
+        let (dimension,position,rotation,missing)=state.commit_player_respawn(&lease,config,|_,dimension| Ok(dimension)).unwrap().unwrap();
+        assert!(!missing); assert_eq!(dimension,TheNether); assert_eq!(position,(8.5,100.0,7.5)); assert!((rotation.0).abs() < 0.001); assert_eq!(rotation.1,0.0);
         assert_eq!(state.player_session_dimension(&lease),Some(TheNether));
         {
             let mut worlds=state.world.lock().unwrap();
@@ -1380,9 +1399,57 @@ mod tests {
             assert_eq!(worlds.respawn_configuration(key),config);
             worlds.join_vitals(key).health=0.0;
         }
-        let (dimension,_,_)=state.commit_player_respawn(&lease,config,|_,dimension| Ok(dimension)).unwrap().unwrap();
-        assert_eq!(dimension,Overworld); assert_eq!(state.player_session_dimension(&lease),Some(Overworld));
+        let (dimension,_,_,missing)=state.commit_player_respawn(&lease,config,|_,dimension| Ok(dimension)).unwrap().unwrap();
+        assert!(missing); assert_eq!(dimension,Overworld); assert_eq!(state.player_session_dimension(&lease),Some(Overworld));
         assert_eq!(state.world.lock().unwrap().respawn_configuration(key),None);
+        let cleanup=state.finish_player_session(&lease,|world,_| world.leave_player_session(key,token,true)).unwrap().unwrap();
+        assert!(cleanup.save_error.is_none()); drop(state);
+        let resolved=std::fs::canonicalize(&root).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        let name=resolved.file_name().unwrap().to_string_lossy();
+        let _=std::fs::remove_file(resolved.parent().unwrap().join(format!(".{name}.rust-local-server.lock")));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn forced_respawn_in_nether_and_end_uses_configured_air_and_rejects_obstruction() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd, TheNether};
+        let root=worldset_test_dir("forced_respawn");
+        let state=player_session_test_state(&root);
+        let uuid=[0xAB;16]; let key=0xAAB;
+        let profile=GameProfile { uuid, name:"ForcedRespawn".into() };
+        let mut lease=state.new_player_session(uuid,key);
+        let prepared=state.world.lock().unwrap().prepare_player_session_state(uuid,&profile.name).unwrap();
+        lease.bind_prepared_dimension(prepared.dimension).unwrap();
+        let token=lease.token; let name=profile.name.clone();
+        state.activate_player_session(&lease,&profile,"127.0.0.1:25565".parse().unwrap(),
+            move |world| world.commit_player_session_state(key,token,&name,uuid,prepared)).unwrap();
+        let pos=(8,100,8); let air=crate::block_states::state_of(crate::worldgen::AIR);
+        let stone=crate::block_states::state_of(crate::worldgen::STONE);
+        state.world.lock().unwrap().set_player_pos(key,(0.5,80.0,0.5));
+        for dimension in [TheNether,TheEnd] {
+            {
+                let mut worlds=state.world.lock().unwrap();
+                let job=worlds.request_dimension_chunk(dimension,0,0).unwrap().unwrap();
+                worlds.publish_dimension_chunk(dimension,0,0,job.generate()).unwrap();
+                worlds.set_dimension_states_batch(dimension,&[(pos,air),((8,101,8),air)]).unwrap();
+                worlds.set_dimension_respawn_point(key,dimension,pos,35.0,12.0,true);
+                worlds.join_vitals(key).health=0.0;
+            }
+            let config=state.world.lock().unwrap().respawn_configuration(key);
+            let (resolved,position,rotation,missing)=state.commit_player_respawn(&lease,config,|_,dim| Ok(dim)).unwrap().unwrap();
+            assert_eq!(resolved,dimension); assert_eq!(position,(8.5,100.1,8.5));
+            assert_eq!(rotation,(35.0,12.0)); assert!(!missing);
+            assert_eq!(state.player_session_dimension(&lease),Some(dimension));
+            {
+                let mut worlds=state.world.lock().unwrap();
+                worlds.set_dimension_states_batch(dimension,&[(pos,stone)]).unwrap();
+                worlds.join_vitals(key).health=0.0;
+            }
+            let (resolved,_,_,missing)=state.commit_player_respawn(&lease,config,|_,dim| Ok(dim)).unwrap().unwrap();
+            assert_eq!(resolved,Overworld); assert!(missing);
+            assert_eq!(state.player_session_dimension(&lease),Some(Overworld));
+        }
         let cleanup=state.finish_player_session(&lease,|world,_| world.leave_player_session(key,token,true)).unwrap().unwrap();
         assert!(cleanup.save_error.is_none()); drop(state);
         let resolved=std::fs::canonicalize(&root).unwrap();
