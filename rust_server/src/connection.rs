@@ -6238,6 +6238,49 @@ async fn prepare_travel_chunks(
     Ok(())
 }
 
+// Capture loaded light fields around every affected chunk before a batch edit.
+// Dimension relighting can change neighboring chunks up to two chunks away.
+fn snapshot_dimension_light(
+    worlds: &crate::world_set::WorldSet, dimension: crate::storage::DimensionKey,
+    centers: impl IntoIterator<Item = (i32, i32)>,
+) -> Vec<((i32, i32), crate::chunk_packet::LightUpdateData)> {
+    let profile = match dimension {
+        crate::storage::DimensionKey::TheNether => crate::terrain::DimensionProfile::THE_NETHER,
+        crate::storage::DimensionKey::TheEnd => crate::terrain::DimensionProfile::THE_END,
+        crate::storage::DimensionKey::Overworld => return Vec::new(),
+    };
+    let mut coordinates = std::collections::BTreeSet::new();
+    for (cx, cz) in centers { for dx in -2..=2 { for dz in -2..=2 {
+        if let (Some(x), Some(z)) = (cx.checked_add(dx), cz.checked_add(dz)) { coordinates.insert((x, z)); }
+    }}}
+    coordinates.into_iter().filter_map(|(x, z)| worlds.loaded_dimension_chunk(dimension, x, z)
+        .map(|chunk| ((x, z), chunk.light_data_with_profile(profile)))).collect()
+}
+
+fn broadcast_dimension_light_changes(
+    worlds: &mut crate::world_set::WorldSet, dimension: crate::storage::DimensionKey,
+    previous: Vec<((i32, i32), crate::chunk_packet::LightUpdateData)>,
+) {
+    let profile = match dimension {
+        crate::storage::DimensionKey::TheNether => crate::terrain::DimensionProfile::THE_NETHER,
+        crate::storage::DimensionKey::TheEnd => crate::terrain::DimensionProfile::THE_END,
+        crate::storage::DimensionKey::Overworld => return,
+    };
+    for ((x, z), old) in previous {
+        let Some(chunk) = worlds.loaded_dimension_chunk(dimension, x, z) else { continue; };
+        let updated = chunk.light_data_with_profile(profile);
+        if updated == old { continue; }
+        let mut payload = Vec::new();
+        crate::protocol::write_varint(&mut payload, x as u32);
+        crate::protocol::write_varint(&mut payload, z as u32);
+        crate::chunk_packet::write_light_data(&mut payload, &updated);
+        // Chunks outside representable block coordinates cannot have watchers.
+        if let (Some(bx), Some(bz)) = (x.checked_mul(16), z.checked_mul(16)) {
+            worlds.broadcast_block_in_dimension(crate::game_packets_data::CB_LIGHT_UPDATE, payload, (bx, 0, bz), dimension);
+        }
+    }
+}
+
 /// Load the platform chunks before changing the player's dimension.
 async fn prepare_end_platform(state: &Arc<ServerState>) -> Result<(), std::io::Error> {
     let spawn = crate::dimension_travel::END_SPAWN_POINT;
@@ -6247,11 +6290,22 @@ async fn prepare_end_platform(state: &Arc<ServerState>) -> Result<(), std::io::E
     let obsidian = crate::worldgen::block_id("obsidian")
         .ok_or_else(|| std::io::Error::other("obsidian is not registered"))?;
     let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+    let dimension = crate::storage::DimensionKey::TheEnd;
+    let lights = snapshot_dimension_light(&worlds, dimension, blocks.iter().map(|(x, _, z, _)| (x >> 4, z >> 4)));
+    let mut result = Ok(());
     for (x, y, z, is_obsidian) in blocks {
-        worlds.set_end_block((x, y, z), if is_obsidian { obsidian } else { crate::worldgen::AIR })
-            .map_err(std::io::Error::other)?;
+        let pos = (x, y, z);
+        let before = worlds.end_state(pos);
+        let operation = worlds.set_end_block(pos, if is_obsidian { obsidian } else { crate::worldgen::AIR });
+        let after = worlds.end_state(pos);
+        if after != before {
+            if let Some(after) = after { worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
+                crate::block_interaction::encode_block_update_state(pos, after), pos, dimension); }
+        }
+        if let Err(error) = operation { result = Err(std::io::Error::other(error)); break; }
     }
-    Ok(())
+    broadcast_dimension_light_changes(&mut worlds, dimension, lights);
+    result
 }
 
 async fn prepare_fallback_portal(
@@ -6283,24 +6337,42 @@ async fn prepare_fallback_portal(
     let chunks = blocks.iter().map(|((x, _, z), _)| (x >> 4, z >> 4)).collect();
     prepare_travel_chunks(state, dimension, chunks).await?;
     let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+    let lights = snapshot_dimension_light(&worlds, dimension, blocks.iter().map(|(pos, _)| (pos.0 >> 4, pos.2 >> 4)));
+    let mut result = Ok(());
     for (pos, desired) in blocks {
         match dimension {
-            DimensionKey::TheNether => { worlds.set_nether_state(pos, desired).map_err(std::io::Error::other)?; }
+            DimensionKey::TheNether => {
+                let before = worlds.nether_state(pos);
+                let operation = worlds.set_nether_state(pos, desired);
+                let after = worlds.nether_state(pos);
+                if after != before {
+                    if let Some(after) = after { worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
+                        crate::block_interaction::encode_block_update_state(pos, after), pos, dimension); }
+                }
+                if let Err(error) = operation { result = Err(std::io::Error::other(error)); break; }
+            }
             DimensionKey::Overworld => {
                 let id = crate::block_states::block_of_state(desired).ok_or_else(|| std::io::Error::other("portal state missing"))?;
+                let before = worlds.legacy_overworld().block(pos).map(|_| worlds.legacy_overworld().state_at(pos));
                 if id == portal {
                     worlds.legacy_overworld_mut().set_block_with_props(pos, id, &[("axis", axis.axis_name())]);
                 } else {
                     worlds.legacy_overworld_mut().set_block(pos, id);
                 }
-                if worlds.legacy_overworld().block(pos).is_none() || worlds.legacy_overworld().state_at(pos) != desired {
-                    return Err(std::io::Error::other(format!("failed to place portal block at {pos:?}")));
+                let after = worlds.legacy_overworld().block(pos).map(|_| worlds.legacy_overworld().state_at(pos));
+                if after != before {
+                    if let Some(after) = after { worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
+                        crate::block_interaction::encode_block_update_state(pos, after), pos, dimension); }
+                }
+                if after != Some(desired) {
+                    result = Err(std::io::Error::other(format!("failed to place portal block at {pos:?}"))); break;
                 }
             }
             DimensionKey::TheEnd => unreachable!(),
         }
     }
-    Ok(())
+    broadcast_dimension_light_changes(&mut worlds, dimension, lights);
+    result
 }
 
 /// Search loaded and saved chunks without generating missing terrain.
@@ -6422,6 +6494,16 @@ mod end_platform_transfer_tests {
         let state = crate::server::ServerState::new_with_properties_path_at_world(
             Default::default(), root.join("server.properties"), root.clone());
         let corner = (8, 90, 15);
+        {
+            use crate::storage::DimensionKey::{Overworld, TheNether};
+            let mut worlds = state.world.lock().unwrap();
+            for (key, dimension, chunk) in [(1, TheNether, (0, 0)), (2, TheNether, (0, 1)), (3, Overworld, (0, 0))] {
+                worlds.register_broadcast_listener(key);
+                worlds.test_set_player_dimension(key, dimension);
+                worlds.set_player_pos(key, (8.5, 90.0, 15.5));
+                worlds.set_player_tracked_chunks(key, &[chunk].into_iter().collect());
+            }
+        }
         prepare_fallback_portal(&state, crate::storage::DimensionKey::TheNether, corner, crate::portals::Axis::Z).await.unwrap();
         let portal = crate::worldgen::block_id("nether_portal").unwrap();
         let expected = crate::state_props::state_id(portal, &[("axis", "z")]).unwrap();
@@ -6430,6 +6512,13 @@ mod end_platform_transfer_tests {
             for z in 15..=16 { for y in 90..=92 {
                 assert_eq!(worlds.nether_state((8, y, z)), Some(expected));
             } }
+            for (key, z) in [(1, 15), (2, 16)] {
+                let payload = crate::block_interaction::encode_block_update_state((8, 90, z), expected);
+                assert!(worlds.take_broadcast(key).contains(&(crate::block_interaction::CB_BLOCK_UPDATE, payload)),
+                    "portal block reaches its chunk watcher");
+            }
+            assert!(!worlds.take_broadcast(3).iter().any(|(id, _)| *id == crate::block_interaction::CB_BLOCK_UPDATE),
+                "same coordinates in Overworld must not receive Nether changes");
             worlds.save_nether_runtime().unwrap();
             worlds.seed
         };
@@ -6448,12 +6537,28 @@ mod end_platform_transfer_tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         let state = crate::server::ServerState::new_with_properties_path_at_world(
             Default::default(), root.join("server.properties"), root.clone());
+        {
+            use crate::storage::DimensionKey::{Overworld, TheEnd};
+            let mut worlds = state.world.lock().unwrap();
+            for (key, dimension) in [(1, TheEnd), (2, Overworld)] {
+                worlds.register_broadcast_listener(key);
+                worlds.test_set_player_dimension(key, dimension);
+                worlds.set_player_pos(key, (100.5, 50.0, 0.5));
+                worlds.set_player_tracked_chunks(key, &[(6, 0)].into_iter().collect());
+            }
+        }
+        prepare_travel_chunks(&state, crate::storage::DimensionKey::TheEnd, [(6, 0)].into_iter().collect()).await.unwrap();
+        state.world.lock().unwrap().set_end_block((100, 48, 0), crate::worldgen::STONE).unwrap();
         prepare_end_platform(&state).await.unwrap();
-        let worlds = state.world.lock().unwrap();
+        let mut worlds = state.world.lock().unwrap();
         let obsidian = crate::worldgen::block_id("obsidian").unwrap();
         for (x, y, z, is_floor) in crate::dimension_travel::end_platform((100, 49, 0)) {
             assert_eq!(worlds.end_block((x, y, z)), Some(if is_floor { obsidian } else { crate::worldgen::AIR }));
         }
+        let payload = crate::block_interaction::encode_block_update_state((100, 48, 0), crate::block_states::state_of(obsidian));
+        let packets = worlds.take_broadcast(1);
+        assert!(packets.contains(&(crate::block_interaction::CB_BLOCK_UPDATE, payload)), "received packets: {:?}", packets.iter().filter(|(id, _)| *id == crate::block_interaction::CB_BLOCK_UPDATE).collect::<Vec<_>>());
+        assert!(!worlds.take_broadcast(2).iter().any(|(id, _)| *id == crate::block_interaction::CB_BLOCK_UPDATE));
         drop(worlds);
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
@@ -8705,23 +8810,8 @@ fn try_dimension_creative_destroy(
         properties.iter().any(|(name, value)| *name == "waterlogged" && *value == "true")) {
         crate::worldgen::block_id("water").map(crate::block_states::state_of).unwrap_or(air)
     } else { air };
-    let profile = match dimension {
-        DimensionKey::TheNether => crate::terrain::DimensionProfile::THE_NETHER,
-        DimensionKey::TheEnd => crate::terrain::DimensionProfile::THE_END,
-        DimensionKey::Overworld => unreachable!(),
-    };
     let center = (packet.pos.0 >> 4, packet.pos.2 >> 4);
-    // The dimension relight solver may change any loaded chunk within two
-    // chunks of the edit. Snapshot before the write so clients receive only
-    // changed light fields, including neighboring chunks at a boundary.
-    let mut old_light = Vec::new();
-    for dx in -2..=2 { for dz in -2..=2 {
-        if let (Some(x), Some(z)) = (center.0.checked_add(dx), center.1.checked_add(dz)) {
-            if let Some(chunk) = worlds.loaded_dimension_chunk(dimension, x, z) {
-                old_light.push(((x, z), chunk.light_data_with_profile(profile)));
-            }
-        }
-    }}
+    let old_light = snapshot_dimension_light(worlds, dimension, [center]);
     let result = match dimension {
         DimensionKey::TheNether => worlds.set_nether_state(packet.pos, replacement),
         DimensionKey::TheEnd => worlds.set_end_state(packet.pos, replacement),
@@ -8737,17 +8827,7 @@ fn try_dimension_creative_destroy(
             let event = crate::game_packets_extra::encode_level_event(2001, packet.pos, before as i32, false);
             worlds.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_LEVEL_EVENT, event,
                 (packet.pos.0 as f64, packet.pos.1 as f64, packet.pos.2 as f64), 64.0, Some(player_key), dimension);
-            for ((x, z), old) in old_light {
-                let Some(chunk) = worlds.loaded_dimension_chunk(dimension, x, z) else { continue; };
-                let updated = chunk.light_data_with_profile(profile);
-                if updated == old { continue; }
-                let mut payload = Vec::new();
-                crate::protocol::write_varint(&mut payload, x as u32);
-                crate::protocol::write_varint(&mut payload, z as u32);
-                crate::chunk_packet::write_light_data(&mut payload, &updated);
-                worlds.broadcast_block_in_dimension(crate::game_packets_data::CB_LIGHT_UPDATE, payload,
-                    (x * 16, 0, z * 16), dimension);
-            }
+            broadcast_dimension_light_changes(worlds, dimension, old_light);
         }
     }
 }
