@@ -3252,6 +3252,7 @@ end_crystals: std::collections::BTreeMap::new(),
         ) else { return };
         let recipients: Vec<u64> = self.broadcast_cursors.keys().copied().filter(|viewer| {
             if exclude_attacker && *viewer == key { return false; }
+            if self.player_dimension(*viewer) != self.player_dimension(key) { return false; }
             self.players.get(viewer).is_some_and(|pos| {
                 (position.0 - pos.0).powi(2) + (position.1 - pos.1).powi(2)
                     + (position.2 - pos.2).powi(2) < range * range

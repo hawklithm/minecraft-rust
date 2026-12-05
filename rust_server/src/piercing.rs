@@ -28,7 +28,7 @@ fn interpolate(start: [f64; 3], end: [f64; 3], t: f64) -> [f64; 3] {
 
 /// Clip against state-derived collision boxes. Unloaded/unknown collision cells
 /// intersected by the ray conservatively stop it; no chunk is generated here.
-fn block_clip(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> Option<f64> {
+fn block_clip(state_at: &impl Fn((i32, i32, i32)) -> Option<u32>, start: [f64; 3], end: [f64; 3]) -> Option<f64> {
     let table = match component_core::voxel::table() { Ok(table) => table, Err(_) => return Some(0.0) };
     let max_off = table.max_offset();
     let min_off = table.min_offset();
@@ -37,13 +37,12 @@ fn block_clip(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> Option<f64>
     let mut first: Option<f64> = None;
     for x in low[0]..=high[0] { for y in low[1]..=high[1] { for z in low[2]..=high[2] {
         let origin = [x as f64, y as f64, z as f64];
-        let Some(_) = world.block((x, y, z)) else {
+        let Some(state) = state_at((x, y, z)) else {
             if let Some(t) = entry(start, end, origin, origin.map(|v| v + 1.0)) {
                 first = Some(first.map_or(t, |old| old.min(t)));
             }
             continue;
         };
-        let state = world.state_at((x, y, z));
         let Some(shape) = table.shape_at(state, [x, y, z]) else {
             if let Some(t) = entry(start, end, origin, origin.map(|v| v + 1.0)) {
                 first = Some(first.map_or(t, |old| old.min(t)));
@@ -64,14 +63,32 @@ fn block_clip(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> Option<f64>
 
 /// CollisionGetter.clipIncludingBorder clamps the block hit (or miss endpoint)
 /// only when the ray starts inside the world border and ends outside it.
-fn clip_including_border(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> [f64; 3] {
-    let mut hit = interpolate(start, end, block_clip(world, start, end).unwrap_or(1.0));
+fn clip_including_border_with(world: &BlockWorld, state_at: &impl Fn((i32, i32, i32)) -> Option<u32>,
+    start: [f64; 3], end: [f64; 3]) -> [f64; 3] {
+    let mut hit = interpolate(start, end, block_clip(state_at, start, end).unwrap_or(1.0));
     if world.border_contains(start[0], start[2]) && !world.border_contains(hit[0], hit[2]) {
         let (x, z) = world.border_clamp(hit[0], hit[2]);
         hit[0] = x;
         hit[2] = z;
     }
     hit
+}
+
+#[cfg(test)]
+fn clip_including_border(world: &BlockWorld, start: [f64; 3], end: [f64; 3]) -> [f64; 3] {
+    clip_including_border_with(world, &|pos| world.block(pos).map(|_| world.state_at(pos)), start, end)
+}
+
+pub(crate) fn dimension_living_targets(worlds: &crate::world_set::WorldSet, attacker: u64) -> Vec<Target> {
+    use crate::storage::DimensionKey;
+    let world = worlds.legacy_overworld();
+    let dimension = world.player_dimension(attacker);
+    let state_at = |pos| match dimension {
+        DimensionKey::Overworld => world.block(pos).map(|_| world.state_at(pos)),
+        DimensionKey::TheNether => worlds.nether_state(pos),
+        DimensionKey::TheEnd => worlds.end_state(pos),
+    };
+    living_targets_with(world, attacker, &state_at)
 }
 
 /// `ProjectileUtil.getHitEntitiesAlong`: attack starts at the minimum range,
@@ -83,6 +100,10 @@ pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
     // Do not attack through another level's terrain until it accepts a
     // dimension-owned collision view.
     if world.player_dimension(attacker) != crate::storage::DimensionKey::Overworld { return Vec::new(); }
+    living_targets_with(world, attacker, &|pos| world.block(pos).map(|_| world.state_at(pos)))
+}
+
+fn living_targets_with(world: &BlockWorld, attacker: u64, state_at: &impl Fn((i32, i32, i32)) -> Option<u32>) -> Vec<Target> {
     let Some(&(x, y, z)) = world.players.get(&attacker) else { return Vec::new() };
     let (yaw, pitch) = world.player_rot.get(&attacker).copied().unwrap_or((0.0, 0.0));
     if !yaw.is_finite() || !pitch.is_finite() { return Vec::new(); }
@@ -103,7 +124,7 @@ pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
     if max > 64.0 { return Vec::new(); }
     let from = std::array::from_fn(|i| eye[i] + look[i] * min);
     let end = std::array::from_fn(|i| eye[i] + look[i] * max);
-    let to = clip_including_border(world, eye, end);
+    let to = clip_including_border_with(world, state_at, eye, end);
     let distance_sq = |point: [f64; 3]| (0..3).map(|i| (point[i] - eye[i]).powi(2)).sum::<f64>();
     if distance_sq(to) < distance_sq(from) { return Vec::new(); }
     let mut targets = Vec::new();
@@ -118,7 +139,7 @@ pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
             let t = entry(from, to, inflated_min, inflated_max)?;
             let outside = interpolate(from, to, t);
             let center = std::array::from_fn(|i| (min[i] + max[i]) * 0.5);
-            let clipped = clip_including_border(world, outside, center);
+            let clipped = clip_including_border_with(world, state_at, outside, center);
             entry(outside, clipped, min, max).map(|_| t)
         });
         if let Some(t) = hit { targets.push((t, target)); }
@@ -128,8 +149,10 @@ pub(crate) fn living_targets(world: &BlockWorld, attacker: u64) -> Vec<Target> {
         if world.player_vitals(key).is_some_and(|v| v.is_dead() || v.game_mode == crate::vitals::GameMode::Spectator) { continue; }
         if let Some((_, bounds, _)) = world.attack_target_facts(attacker, id) { add(Target::Player(key), bounds); }
     }
-    for (&id, mob) in &world.mobs {
-        if !world.is_mob_dying(id) { add(Target::Mob(id), crate::block_interaction::mob_aabb(mob.pos(), mob.entity_type)); }
+    if world.player_dimension(attacker) == crate::storage::DimensionKey::Overworld {
+        for (&id, mob) in &world.mobs {
+            if !world.is_mob_dying(id) { add(Target::Mob(id), crate::block_interaction::mob_aabb(mob.pos(), mob.entity_type)); }
+        }
     }
     targets.sort_by(|a, b| a.0.total_cmp(&b.0));
     targets.into_iter().map(|(_, target)| target).collect()

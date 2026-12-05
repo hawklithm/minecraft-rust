@@ -471,13 +471,18 @@ fn apply_mob_melee_knockback(world: &mut crate::block_interaction::BlockWorld, a
 /// client-supplied entity id. Remaining special-entity effects are documented
 /// separately from this living-entity attack path.
 fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64) {
+    let targets = crate::piercing::living_targets(world, attacker);
+    perform_stab_with_targets(world, attacker, targets);
+}
+
+fn perform_stab_with_targets(world: &mut crate::block_interaction::BlockWorld, attacker: u64,
+    targets: Vec<crate::piercing::Target>) {
     if world.player_vitals(attacker).is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator)
         || world.player_cannot_attack_with_item(attacker) { return; }
     let Some(stack) = world.inventories.get(&attacker).map(|inventory| inventory.held()) else { return };
     let Some(component_core::Value::PiercingWeapon(weapon)) =
         stack.effective_value(component_core::component_ids::PIERCING_WEAPON) else { return };
     let (Some(&entity_id), Some(&position)) = (world.player_entity_ids.get(&attacker), world.players.get(&attacker)) else { return };
-    let targets = crate::piercing::living_targets(world, attacker);
     let base = world.player_attack_damage(attacker);
     let strength = world.attack_strength_scale(attacker);
     let using_item = world.use_item_remaining.contains_key(&attacker)
@@ -583,7 +588,8 @@ fn perform_stab(world: &mut crate::block_interaction::BlockWorld, attacker: u64)
         if let Some(sound) = &weapon.hit_sound { world.play_piercing_sound(attacker, sound, false); }
     }
     if let Some(sound) = &weapon.sound { world.play_piercing_sound(attacker, sound, true); }
-    world.broadcast_entity(CB_ANIMATE, crate::block_interaction::encode_animate(entity_id, 0), position, 160.0);
+    let dimension = world.player_dimension(attacker);
+    world.broadcast_entity_except_in_dimension(CB_ANIMATE, crate::block_interaction::encode_animate(entity_id, 0), position, 160.0, None, dimension);
 }
 
 /// The outcome of the pinned `ServerGamePacketListenerImpl#handleAttack`
@@ -3662,6 +3668,20 @@ async fn configuration_stage(
                 // ack is coalesced into the next mode tick (vanilla
                 // ServerGamePacketListenerImpl.tick).
                 if let Some(packet) = crate::block_interaction::decode_player_action(&payload) {
+                    if packet.action == crate::block_interaction::Action::Stab {
+                        let handled = {
+                            let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            if world.player_dimension(player_key) == crate::storage::DimensionKey::Overworld { false }
+                            else {
+                                if movement_session.has_client_loaded() {
+                                    let targets = crate::piercing::dimension_living_targets(&world, player_key);
+                                    perform_stab_with_targets(world.legacy_overworld_mut(), player_key, targets);
+                                }
+                                true
+                            }
+                        };
+                        if handled { sync_inventory(conn, &state, player_key).await; continue; }
+                    }
                     if is_block_destroy_action(packet.action) {
                         let correction = {
                             let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -18759,6 +18779,45 @@ mod shutdown_socket_tests {
             super::attack_other_player(&mut world, 21, 22, attacker, victim, true).unwrap().health_lost
         };
         assert!((hit(true) - hit(false) - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dimension_spear_attacks_use_local_blocks_and_players() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
+        use crate::world_set::{WorldSet,EndChunkRequest,NetherChunkRequest};
+        let root = std::env::temp_dir().join(format!("minecraft_dimension_spear_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut worlds = WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let NetherChunkRequest::Generate(job) = worlds.request_nether_chunk(0,0).unwrap() else { panic!("fresh Nether"); };
+        worlds.publish_nether_chunk_if_missing(job.generate()).unwrap();
+        let mut edits = Vec::new();
+        for x in 6..=10 { for y in 99..=103 { for z in 6..=13 {
+            edits.push(((x,y,z),crate::block_states::state_of(crate::worldgen::AIR)));
+        }}}
+        for dimension in [TheEnd, TheNether] { worlds.set_dimension_states_batch(dimension,&edits).unwrap(); }
+        for (key,dimension,z) in [(1,TheEnd,8.0),(2,TheEnd,11.0),(3,Overworld,11.0),(4,TheNether,8.0),(5,TheNether,11.0)] {
+            worlds.set_player_pos(key,(8.0,100.0,z)); worlds.join_vitals(key); worlds.join_inventory(key); worlds.join_player_entity(key);
+            worlds.test_set_player_dimension(key,dimension); worlds.register_broadcast_listener(key);
+            worlds.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        let spear = crate::items::item_registry().id_of("iron_spear").unwrap() as u32;
+        for key in [1,4] { worlds.inventories.get_mut(&key).unwrap().set_slot(0,crate::inventory::Stack::of(spear,1)); worlds.set_player_rot(key,0.0,0.0); }
+        worlds.set_end_block((8,101,10),crate::worldgen::STONE).unwrap();
+        assert!(crate::piercing::dimension_living_targets(&worlds,1).is_empty(),"End wall blocks End spear");
+        let nether = crate::piercing::dimension_living_targets(&worlds,4);
+        assert_eq!(nether,vec![crate::piercing::Target::Player(5)],"same coordinates in another dimension do not block or enter targets");
+        worlds.set_end_block((8,101,10),crate::worldgen::AIR).unwrap();
+        let targets = crate::piercing::dimension_living_targets(&worlds,1);
+        assert_eq!(targets,vec![crate::piercing::Target::Player(2)]);
+        super::perform_stab_with_targets(worlds.legacy_overworld_mut(),1,targets);
+        assert!(worlds.player_vitals(2).unwrap().health < 20.0);
+        assert_eq!(worlds.player_vitals(3).unwrap().health,20.0);
+        assert_eq!(worlds.player_vitals(5).unwrap().health,20.0);
+        assert!(worlds.take_broadcast(2).iter().any(|(id,_)| *id == CB_DAMAGE_EVENT));
+        for key in [3,4,5] { assert!(!worlds.take_broadcast(key).iter().any(|(id,_)| *id == CB_DAMAGE_EVENT)); }
+        drop(worlds); let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
