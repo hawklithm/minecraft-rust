@@ -16213,6 +16213,13 @@ impl PlayerInteraction {
         speed / destroy_time / modifier
     }
 
+    pub(crate) fn dimension_mining_context(&mut self, world:&BlockWorld, block_name:&str, hardness:f32)
+        -> (f32,Option<&'static str>,bool,bool,u32) {
+        self.refresh_held_enchantments(world);
+        let held=self.held_item(world);
+        (self.destroy_progress(held,block_name,hardness),held,self.can_harvest(held,block_name),self.silk_touch,self.fortune)
+    }
+
     /// Serverbound `player_action` (SB 36). Mirrors
     /// `ServerGamePacketListenerImpl.handlePlayerAction` +
     /// `ServerPlayerGameMode.handleBlockBreakAction`.

@@ -8,6 +8,7 @@ mod respawn_anchor;
 mod dimension_blast;
 mod dimension_fire;
 mod dimension_tnt;
+mod dimension_mining;
 mod density_dag;
 mod feature_placement;
 mod bundler;
