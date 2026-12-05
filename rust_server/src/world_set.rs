@@ -1097,6 +1097,51 @@ mod tests {
     }
 
     #[test]
+    fn death_orbs_spawn_in_dimension_survive_reload_and_only_reach_same_dimension() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
+        let root=test_dir("dimension_xp");
+        let mut worlds=WorldSet::from_legacy_overworld(BlockWorld::with_storage(42,&root));
+        let EndChunkRequest::Generate(job)=worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
+        for (key,dimension) in [(1,TheEnd),(2,Overworld),(3,TheEnd),(4,TheNether)] {
+            worlds.set_player_pos(key,(8.5,100.0,8.5)); worlds.test_set_player_dimension(key,dimension);
+            worlds.join_vitals(key); worlds.join_inventory(key); worlds.register_broadcast_listener(key);
+            worlds.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        worlds.join_vitals(1).xp_level=2;
+        worlds.record_death(1);
+        assert_eq!(worlds.xp_orbs.values().map(|o| o.value*o.count).sum::<i32>(),14);
+        assert!(worlds.xp_orbs.values().all(|o| o.dimension==TheEnd));
+        let ids:Vec<_>=worlds.xp_orbs.keys().copied().collect();
+        let has_add=|packets: &[(u32,Vec<u8>)], id| packets.iter().any(|(kind,payload)| {
+            if *kind!=crate::game_packets_data::CB_ADD_ENTITY { return false; }
+            let mut at=0; crate::protocol::read_varint(payload,&mut at)==id
+        });
+        let end=worlds.take_broadcast(3); let ow=worlds.take_broadcast(2); let nether=worlds.take_broadcast(4);
+        assert!(ids.iter().all(|id| has_add(&end,*id)));
+        assert!(ids.iter().all(|id| !has_add(&ow,*id) && !has_add(&nether,*id)));
+        worlds.save_world().unwrap(); drop(worlds);
+        let mut cold=WorldSet::from_legacy_overworld(BlockWorld::with_storage(42,&root));
+        assert!(matches!(cold.request_end_chunk(0,0).unwrap(),EndChunkRequest::Ready));
+        assert_eq!(cold.xp_orbs.values().map(|o| o.value*o.count).sum::<i32>(),14);
+        assert!(cold.xp_orbs.values().all(|o| o.dimension==TheEnd));
+        for (key,dimension) in [(2,Overworld),(3,TheEnd),(4,TheNether)] {
+            cold.set_player_pos(key,(8.5,100.0,8.5)); cold.test_set_player_dimension(key,dimension);
+            cold.join_vitals(key); cold.register_broadcast_listener(key);
+            cold.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        let initial_end_xp=cold.player_vitals(3).unwrap().xp_total;
+        let t=std::time::Instant::now(); cold.tick_simulation_at_with(t,|_,_| {});
+        cold.tick_simulation_at_with(t+std::time::Duration::from_millis(50),|world,step| {
+            crate::connection::apply_world_simulation_step(world,step);
+        });
+        assert!(cold.player_vitals(3).unwrap().xp_total>initial_end_xp);
+        assert_eq!(cold.player_vitals(2).unwrap().xp_total,0);
+        assert_eq!(cold.player_vitals(4).unwrap().xp_total,0);
+        drop(cold); remove_test_dir_safely(&root);
+    }
+
+    #[test]
     fn dimension_items_use_their_own_loaded_blocks_and_broadcast_motion() {
         use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
         let root=test_dir("dimension_item_motion");

@@ -204,6 +204,7 @@ pub fn split_amount(mut amount: i32) -> Vec<i32> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExperienceOrb {
     pub id: u32,
+    pub dimension: crate::storage::DimensionKey,
     /// `DATA_VALUE` (the amount granted by one `playerTouch`).
     pub value: i32,
     /// `ExperienceOrb.count`: remaining player touches before `discard()`.
@@ -227,6 +228,7 @@ pub struct ExperienceOrb {
 /// `ServerEntity` sync phase are intentionally assigned fresh on load.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PersistedExperienceOrb {
+    pub dimension: crate::storage::DimensionKey,
     pub value: i32,
     pub count: i32,
     pub age: u32,
@@ -238,6 +240,7 @@ pub struct PersistedExperienceOrb {
 impl PersistedExperienceOrb {
     pub fn from_runtime(orb: &ExperienceOrb) -> Self {
         PersistedExperienceOrb {
+            dimension: orb.dimension,
             value: orb.value,
             count: orb.count,
             age: orb.age,
@@ -250,6 +253,7 @@ impl PersistedExperienceOrb {
     pub fn into_runtime(self, id: u32) -> ExperienceOrb {
         ExperienceOrb {
             id,
+            dimension: self.dimension,
             value: self.value,
             count: self.count,
             age: self.age,
@@ -268,6 +272,9 @@ impl PersistedExperienceOrb {
     fn to_nbt(self) -> Compound {
         let mut tag = Compound::new();
         tag.put_string("id", "minecraft:experience_orb");
+        if self.dimension != crate::storage::DimensionKey::Overworld {
+            tag.put_string("codex:dimension", self.dimension.as_resource_location());
+        }
         tag.put_list("Pos", vec![Tag::Double(self.pos.0), Tag::Double(self.pos.1), Tag::Double(self.pos.2)]);
         tag.put_list(
             "Motion",
@@ -307,7 +314,13 @@ impl PersistedExperienceOrb {
         if age >= LIFETIME {
             return None;
         }
+        let dimension = match tag.get("codex:dimension") {
+            None => crate::storage::DimensionKey::Overworld,
+            Some(Tag::String(name)) => crate::storage::DimensionKey::from_resource_location(name).ok()?,
+            Some(_) => return None,
+        };
         Some(PersistedExperienceOrb {
+            dimension,
             value,
             count: tag.get_int_or("Count", 1).max(1),
             age,
@@ -330,21 +343,30 @@ pub fn experience_orbs_to_nbt(orbs: &[ExperienceOrb]) -> Compound {
     root
 }
 
-pub fn experience_orbs_from_nbt(root: &Compound) -> Vec<PersistedExperienceOrb> {
-    root.get_list("ExperienceOrbs")
-        .into_iter()
-        .flatten()
-        .filter_map(|tag| match tag {
-            Tag::Compound(tag) => PersistedExperienceOrb::from_nbt(tag),
-            _ => None,
-        })
-        .collect()
+pub(crate) fn experience_orbs_from_nbt_checked(root: &Compound) -> Result<Vec<PersistedExperienceOrb>, String> {
+    let entries=root.get_list("ExperienceOrbs").ok_or("experience orb sidecar lacks ExperienceOrbs")?;
+    let mut orbs=Vec::with_capacity(entries.len());
+    for (index,entry) in entries.iter().enumerate() {
+        let Tag::Compound(tag)=entry else { return Err(format!("experience orb {index} is not a compound")); };
+        match tag.get("codex:dimension") {
+            None => {},
+            Some(Tag::String(name)) => { crate::storage::DimensionKey::from_resource_location(name)?; },
+            Some(_) => return Err(format!("experience orb {index} dimension must be a string")),
+        }
+        if let Some(orb)=PersistedExperienceOrb::from_nbt(tag) { orbs.push(orb); }
+        else if tag.get_string("id") != Some("minecraft:experience_orb") ||
+            tag.get_short("Age").is_none_or(|age| (age as i32) < LIFETIME as i32) {
+            return Err(format!("experience orb {index} is invalid"));
+        }
+    }
+    Ok(orbs)
 }
 
 impl ExperienceOrb {
     pub fn new(id: u32, pos: (f64, f64, f64), value: i32) -> Self {
         ExperienceOrb {
             id,
+            dimension: crate::storage::DimensionKey::Overworld,
             value,
             count: 1,
             age: 0,
@@ -544,6 +566,43 @@ pub fn entity_type_id() -> u32 {
     })
 }
 
+struct OrbFluidView<'a> {
+    world: &'a BlockWorld,
+    view: Option<&'a dyn crate::block_interaction::DimensionItemAccess>,
+    dimension: crate::storage::DimensionKey,
+}
+impl crate::block_interaction::PlayerFluidView for OrbFluidView<'_> {
+    fn min_y(&self) -> i32 { if self.dimension == crate::storage::DimensionKey::Overworld { self.world.min_y() } else { 0 } }
+    fn max_y(&self) -> i32 { if self.dimension == crate::storage::DimensionKey::Overworld { self.world.max_y() } else { 256 } }
+    fn chunk_loaded(&self,x:i32,z:i32)->bool {
+        if self.dimension == crate::storage::DimensionKey::Overworld { self.world.chunk(x,z).is_some() }
+        else { self.view.is_some_and(|v| v.chunk_loaded(self.dimension,x,z)) }
+    }
+    fn block(&self,pos:crate::block_interaction::Pos)->Option<u32> {
+        if self.dimension == crate::storage::DimensionKey::Overworld { self.world.block(pos) }
+        else { self.view?.state_at(self.dimension,pos).and_then(crate::block_states::block_of_state) }
+    }
+    fn state_at(&self,pos:crate::block_interaction::Pos)->u32 {
+        if self.dimension == crate::storage::DimensionKey::Overworld { self.world.state_at(pos) }
+        else { self.view.and_then(|v| v.state_at(self.dimension,pos)).unwrap_or(0) }
+    }
+    fn fluid_occupancy_state(&self,pos:crate::block_interaction::Pos)->Option<crate::fluid_dynamics::FluidState> {
+        use crate::fluid_dynamics::FluidState;
+        use crate::fluids::FluidKind;
+        if self.dimension == crate::storage::DimensionKey::Overworld { return self.world.fluid_occupancy_state(pos); }
+        let state=self.view?.state_at(self.dimension,pos)?;
+        let block=crate::block_states::block_of_state(state)?;
+        let kind=if block==crate::worldgen::WATER { FluidKind::Water }
+            else if block==crate::worldgen::LAVA { FluidKind::Lava }
+            else if crate::state_props::state_value(state,"waterlogged")==Some("true") { return Some(FluidState::source(FluidKind::Water)); }
+            else { return None };
+        let level=crate::state_props::state_value(state,"level")?.parse::<u8>().ok()?;
+        if level==0 { Some(FluidState::source(kind)) }
+        else if level<=15 { Some(FluidState::flowing(kind,8-(level&7),level>=8)) }
+        else { None }
+    }
+}
+
 /// `EntityFluidInteraction#update` eye test for an experience orb. `None` is
 /// marks unsupported samples (including support states the pinned table marks
 /// Unknown); missing chunk neighborhoods follow Native's reset-then-return-false
@@ -553,7 +612,7 @@ fn eye_is_in_water(world: &crate::block_interaction::BlockWorld, orb: &Experienc
 }
 
 fn eye_is_in_water_with_table(
-    world: &crate::block_interaction::BlockWorld,
+    world: &dyn crate::block_interaction::PlayerFluidView,
     orb: &ExperienceOrb,
     sturdy_table: Option<&component_core::sturdy_faces::SturdyFaceTable>,
 ) -> Option<bool> {
@@ -585,7 +644,7 @@ fn eye_is_in_water_with_table(
     let (cz0, cz1) = (z0.checked_sub(1)? >> 4, z1.checked_add(1)? >> 4);
     for cx in cx0..=cx1 {
         for cz in cz0..=cz1 {
-            if world.chunk(cx, cz).is_none() {
+            if !world.chunk_loaded(cx, cz) {
                 return Some(false);
             }
         }
@@ -651,6 +710,10 @@ impl BlockWorld {
     /// `ExperienceOrb.award(level, pos, amount)` at a world position: split,
     /// merge into a matching orb when possible, otherwise spawn and broadcast.
     pub fn award_experience_at(&mut self, pos: (f64, f64, f64), amount: i32) -> Vec<u32> {
+        self.award_experience_in_dimension(crate::storage::DimensionKey::Overworld,pos,amount)
+    }
+
+    pub(crate) fn award_experience_in_dimension(&mut self, dimension: crate::storage::DimensionKey, pos: (f64, f64, f64), amount: i32) -> Vec<u32> {
         let mut spawned = Vec::new();
         for value in split_amount(amount) {
             // `tryMergeToExisting`: random group id, then any orb in a 1.0 box.
@@ -658,7 +721,7 @@ impl BlockWorld {
             let candidate = self
                 .xp_orbs
                 .values_mut()
-                .find(|orb| orb.can_merge(group, value) && orb.distance_sqr(pos) <= 0.5 * 0.5);
+                .find(|orb| orb.dimension == dimension && orb.can_merge(group, value) && orb.distance_sqr(pos) <= 0.5 * 0.5);
             if let Some(orb) = candidate {
                 orb.count += 1;
                 orb.age = 0;
@@ -666,12 +729,13 @@ impl BlockWorld {
                 let at = orb.pos();
                 let id = orb.id;
                 let range = tracking_range();
-                self.broadcast_entity(CB_SET_ENTITY_DATA, data, at, range);
+                self.broadcast_entity_except_in_dimension(CB_SET_ENTITY_DATA, data, at, range, None, dimension);
                 spawned.push(id);
                 continue;
             }
             let id = self.take_entity_id();
             let mut orb = ExperienceOrb::new(id, pos, value);
+            orb.dimension = dimension;
             // `ExperienceOrb(Vec3 pos, Vec3 roughly, int value)`: a small
             // random impulse, mirrored here with the world's orb RNG.
             orb.vx = (self.next_orb_random() as f64 / u32::MAX as f64 - 0.5) * 0.2;
@@ -680,8 +744,8 @@ impl BlockWorld {
             let add = orb.encode_add();
             let data = orb.encode_data();
             let range = tracking_range();
-            self.broadcast_entity(CB_ADD_ENTITY, add, pos, range);
-            self.broadcast_entity(CB_SET_ENTITY_DATA, data, pos, range);
+            self.broadcast_entity_except_in_dimension(CB_ADD_ENTITY, add, pos, range, None, dimension);
+            self.broadcast_entity_except_in_dimension(CB_SET_ENTITY_DATA, data, pos, range, None, dimension);
             self.xp_orbs.insert(id, orb);
             spawned.push(id);
         }
@@ -695,20 +759,26 @@ impl BlockWorld {
 
     /// `Level#tick` for every `ExperienceOrb`: motion, merge scan, pickup.
     pub fn tick_xp_orbs(&mut self) -> OrbTickOutcome {
+        self.tick_xp_orbs_with_dimension_view(None)
+    }
+
+    pub(crate) fn tick_xp_orbs_with_dimension_view(&mut self, view: Option<&dyn crate::block_interaction::DimensionItemAccess>) -> OrbTickOutcome {
         let mut outcome = OrbTickOutcome::default();
         // Decrement `takeXpDelay` (vanilla ticks it in `Player.tick`).
         for delay in self.player_take_xp_delay.values_mut() {
             *delay = delay.saturating_sub(1);
         }
         let players: Vec<(u64, (f64, f64, f64))> =
-            self.players.iter().filter(|(key,_)| self.player_dimension(**key) == crate::storage::DimensionKey::Overworld)
-                .map(|(k, p)| (*k, *p)).collect();
+            self.players.iter().map(|(k, p)| (*k, *p)).collect();
         let ids: Vec<u32> = self.xp_orbs.keys().copied().collect();
         // Freeze the fluid-support classification for this tick. Unknown orbs
         // must not participate in another orb's merge scan either.
         let water_samples: std::collections::BTreeMap<u32, Option<bool>> = ids
             .iter()
-            .filter_map(|id| self.xp_orbs.get(id).map(|orb| (*id, eye_is_in_water(self, orb))))
+            .filter_map(|id| self.xp_orbs.get(id).map(|orb| {
+                let fluid = OrbFluidView { world: self, view, dimension: orb.dimension };
+                (*id, eye_is_in_water_with_table(&fluid, orb, component_core::sturdy_faces::table().ok()))
+            }))
             .collect();
         if !ids.is_empty() {
             // Age/motion changes each world tick; pickups, merges and expiry
@@ -716,14 +786,25 @@ impl BlockWorld {
             self.xp_orbs_dirty = true;
         }
         let mut removed: Vec<u32> = Vec::new();
+        let mut removed_by_dimension = std::collections::BTreeMap::<crate::storage::DimensionKey, Vec<u32>>::new();
         for id in ids {
             let Some(mut orb) = self.xp_orbs.get(&id).copied() else { continue };
+            if orb.dimension != crate::storage::DimensionKey::Overworld {
+                let Some(access)=view else { continue };
+                if ![orb.x,orb.y,orb.z,orb.vx,orb.vy,orb.vz].into_iter().all(f64::is_finite) { continue; }
+                let cx0=((orb.x.min(orb.x+orb.vx)-1.5)/16.0).floor() as i32;
+                let cx1=((orb.x.max(orb.x+orb.vx)+1.5)/16.0).floor() as i32;
+                let cz0=((orb.z.min(orb.z+orb.vz)-1.5)/16.0).floor() as i32;
+                let cz1=((orb.z.max(orb.z+orb.vz)+1.5)/16.0).floor() as i32;
+                if i64::from(cx1)-i64::from(cx0)>16 || i64::from(cz1)-i64::from(cz0)>16 ||
+                    (cx0..=cx1).any(|x| (cz0..=cz1).any(|z| !access.chunk_loaded(orb.dimension,x,z))) { continue; }
+            }
             // `followNearbyPlayer`: nearest non-spectator, non-dead player
             // within 8 blocks (eye height 1.62 is the vanilla player eye).
             let mut followers: Vec<(u64, (f64, f64, f64), f64)> = players
                 .iter()
                 .filter(|(key, _)| {
-                    self.vitals
+                    self.player_dimension(*key) == orb.dimension && self.vitals
                         .get(key)
                         .map(|v| v.game_mode != crate::vitals::GameMode::Spectator && !v.is_dead())
                         .unwrap_or(true)
@@ -737,19 +818,23 @@ impl BlockWorld {
             followers.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
             let eye = followers.first().map(|(_, eye, _)| *eye);
             let before = orb.pos();
+            let dimension = orb.dimension;
             let collision_box = |x: i32, y: i32, z: i32| {
                 let pos = (x, y, z);
-                let id = self.block(pos)?;
+                let state=if dimension == crate::storage::DimensionKey::Overworld {
+                    self.block(pos).map(|_| self.state_at(pos))?
+                } else { view?.state_at(dimension,pos)? };
+                let id=crate::block_states::block_of_state(state)?;
                 if !crate::worldgen::is_solid(id) {
                     return None;
                 }
                 let name = crate::worldgen::block_name(id);
-                Some(BlockCollisionBox::for_block_state(&name, self.state_at(pos)))
+                Some(BlockCollisionBox::for_block_state(&name, state))
             };
             let underwater = *water_samples.get(&id).expect("orb fluid sample for tick");
             let block_pos = (orb.x.floor() as i32, orb.y.floor() as i32, orb.z.floor() as i32);
-            let lava_jitter = self
-                .fluid_state(block_pos)
+            let fluid_view = OrbFluidView { world: self, view, dimension: orb.dimension };
+            let lava_jitter = crate::block_interaction::PlayerFluidView::fluid_occupancy_state(&fluid_view, block_pos)
                 .filter(|fluid| fluid.block_id() == crate::worldgen::LAVA)
                 .map(|_| lava_jitter_for_orb(self.seed, orb.id, orb.age));
             match underwater {
@@ -767,6 +852,7 @@ impl BlockWorld {
                 // every subsequent tick and keep the entity alive forever.
                 self.xp_orbs.remove(&id);
                 removed.push(id);
+                removed_by_dimension.entry(orb.dimension).or_default().push(id);
                 continue;
             }
             // `scanForMerges` every 20 ticks: same value + same `id % 40`.
@@ -775,7 +861,7 @@ impl BlockWorld {
                 let other = self
                     .xp_orbs
                     .values()
-                    .find(|o| o.id != orb.id && o.can_merge(group, orb.value)
+                    .find(|o| o.id != orb.id && o.dimension == orb.dimension && o.can_merge(group, orb.value)
                         && matches!(water_samples.get(&o.id), Some(Some(_)))
                         && o.distance_sqr(orb.pos()) <= 0.25)
                     .map(|o| o.id);
@@ -787,6 +873,7 @@ impl BlockWorld {
                         orb.age = orb.age.min(other.age);
                         self.xp_orbs.remove(&other_id);
                         removed.push(other_id);
+                        removed_by_dimension.entry(orb.dimension).or_default().push(other_id);
                     }
                 }
             }
@@ -810,11 +897,8 @@ impl BlockWorld {
                     &deltas,
                 );
                 let range = tracking_range();
-                self.broadcast_entity(
-                    crate::game_packets_data::CB_MOVE_ENTITY_POS,
-                    payload,
-                    orb.pos(),
-                    range,
+                self.broadcast_entity_except_in_dimension(
+                    crate::game_packets_data::CB_MOVE_ENTITY_POS, payload, orb.pos(), range, None, orb.dimension,
                 );
             }
             self.xp_orbs.insert(id, orb);
@@ -827,7 +911,7 @@ impl BlockWorld {
             // `playerTouch`: the orb is inside the player's 0.6 box.
             let pickup = players.iter().find(|(key, pos)| {
                 let dist = orb.distance_sqr((pos.0, pos.1 + 0.9, pos.2));
-                dist <= 1.0
+                self.player_dimension(*key) == orb.dimension && dist <= 1.0
                     && self.player_take_xp_delay.get(key).copied().unwrap_or(0) == 0
                     && self
                         .vitals
@@ -850,16 +934,14 @@ impl BlockWorld {
                     self.player_entity_ids.get(&key).copied().unwrap_or(0),
                 );
                 p::write_varint(&mut buf, 1);
-                self.broadcast_entity(
-                    crate::game_packets_data::CB_TAKE_ITEM_ENTITY,
-                    buf,
-                    orb.pos(),
-                    tracking_range(),
+                self.broadcast_entity_except_in_dimension(
+                    crate::game_packets_data::CB_TAKE_ITEM_ENTITY, buf, orb.pos(), tracking_range(), None, orb.dimension,
                 );
                 outcome.taken.push((id, key, orb.value));
                 orb.count -= 1;
                 if orb.count <= 0 {
                     removed.push(id);
+                    removed_by_dimension.entry(orb.dimension).or_default().push(id);
                     self.xp_orbs.remove(&id);
                 } else {
                     self.xp_orbs.insert(id, orb);
@@ -870,8 +952,13 @@ impl BlockWorld {
         removed.sort_unstable();
         removed.dedup();
         if !removed.is_empty() {
-            let payload = encode_remove(&removed);
-            self.broadcast(CB_REMOVE_ENTITIES, payload);
+            for (dimension, ids) in removed_by_dimension {
+                let payload=encode_remove(&ids);
+                let viewers:Vec<_>=self.broadcast_cursors.keys().copied()
+                    .filter(|key| self.player_dimension(*key)==dimension).collect();
+                for viewer in viewers { self.send_to(viewer,CB_REMOVE_ENTITIES,payload.clone()); }
+                for id in ids { self.entity_seen_by.remove(&id); }
+            }
             outcome.removed = removed;
         }
         outcome

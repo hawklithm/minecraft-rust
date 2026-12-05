@@ -3000,21 +3000,27 @@ impl WorldStorage {
             .collect()
     }
 
-    /// Read the saved entities. A missing file means an empty entity list.
-    pub fn load_experience_orbs(root: &Path) -> Vec<crate::xp_orb::PersistedExperienceOrb> {
-        let Ok(raw) = std::fs::read(root.join("experience_orbs.dat")) else {
-            return Vec::new();
+    /// Read the project-owned orb sidecar without discarding unreadable dimensions.
+    pub fn load_experience_orbs_checked(root: &Path) -> Result<Vec<crate::xp_orb::PersistedExperienceOrb>, String> {
+        let path=root.join("experience_orbs.dat");
+        let raw=match std::fs::read(&path) {
+            Ok(raw)=>raw,
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error)=>return Err(format!("read {}: {error}",path.display())),
         };
-        let mut decoder = flate2::read::GzDecoder::new(&raw[..]);
-        let mut buf = Vec::new();
-        if std::io::Read::read_to_end(&mut decoder, &mut buf).is_err() {
-            return Vec::new();
-        }
-        let Ok((_, root)) = nbt::from_bytes_utf16(&buf) else {
-            return Vec::new();
-        };
-        crate::xp_orb::experience_orbs_from_nbt(&root)
+        if raw.len()>16*1024*1024 { return Err("experience orb sidecar is too large".into()); }
+        let mut decoder=std::io::Read::take(flate2::read::GzDecoder::new(&raw[..]),64*1024*1024+1);
+        let mut buf=Vec::new();
+        std::io::Read::read_to_end(&mut decoder,&mut buf).map_err(|error| format!("decompress {}: {error}",path.display()))?;
+        if buf.len()>64*1024*1024 { return Err("experience orb NBT is too large".into()); }
+        let (_,root)=nbt::from_bytes_utf16(&buf).map_err(|error| format!("parse {}: {error:?}",path.display()))?;
+        crate::xp_orb::experience_orbs_from_nbt_checked(&root)
     }
+
+    pub fn load_experience_orbs(root: &Path) -> Vec<crate::xp_orb::PersistedExperienceOrb> {
+        Self::load_experience_orbs_checked(root).unwrap_or_default()
+    }
+
 }
 
 #[cfg(test)]
@@ -5059,6 +5065,27 @@ mod tests {
         assert!(WorldStorage::try_open_with_seed(&dir, 42).is_err());
         assert_eq!(std::fs::read(dir.join("level.dat")).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unknown_orb_dimension_fails_world_open_without_rewriting_sidecar() {
+        use std::io::Write;
+        let dir=temp_dir("orb_invalid_dimension");
+        let orb=crate::xp_orb::ExperienceOrb::new(4,(8.5,100.0,8.5),7);
+        let mut root=crate::xp_orb::experience_orbs_to_nbt(&[orb]);
+        let mut entry=match root.get_list("ExperienceOrbs").unwrap()[0].clone() {
+            Tag::Compound(tag)=>tag, _=>panic!("orb must be compound"),
+        };
+        entry.put_string("codex:dimension","example:moon");
+        root.put_list("ExperienceOrbs",vec![Tag::Compound(entry)]);
+        let bytes=crate::nbt::to_bytes_checked(&root,"").unwrap();
+        let mut encoder=flate2::write::GzEncoder::new(Vec::new(),flate2::Compression::default());
+        encoder.write_all(&bytes).unwrap(); let bytes=encoder.finish().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("experience_orbs.dat"); std::fs::write(&path,&bytes).unwrap();
+        let result=crate::block_interaction::BlockWorld::try_with_storage_context(42,&dir,std::sync::Arc::default());
+        assert!(result.is_err()); assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        let _=std::fs::remove_dir_all(dir);
     }
 
     #[test]

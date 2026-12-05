@@ -7515,6 +7515,10 @@ fn queue_entity_tracking(
             pairing_packets,
         });
     }
+    for orb in world.xp_orbs.values() {
+        tracked.push(TrackedAdd { id:orb.id, origin:orb.pos(), range:crate::xp_orb::tracking_range(),
+            add:orb.encode_add(), pairing_packets:vec![(CB_SET_ENTITY_DATA,orb.encode_data())] });
+    }
     // 掉落物（CB 1 + CB 101 item stack）。
     for item in world.dropped_items.values() {
         let add = crate::block_interaction::encode_item_entity_add_with_motion(
@@ -7540,7 +7544,9 @@ fn queue_entity_tracking(
         if pending.contains(&t.id) {
             continue;
         }
-        let dimension = world.dropped_items.get(&t.id).map_or(crate::storage::DimensionKey::Overworld, |item| item.dimension);
+        let dimension = world.dropped_items.get(&t.id).map(|item| item.dimension)
+            .or_else(|| world.xp_orbs.get(&t.id).map(|orb| orb.dimension))
+            .unwrap_or(crate::storage::DimensionKey::Overworld);
         let visible = world.entity_visible_in_dimension(player_key, dimension, t.origin, t.range);
         let seen = world.is_entity_seen_by(t.id, player_key);
         if visible && !seen {

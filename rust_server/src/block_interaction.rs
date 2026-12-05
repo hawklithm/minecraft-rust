@@ -3776,13 +3776,14 @@ end_crystals: std::collections::BTreeMap::new(),
     /// runners must use `tick_simulation_at`; mixing the two lets this method
     /// claim a world step without advancing the other phases.
     pub fn tick_world_at(&mut self, now: std::time::Instant) -> u32 {
-        self.tick_world_at_budget(now, None)
+        self.tick_world_at_budget(now, None, None)
     }
 
     fn tick_world_at_budget(
         &mut self,
         now: std::time::Instant,
         approved_budget: Option<u32>,
+        view: Option<&dyn DimensionItemAccess>,
     ) -> u32 {
         self.pump_generated_fluid_markers(now);
         const STEP: std::time::Duration = std::time::Duration::from_millis(50);
@@ -3883,7 +3884,7 @@ end_crystals: std::collections::BTreeMap::new(),
             self.tick_all_brewing_stands();
             // R04.2d1: `ServerLevel.tick` also ticks every experience orb
             // (motion, merge scan, pickup) on the same 20 Hz step.
-            self.tick_xp_orbs();
+            self.tick_xp_orbs_with_dimension_view(view);
             // 原生 `this.random` 每调用一次都会推进；这里用同一个世界种子做
             // 确定性推进，避免每次 tick 都取到同一个采样值。
             let mut seed = self.weather_seed;
@@ -3989,7 +3990,7 @@ end_crystals: std::collections::BTreeMap::new(),
             self.sim_phase_timings.preflight_us = self.sim_phase_timings.preflight_us
                 .saturating_add(phase_started.elapsed().as_micros() as u64);
             let phase_started = std::time::Instant::now();
-            let advanced = self.tick_world_at_budget(step_time, Some(1));
+            let advanced = self.tick_world_at_budget(step_time, Some(1), view);
             self.sim_phase_timings.world_us = self.sim_phase_timings.world_us
                 .saturating_add(phase_started.elapsed().as_micros() as u64);
             debug_assert_eq!(advanced, 1, "preflighted simulation step must advance world clock");
@@ -7226,7 +7227,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             .map(|vitals| (i64::from(vitals.xp_level.max(0)) * 7).min(100) as i32)
             .unwrap_or(0);
         if xp_reward > 0 {
-            self.award_experience_at(pos, xp_reward);
+            self.award_experience_in_dimension(self.player_dimension(key), pos, xp_reward);
         }
         let Some(inv) = self.inventories.get(&key) else {
             return Vec::new();
@@ -11070,7 +11071,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         // Experience orbs are saved in a temporary world sidecar until R22d
         // moves entities into their vanilla region storage. As for chunk
         // entities, runtime ids and packet sync baselines are assigned anew.
-        for saved in crate::storage::WorldStorage::load_experience_orbs(storage.root()) {
+        for saved in crate::storage::WorldStorage::load_experience_orbs_checked(storage.root())? {
             let id = world.take_entity_id();
             world.xp_orbs.insert(id, saved.into_runtime(id));
         }
