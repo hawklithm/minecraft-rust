@@ -514,6 +514,14 @@ impl WorldSet {
         &mut self.legacy_overworld
     }
 
+    pub(crate) fn loaded_dimension_chunk(&self, dimension: DimensionKey, x: i32, z: i32) -> Option<&WorldChunk> {
+        match dimension {
+            DimensionKey::Overworld => self.legacy_overworld.chunk(x, z),
+            DimensionKey::TheNether => self.nether_runtime.as_ref()?.chunks.get(&(x, z)),
+            DimensionKey::TheEnd => self.end_runtime.as_ref()?.chunks.get(&(x, z)),
+        }
+    }
+
     /// Refresh only loaded blocks near non-Overworld players, before the shared tick.
     pub(crate) fn refresh_player_portal_samples(&mut self) {
         let positions: Vec<_> = self.legacy_overworld.player_entity_ids.keys().filter_map(|key| {
