@@ -63,6 +63,15 @@ impl crate::block_interaction::DimensionItemAccess for DimensionItemView<'_> {
             DimensionKey::Overworld => None,
         }
     }
+    fn surface_height(&self, dimension: DimensionKey, x: i32, z: i32) -> Option<i32> {
+        let chunk = match dimension {
+            DimensionKey::TheNether => self.nether?.chunks.get(&(x >> 4, z >> 4)),
+            DimensionKey::TheEnd => self.end?.chunks.get(&(x >> 4, z >> 4)),
+            DimensionKey::Overworld => None,
+        }?;
+        Some(chunk.height_surface((x & 15) as usize, (z & 15) as usize))
+    }
+
 }
 
 struct DimensionFluidView<'a> {
@@ -1229,6 +1238,54 @@ mod tests {
         assert!(has_teleport(&nether_packets,102)); assert!(!has_teleport(&nether_packets,101));
         assert!(!has_teleport(&ow_packets,101)); assert!(!has_teleport(&ow_packets,102));
         drop(worlds); remove_test_dir_safely(&root);
+    }
+
+    #[test]
+    fn dimension_maps_sample_loaded_own_world_and_preserve_unloaded_pixels() {
+        use crate::storage::DimensionKey::{TheEnd,TheNether};
+        let root = test_dir("dimension_map_sampling");
+        let mut worlds = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0, 0).unwrap() else { panic!("fresh End") };
+        worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let NetherChunkRequest::Generate(job) = worlds.request_nether_chunk(0, 0).unwrap() else { panic!("fresh Nether") };
+        worlds.publish_nether_chunk_if_missing(job.generate()).unwrap();
+        let diamond = crate::worldgen::block_id("diamond_block").unwrap();
+        worlds.set_dimension_states_batch(TheEnd, &[((8, 255, 8), crate::block_states::state_of(diamond))]).unwrap();
+        let mut ids = Vec::new();
+        for (key, dimension, x) in [(1, TheEnd, 8.5), (2, TheNether, 8.5), (3, TheEnd, 1000.5)] {
+            worlds.legacy_overworld_mut().player_entity_ids.insert(key, key as u32);
+            worlds.set_player_pos(key, (x, 100.0, 8.5));
+            worlds.test_set_player_dimension(key, dimension);
+            worlds.join_vitals(key);
+            worlds.register_broadcast_listener(key);
+            let empty = crate::items::item_registry().id_of("map").unwrap() as u32;
+            worlds.join_inventory(key).set_slot(0, crate::inventory::Stack::of(empty, 1));
+            assert!(worlds.start_using_item(key, 0));
+            let map = worlds.inventories[&key].slot(0);
+            ids.push(crate::block_interaction::map_id_of(&map).unwrap());
+        }
+        let mut missing = worlds.map_registry.get(ids[2]).unwrap().clone();
+        missing.colors.fill(77);
+        worlds.map_registry.set(ids[2], missing.clone());
+        let now = std::time::Instant::now();
+        worlds.tick_simulation_at_with(now, |_, _| {});
+        worlds.tick_simulation_at_with(now + std::time::Duration::from_millis(50), |_, _| {});
+        let end = worlds.map_registry.get(ids[0]).unwrap();
+        let pixel = end.colors[72 + 72 * 128];
+        assert_eq!(pixel >> 2, crate::maps::MapColors::pinned().block_color_id("diamond_block"));
+        let nether = worlds.map_registry.get(ids[1]).unwrap();
+        assert!(nether.colors.iter().any(|color| *color != 0));
+        assert_eq!(worlds.map_registry.get(ids[2]), Some(&missing));
+        assert!(worlds.take_broadcast(1).iter().any(|(id, _)| *id == crate::game_packets_data::CB_MAP_ITEM_DATA));
+        assert!(worlds.take_broadcast(2).iter().any(|(id, _)| *id == crate::game_packets_data::CB_MAP_ITEM_DATA));
+        assert!(worlds.take_broadcast(3).iter().all(|(id, _)| *id != crate::game_packets_data::CB_MAP_ITEM_DATA));
+        worlds.save_world().unwrap();
+        drop(worlds);
+        let cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));
+        assert_eq!(cold.map_registry.get(ids[0]).unwrap().colors[72 + 72 * 128], pixel);
+        assert_eq!(cold.map_registry.get(ids[2]), Some(&missing));
+        drop(cold);
+        remove_test_dir_safely(&root);
     }
 
     #[test]

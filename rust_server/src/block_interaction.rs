@@ -1635,6 +1635,7 @@ pub(crate) trait PlayerFluidView {
 pub(crate) trait DimensionItemAccess {
     fn chunk_loaded(&self, dimension: crate::storage::DimensionKey, x: i32, z: i32) -> bool;
     fn state_at(&self, dimension: crate::storage::DimensionKey, pos: Pos) -> Option<u32>;
+    fn surface_height(&self, dimension: crate::storage::DimensionKey, x: i32, z: i32) -> Option<i32>;
 }
 
 impl PlayerFluidView for BlockWorld {
@@ -3880,7 +3881,7 @@ end_crystals: std::collections::BTreeMap::new(),
             self.tick_all_using_items();
             // `MapItem.update` runs on the player tick: each held map samples its
             // own pixels and the server pushes the changed rectangle.
-            self.tick_all_maps();
+            self.tick_maps_with_dimension_view(view);
             // `CrafterBlock.tick` dispenses on the redstone rising edge.
             self.tick_crafters();
             // E369: `ItemCooldowns#tick` runs on the player tick.
@@ -8442,7 +8443,10 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
 
     /// `MapItem.update` for every player holding a map. A changed pixel rectangle
     /// is pushed as CB 52 `map_item_data` to the holding player only.
-    pub(crate) fn tick_all_maps(&mut self) {
+    #[cfg(test)]
+    pub(crate) fn tick_all_maps(&mut self) { self.tick_maps_with_dimension_view(None); }
+
+    fn tick_maps_with_dimension_view(&mut self, view: Option<&dyn DimensionItemAccess>) {
         if self.player_entity_ids.is_empty() { return; }
         let keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
         for key in keys {
@@ -8462,9 +8466,17 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             // cloned out, so the registry is written back after sampling.
             let sample = crate::maps::MapSample {
                 dimension: &dimension_name,
-                surface_height: &|x, z| Some(self.surface_height((x, 0, z))),
-                block_at: &|x, y, z| self.block((x, y, z)).map(block_name_of),
-                min_y: self.min_y(),
+                surface_height: &|x, z| match dimension {
+                    crate::storage::DimensionKey::Overworld => self.chunks.get(&(x >> 4, z >> 4))
+                        .map(|chunk| chunk.height_surface((x & 15) as usize, (z & 15) as usize)),
+                    _ => view.and_then(|view| view.surface_height(dimension, x, z)),
+                },
+                block_at: &|x, y, z| match dimension {
+                    crate::storage::DimensionKey::Overworld => self.block((x, y, z)).map(block_name_of),
+                    _ => view.and_then(|view| view.state_at(dimension, (x, y, z)))
+                        .and_then(crate::block_states::block_of_state).map(block_name_of),
+                },
+                min_y: if dimension == crate::storage::DimensionKey::Overworld { self.min_y() } else { 0 },
                 has_ceiling: dimension == crate::storage::DimensionKey::TheNether,
             };
             let Some(patch) = crate::maps::update_map_data(

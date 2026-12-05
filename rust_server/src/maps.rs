@@ -410,6 +410,9 @@ pub fn update_map_data(
             if dither_black && (img_x + img_y) & 1 == 0 { continue; }
             let block_min_x = ((center_x / scale) + img_x - 64) * scale;
             let block_min_z = ((center_z / scale) + img_y - 64) * scale;
+            // Unavailable chunks cannot supply a map pixel. Never overwrite
+            // saved pixels with a fabricated colour from another dimension.
+            if (sample.surface_height)(block_min_x, block_min_z).is_none() { continue; }
             let (packed, height) = sample_pixel(
                 sample, colors, data.scale, block_min_x, block_min_z, img_x, img_y,
                 previous_height);
@@ -639,16 +642,16 @@ mod tests {
         assert_eq!(patch_colors.len(), patch.width as usize * patch.height as usize);
         assert!(patch_colors.iter().any(|color| *color != 0));
 
-        // A flat world with no surface height is sampled as bedrock NONE.
+        // An unavailable surface leaves existing pixels untouched.
         let flat = MapSample {
             dimension: "minecraft:overworld",
             surface_height: &|_x, _z| None,
             block_at: &block, min_y: -64, has_ceiling: false,
         };
         let mut blank = MapData::new("minecraft:overworld", 0, 0, 0);
-        let patch = update_map_data(&mut blank, colors, &flat, (0.5, 64.0, 0.5))
-            .expect("even a blank map reports the touched rectangle");
-        assert!(patch.width > 0);
+        blank.colors.fill(77);
+        assert!(update_map_data(&mut blank, colors, &flat, (0.5, 64.0, 0.5)).is_none());
+        assert!(blank.colors.iter().all(|color| *color == 77));
     }
 
     #[test]
