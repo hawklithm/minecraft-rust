@@ -4323,6 +4323,20 @@ async fn configuration_stage(
                         );
                         e153_trace("own_position_packet", format!("player={} teleport={} x={:.3} y={:.3} z={:.3} yaw={:.2} pitch={:.2} reason=respawn", player_key, pending.teleport_id, target.0, target.1, target.2, yaw, pitch));
                         let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &payload).await;
+                        if !missing_respawn_block {
+                            if let Some((crate::storage::DimensionKey::TheNether, pos, _, _, _)) = expected {
+                                let sound = {
+                                    let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                                    if worlds.nether_block(pos) == crate::worldgen::block_id("respawn_anchor") {
+                                        crate::sound_particle::sound_holder_wire_id("block.respawn_anchor.deplete").map(|id| {
+                                            crate::game_packets_extra::encode_sound(id,4,
+                                                (pos.0 as f64,pos.1 as f64,pos.2 as f64),1.0,1.0,worlds.next_sound_seed())
+                                        })
+                                    } else { None }
+                                };
+                                if let Some(sound) = sound { conn.write_packet_plain(CB_SOUND, &sound).await?; }
+                            }
+                        }
                         // 位置变了 → 区块视图必须重建（下一次 tick 重新发 25 块）。
                         sent_chunks.clear();
                         view_center = None;
@@ -18583,6 +18597,131 @@ mod shutdown_socket_tests {
         drop(worlds); shutdown_tx.send_replace(true); drop(peer);
         tokio::time::timeout(std::time::Duration::from_secs(15),server).await.unwrap().unwrap().unwrap();
         drop(state); let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reconnect_dead_end_player_respawns_at_saved_nether_anchor_over_loopback() {
+        use crate::storage::DimensionKey;
+        let root = std::env::temp_dir().join(format!("minecraft_anchor_socket_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = offline_pipeline_state(&root);
+        let snapshot = Arc::new(crate::registry_snapshot::RegistrySnapshot::embedded_26_3().unwrap());
+        Arc::get_mut(&mut state).unwrap().registry_snapshot = Ok(snapshot.clone());
+        let name = "AnchorSocket";
+        let uuid = crate::crypt::offline_player_uuid(name);
+        {
+            let mut worlds = state.world.lock().unwrap();
+            worlds.component_context = snapshot.context.clone();
+            let mut player = crate::storage::StoredPlayer::default();
+            player.dimension = DimensionKey::TheEnd; player.pos = Some((8.5,100.0,8.5));
+            player.rotation = Some((30.0,10.0)); player.vitals.health = 0.0;
+            player.respawn = Some((8,100,8,0.0,0.0,false));
+            player.respawn_dimension = Some(DimensionKey::TheNether);
+            worlds.storage.as_mut().unwrap().save_player_uuid(&uuid,&player).unwrap();
+            let job=worlds.request_dimension_chunk(DimensionKey::TheNether,0,0).unwrap().unwrap();
+            worlds.publish_dimension_chunk(DimensionKey::TheNether,0,0,job.generate()).unwrap();
+            let anchor=crate::worldgen::block_id("respawn_anchor").unwrap();
+            let charged=crate::state_props::state_id(anchor,&[("charges","2")]).unwrap();
+            let stone=crate::block_states::state_of(crate::worldgen::STONE);
+            let air=crate::block_states::state_of(crate::worldgen::AIR);
+            worlds.set_dimension_states_batch(DimensionKey::TheNether,&[((8,100,8),charged),((8,99,7),stone),((8,100,7),air),((8,101,7),air),((8,102,7),air)]).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state_for_server = state.clone();
+        let server = tokio::spawn(async move {
+            let (stream,_) = listener.accept().await.unwrap();
+            let conn = GameConnection::new_with_shutdown(stream,0,shutdown_rx.clone());
+            handle_connection_with_shutdown(conn,state_for_server,shutdown_rx).await
+        });
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let mut handshake=Vec::new(); p::write_varint(&mut handshake,PROTOCOL_VERSION as u32);
+        p::write_string(&mut handshake,"localhost"); handshake.extend_from_slice(&25565u16.to_be_bytes()); p::write_varint(&mut handshake,2);
+        peer.write_all(&client_frame(false,-1,0,&handshake)).await.unwrap();
+        let mut hello=Vec::new(); p::write_string(&mut hello,name); hello.extend_from_slice(&uuid);
+        peer.write_all(&client_frame(false,-1,0,&hello)).await.unwrap();
+        let (id,payload)=read_client_frame(&mut peer,false,-1).await; assert_eq!(id,3);
+        let mut off=0; let threshold=p::read_varint(&payload,&mut off) as i32;
+        assert_eq!(read_client_frame(&mut peer,true,threshold).await.0,2);
+        peer.write_all(&client_frame(true,threshold,3,&[])).await.unwrap();
+        loop { let (id,_)=tokio::time::timeout(std::time::Duration::from_secs(60),read_client_frame(&mut peer,true,threshold)).await.unwrap(); if id==3 { break; } }
+        peer.write_all(&client_frame(true,threshold,3,&[])).await.unwrap();
+        let mut saw_login=false; let mut chunks=std::collections::BTreeSet::new();
+        loop {
+            let (id,payload)=tokio::time::timeout(std::time::Duration::from_secs(120),read_client_frame(&mut peer,true,threshold)).await.unwrap();
+            if id==CB_LOGIN {
+                let mut off=5; assert_eq!(p::read_varint(&payload,&mut off),3);
+                for _ in 0..3 { p::read_string(&payload,&mut off); }
+                for _ in 0..3 { p::read_varint(&payload,&mut off); }
+                off+=3; assert_eq!(p::read_varint(&payload,&mut off),2);
+                assert_eq!(p::read_string(&payload,&mut off),"minecraft:the_end"); saw_login=true;
+            } else if id==crate::game_packets_data::CB_LEVEL_CHUNK_WITH_LIGHT {
+                chunks.insert((i32::from_be_bytes(payload[0..4].try_into().unwrap()),i32::from_be_bytes(payload[4..8].try_into().unwrap())));
+            } else if id==crate::game_packets_data::CB_CHUNK_BATCH_FINISHED && chunks.len()==25 { break; }
+        }
+        assert!(saw_login); assert_eq!(chunks,crate::chunk_streaming::view_for((0,0),crate::chunk_streaming::VIEW_RADIUS));
+        let worlds = state.world.lock().unwrap();
+        let key = *worlds.player_entity_ids.keys().next().unwrap();
+        assert_eq!(worlds.player_dimension(key),DimensionKey::TheEnd);
+        assert_eq!(worlds.players[&key],(8.5,100.0,8.5));
+        assert!(worlds.chunks.is_empty(),"reconnect must not generate an Overworld chunk");
+        drop(worlds);
+        loop {
+            let (id,payload)=tokio::time::timeout(std::time::Duration::from_secs(60),read_client_frame(&mut peer,true,threshold)).await.unwrap();
+            if id==CB_KEEP_ALIVE { peer.write_all(&client_frame(true,threshold,SB_KEEP_ALIVE,&payload)).await.unwrap(); }
+            if id==CB_PLAYER_POSITION { break; }
+        }
+        assert!(state.world.lock().unwrap().player_vitals(key).unwrap().is_dead(), "dead state survives login until respawn request");
+        peer.write_all(&client_frame(true,threshold,SB_CLIENT_COMMAND,&[0])).await.unwrap();
+        let mut respawn_seen=false;
+        loop {
+            let (id,payload)=tokio::time::timeout(std::time::Duration::from_secs(60),read_client_frame(&mut peer,true,threshold)).await.unwrap();
+            if id==CB_KEEP_ALIVE { peer.write_all(&client_frame(true,threshold,SB_KEEP_ALIVE,&payload)).await.unwrap(); }
+            if id==CB_RESPAWN {
+                let mut off=0; assert_eq!(p::read_varint(&payload,&mut off),3);
+                assert_eq!(p::read_string(&payload,&mut off),"minecraft:the_nether"); respawn_seen=true;
+            } else if respawn_seen && id==CB_PLAYER_POSITION { break; }
+        }
+        let worlds=state.world.lock().unwrap();
+        assert_eq!(worlds.player_dimension(key),DimensionKey::TheNether);
+        assert_eq!(worlds.players[&key],(8.5,100.0,7.5));
+        assert!(!worlds.player_vitals(key).unwrap().is_dead());
+        let anchor=crate::worldgen::block_id("respawn_anchor").unwrap();
+        let remaining=crate::state_props::state_id(anchor,&[("charges","1")]).unwrap();
+        assert_eq!(worlds.nether_state((8,100,8)),Some(remaining));
+        drop(worlds);
+        let mut target_chunks=std::collections::BTreeSet::new();
+        let mut deplete_sound=false;
+        loop {
+            let (id,payload)=tokio::time::timeout(std::time::Duration::from_secs(180),read_client_frame(&mut peer,true,threshold)).await.unwrap();
+            if id==CB_KEEP_ALIVE { peer.write_all(&client_frame(true,threshold,SB_KEEP_ALIVE,&payload)).await.unwrap(); }
+            if id==CB_SOUND {
+                let mut at=0;
+                let sound=p::read_varint(&payload,&mut at);
+                if sound==crate::sound_particle::sound_holder_wire_id("block.respawn_anchor.deplete").unwrap() {
+                    assert_eq!(p::read_varint(&payload,&mut at),4);
+                    for expected in [64i32,800,64] {
+                        assert_eq!(i32::from_be_bytes(payload[at..at+4].try_into().unwrap()),expected); at+=4;
+                    }
+                    deplete_sound=true;
+                }
+            }
+            if id==crate::game_packets_data::CB_LEVEL_CHUNK_WITH_LIGHT {
+                target_chunks.insert((i32::from_be_bytes(payload[0..4].try_into().unwrap()),i32::from_be_bytes(payload[4..8].try_into().unwrap())));
+            }
+            if id==crate::game_packets_data::CB_CHUNK_BATCH_FINISHED && target_chunks.len()==25 { break; }
+        }
+        assert!(deplete_sound,"respawning client receives anchor depletion sound");
+        assert_eq!(target_chunks,crate::chunk_streaming::view_for((0,0),crate::chunk_streaming::VIEW_RADIUS));
+        shutdown_tx.send_replace(true); drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(30),server).await.unwrap().unwrap().unwrap();
+        state.save_worlds().unwrap(); drop(state);
+        let mut cold=crate::world_set::WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        assert!(matches!(cold.request_nether_chunk(0,0).unwrap(),crate::world_set::NetherChunkRequest::Ready));
+        assert_eq!(cold.nether_state((8,100,8)),Some(remaining));
+        drop(cold); let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
