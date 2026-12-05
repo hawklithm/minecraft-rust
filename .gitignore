@@ -4,6 +4,8 @@ rust_client/target/
 
 # Session data (do NOT commit — workbuddy memory layer)
 .workbuddy/
+/.dumate/
+
 
 # Root target artifact (62MB fat-jar; SHA-1 recorded in work/FINDINGS_LEDGER.md E1)
 /server.jar
@@ -243,6 +245,8 @@ work/**/rust_client_tests
 !/work/alignment/
 !/work/alignment/development96_20261130/
 !/work/alignment/development96_20261130/**
+# Local handoff and task notes are retained outside source-only commits.
+/work/alignment/development96_20261130/*.md
 /work/alignment/development96_20261130/**/*.jar
 /work/alignment/development96_20261130/**/*.exe
 /work/alignment/development96_20261130/**/*.dll
