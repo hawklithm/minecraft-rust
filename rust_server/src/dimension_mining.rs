@@ -46,7 +46,8 @@ impl DimensionMining {
                 let Some(block)=crate::block_states::block_of_state(value) else { return };
                 if block==crate::worldgen::AIR || crate::worldgen::is_fluid(block) { return; }
                 let Some(name)=crate::block_interaction::block_registry().name_of(block as usize) else { return };
-                if !crate::connection::supported_dimension_cube(name) && !name.ends_with("_slab") { return; }
+                if !crate::connection::supported_dimension_cube(name) && !name.ends_with("_slab")
+                    && !matches!(name,"nether_quartz_ore" | "nether_gold_ore" | "ancient_debris") { return; }
                 let Some(speed)=progress(world,interaction,value) else { return };
                 if speed.is_nan() { return; }
                 let dig=Dig { dimension,pos:packet.pos,state:value,start:interaction.game_ticks,delayed:false,last:-1 };
@@ -131,6 +132,14 @@ fn destroy(world:&mut WorldSet,key:u64,interaction:&mut PlayerInteraction,dig:Di
             (dig.pos.0 as f64+0.5,dig.pos.1 as f64+0.5,dig.pos.2 as f64+0.5),stack);
         item.dimension=dig.dimension; world.dropped_items.insert(id,item); world.pending_item_spawns.push(id);
     }
+    if drops_enabled && harvest && !silk {
+        let (min,span)=match def.name { "nether_quartz_ore"=>(2,4), "nether_gold_ore"=>(0,2), _=>(0,0) };
+        if span>0 {
+            let amount=min+(world.next_item_random()*span as f64) as i32;
+            if amount>0 { world.award_experience_in_dimension(dig.dimension,
+                (dig.pos.0 as f64+0.5,dig.pos.1 as f64+0.5,dig.pos.2 as f64+0.5),amount); }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +147,72 @@ mod tests {
     use super::*;
     use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
     use crate::world_set::{EndChunkRequest,NetherChunkRequest};
+
+    #[test]
+    fn nether_ore_mining_respects_harvest_silk_touch_and_experience_rule() {
+        let root=std::env::temp_dir().join(format!("dimension_ore_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        let NetherChunkRequest::Generate(job)=world.request_nether_chunk(0,0).unwrap() else { panic!("fresh Nether"); };
+        world.publish_nether_chunk_if_missing(job.generate()).unwrap();
+        let pos=(8,100,8); let ore=crate::worldgen::block_id("nether_quartz_ore").unwrap();
+        for (key,dimension) in [(1,TheNether),(2,TheEnd)] {
+            world.set_player_pos(key,(8.5,100.0,6.5)); world.test_set_player_dimension(key,dimension);
+            world.join_vitals(key); world.join_inventory(key); world.register_broadcast_listener(key);
+            world.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        let pick=crate::items::item_registry().id_of("iron_pickaxe").unwrap() as u32;
+        let mut levels=std::collections::BTreeMap::new(); levels.insert(crate::enchantments::SILK_TOUCH_ID as u32,1);
+        let mut patch=component_core::Patch::default();
+        patch.set(component_core::component_ids::ENCHANTMENTS,component_core::Value::Enchantments(levels));
+        let silk_pick=crate::inventory::Stack::with_patch(pick,1,patch);
+        let break_ore=|world:&mut WorldSet,held:crate::inventory::Stack,ore:u32| {
+            world.set_nether_block(pos,ore).unwrap(); world.inventories.get_mut(&1).unwrap().set_slot(0,held);
+            let mut interaction=PlayerInteraction::new(); interaction.player_key=Some(1); let mut mining=DimensionMining::default();
+            let packet=|action|PlayerAction { action,pos,direction:1,sequence:1 };
+            mining.action(world,1,&mut interaction,&packet(Action::StartDestroyBlock));
+            mining.action(world,1,&mut interaction,&packet(Action::StopDestroyBlock));
+            for _ in 0..1000 { interaction.game_ticks+=1; mining.tick(world,1,&mut interaction); if mining.dig.is_none() { break; } }
+            assert_eq!(world.nether_block(pos),Some(crate::worldgen::AIR));
+        };
+        break_ore(&mut world,crate::inventory::Stack::EMPTY,ore);
+        assert!(world.dropped_items.is_empty()); assert!(world.xp_orbs.is_empty());
+        break_ore(&mut world,crate::inventory::Stack::of(pick,1),ore);
+        assert!(world.dropped_items.values().any(|item|item.dimension==TheNether && item.stack.item
+            .and_then(|id|crate::items::item_registry().name_of(id as usize))==Some("quartz")));
+        let xp:i32=world.xp_orbs.values().map(|orb|orb.value*orb.count).sum();
+        assert!((2..=5).contains(&xp));
+        assert!(world.xp_orbs.values().all(|orb|orb.dimension==TheNether));
+        assert!(world.take_broadcast(2).iter().all(|(id,_)|*id!=crate::game_packets_data::CB_ADD_ENTITY));
+        let before=xp;
+        break_ore(&mut world,silk_pick,ore);
+        assert!(world.dropped_items.values().any(|item|item.dimension==TheNether && item.stack.item
+            .and_then(|id|crate::items::item_registry().name_of(id as usize))==Some("nether_quartz_ore")));
+        assert_eq!(world.xp_orbs.values().map(|orb|orb.value*orb.count).sum::<i32>(),before);
+        let gold=crate::worldgen::block_id("nether_gold_ore").unwrap();
+        break_ore(&mut world,crate::inventory::Stack::of(pick,1),gold);
+        assert!(world.dropped_items.values().any(|item|item.dimension==TheNether && (2..=6).contains(&item.stack.count)
+            && item.stack.item.and_then(|id|crate::items::item_registry().name_of(id as usize))==Some("gold_nugget")));
+        let after_gold=world.xp_orbs.values().map(|orb|orb.value*orb.count).sum::<i32>();
+        assert!((0..=1).contains(&(after_gold-before)));
+        let debris=crate::worldgen::block_id("ancient_debris").unwrap();
+        let diamond=crate::items::item_registry().id_of("diamond_pickaxe").unwrap() as u32;
+        break_ore(&mut world,crate::inventory::Stack::of(diamond,1),debris);
+        assert!(world.dropped_items.values().any(|item|item.dimension==TheNether && item.stack.item
+            .and_then(|id|crate::items::item_registry().name_of(id as usize))==Some("ancient_debris")));
+        assert_eq!(world.xp_orbs.values().map(|orb|orb.value*orb.count).sum::<i32>(),after_gold);
+        world.apply_game_rule("block_drops",Some("false")).unwrap();
+        let before_items=world.dropped_items.len();
+        break_ore(&mut world,crate::inventory::Stack::of(pick,1),ore);
+        assert_eq!(world.dropped_items.len(),before_items);
+        assert_eq!(world.xp_orbs.values().map(|orb|orb.value*orb.count).sum::<i32>(),after_gold);
+        world.save_world().unwrap(); drop(world);
+        let mut cold=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        assert!(matches!(cold.request_nether_chunk(0,0).unwrap(),NetherChunkRequest::Ready));
+        assert_eq!(cold.xp_orbs.values().map(|orb|orb.value*orb.count).sum::<i32>(),after_gold);
+        assert!(cold.xp_orbs.values().all(|orb|orb.dimension==TheNether));
+        drop(cold); let _=std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn survival_mining_uses_dimension_terrain_tool_and_drops_and_survives_reload() {
