@@ -860,17 +860,17 @@ impl ServerState {
             }
             if forced && target.is_none() && !(dimension == DimensionKey::TheNether && worlds.nether_block(pos) == crate::worldgen::block_id("respawn_anchor")) {
                 let above = pos.1.checked_add(1).map(|y| (pos.0, y, pos.2));
-                let block_at = |p| match dimension {
-                    DimensionKey::Overworld => worlds.block(p),
-                    DimensionKey::TheNether => worlds.nether_block(p),
-                    DimensionKey::TheEnd => worlds.end_block(p),
+                let state_at = |p| match dimension {
+                    DimensionKey::Overworld => worlds.block(p).map(|_| worlds.state_at(p)),
+                    DimensionKey::TheNether => worlds.nether_state(p),
+                    DimensionKey::TheEnd => worlds.end_state(p),
                 };
-                // shortcut: air is a verified subset of native non-solid/non-liquid blocks; use per-state solidity when available.
-                let blocks = [block_at(pos), above.and_then(block_at)];
-                if blocks == [Some(crate::worldgen::AIR); 2] {
+                let first = state_at(pos).ok_or("forced respawn block is not loaded")?;
+                let second = above.and_then(state_at).ok_or("forced respawn block above is not loaded")?;
+                let allowed = |state| crate::respawn_predicates::allows(state)
+                    .ok_or_else(|| format!("unknown forced respawn state {state}"));
+                if allowed(first)? && allowed(second)? {
                     target = Some(((pos.0 as f64 + 0.5, pos.1 as f64 + 0.1, pos.2 as f64 + 0.5), (yaw, pitch)));
-                } else if !blocks.iter().flatten().any(|id| *id == crate::worldgen::WATER || *id == crate::worldgen::LAVA || crate::block_interaction::BlockWorld::is_spawn_support_block(*id)) {
-                    return Err("forced respawn block solidity is unsupported".into());
                 }
             }
         }
@@ -1412,7 +1412,7 @@ mod tests {
     }
 
     #[test]
-    fn forced_respawn_in_nether_and_end_uses_configured_air_and_rejects_obstruction() {
+    fn forced_respawn_in_nether_and_end_accepts_native_non_solid_and_rejects_obstruction() {
         use crate::storage::DimensionKey::{Overworld, TheEnd, TheNether};
         let root=worldset_test_dir("forced_respawn");
         let state=player_session_test_state(&root);
@@ -1432,7 +1432,8 @@ mod tests {
                 let mut worlds=state.world.lock().unwrap();
                 let job=worlds.request_dimension_chunk(dimension,0,0).unwrap().unwrap();
                 worlds.publish_dimension_chunk(dimension,0,0,job.generate()).unwrap();
-                worlds.set_dimension_states_batch(dimension,&[(pos,air),((8,101,8),air)]).unwrap();
+                let grass=crate::block_states::state_of_name("short_grass").unwrap();
+                worlds.set_dimension_states_batch(dimension,&[(pos,grass),((8,101,8),air)]).unwrap();
                 worlds.set_dimension_respawn_point(key,dimension,pos,35.0,12.0,true);
                 worlds.join_vitals(key).health=0.0;
             }
