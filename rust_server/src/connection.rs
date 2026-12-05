@@ -3753,7 +3753,9 @@ async fn configuration_stage(
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         if dimension_block_correction(&world, player_key, hit.pos).is_some()
                             && admit_use_item_on(&world, &mut interaction, hit, movement_session.has_client_loaded()) {
-                            try_dimension_block_placement(&mut world, player_key, hit);
+                            if !try_nether_respawn_anchor_use(&mut world, player_key, hit) {
+                                try_dimension_block_placement(&mut world, player_key, hit);
+                            }
                         }
                         dimension_block_correction(&world, player_key, hit.pos).map(|clicked| {
                             let mut corrections = vec![(hit.pos, clicked)];
@@ -8862,10 +8864,63 @@ fn supported_dimension_cube(name: &str) -> bool {
     matches!(name, "stone" | "cobblestone" | "cobbled_deepslate" | "dirt" | "coarse_dirt" |
         "netherrack" | "end_stone" | "obsidian" | "crying_obsidian" | "bedrock" | "bricks" |
         "stone_bricks" | "nether_bricks" | "red_nether_bricks" | "end_stone_bricks" |
-        "glass" | "tinted_glass" | "moss_block" | "mud_bricks" | "packed_mud")
+        "glass" | "tinted_glass" | "moss_block" | "mud_bricks" | "packed_mud" | "respawn_anchor")
         || name.ends_with("_planks") || name.ends_with("_concrete") || name.ends_with("_wool")
         || (name.ends_with("_terracotta") && !name.ends_with("_glazed_terracotta")) || name.ends_with("_stained_glass")
         || crate::block_interaction::rotated_pillar_placement(name)
+}
+
+/// Handle the anchor before ordinary block placement, including the native
+/// main-hand pass-through when the offhand holds charge fuel.
+fn try_nether_respawn_anchor_use(
+    worlds: &mut crate::world_set::WorldSet, key: u64, hit: crate::block_interaction::BlockHit,
+) -> bool {
+    use crate::storage::DimensionKey;
+    if worlds.player_dimension(key) != DimensionKey::TheNether { return false; }
+    let Some(anchor) = crate::worldgen::block_id("respawn_anchor") else { return false; };
+    if worlds.nether_block(hit.pos) != Some(anchor) { return false; }
+    if worlds.player_vitals(key).is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return true; }
+    let Some(state) = worlds.nether_state(hit.pos) else { return true; };
+    let Some(charges) = crate::state_props::state_value(state, "charges").and_then(|s| s.parse::<u8>().ok()).filter(|n| *n <= 4) else { return true; };
+    let Some(inventory) = worlds.inventories.get(&key) else { return true; };
+    let slot = match hit.hand { 0 => inventory.selected(), 1 => crate::inventory::SLOT_OFFHAND, _ => return true };
+    let stack = inventory.slot(slot);
+    let is_fuel = |item: &crate::inventory::Stack| item.count > 0 && item.item
+        .and_then(|id| crate::items::item_registry().name_of(id as usize)) == Some("glowstone");
+    if charges < 4 && is_fuel(&stack) {
+        let next = (charges + 1).to_string();
+        let Some(new_state) = crate::state_props::state_id(anchor, &[("charges", &next)]) else { return true; };
+        let lights = snapshot_dimension_light(worlds, DimensionKey::TheNether, [(hit.pos.0 >> 4, hit.pos.2 >> 4)]);
+        let result = worlds.set_nether_state(hit.pos, new_state);
+        if let Err(error) = result { eprintln!("respawn anchor charge failed: {error}"); }
+        if worlds.nether_state(hit.pos) != Some(new_state) { return true; }
+        if worlds.player_vitals(key).is_none_or(|v| v.game_mode != crate::vitals::GameMode::Creative) {
+            if let Some(inv) = worlds.inventories.get_mut(&key) {
+                inv.set_slot(slot, stack.with_count(stack.count - 1)); inv.bump_state();
+            }
+            queue_player_hands_equipment_update(worlds.legacy_overworld_mut(), key);
+        }
+        worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
+            crate::block_interaction::encode_block_update_state(hit.pos,new_state),hit.pos,DimensionKey::TheNether);
+        broadcast_dimension_light_changes(worlds, DimensionKey::TheNether, lights);
+        play_dimension_anchor_sound(worlds, hit.pos, "block.respawn_anchor.charge");
+        return true;
+    }
+    if hit.hand == 0 && charges < 4 && is_fuel(&inventory.slot(crate::inventory::SLOT_OFFHAND)) { return true; }
+    if charges > 0 {
+        worlds.legacy_overworld_mut().set_dimension_respawn_point(key,DimensionKey::TheNether,hit.pos,0.0,0.0,false);
+        play_dimension_anchor_sound(worlds, hit.pos, "block.respawn_anchor.set_spawn");
+    }
+    true
+}
+
+fn play_dimension_anchor_sound(worlds: &mut crate::world_set::WorldSet, pos: crate::block_interaction::Pos, name: &str) {
+    if let Some(id) = crate::sound_particle::sound_holder_wire_id(name) {
+        let origin=(pos.0 as f64+0.5,pos.1 as f64+0.5,pos.2 as f64+0.5);
+        let seed=worlds.next_sound_seed();
+        let payload=crate::game_packets_extra::encode_sound(id,4,origin,1.0,1.0,seed);
+        worlds.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_SOUND,payload,origin,16.0,None,crate::storage::DimensionKey::TheNether);
+    }
 }
 
 fn try_dimension_block_placement(
@@ -9140,6 +9195,41 @@ fn queue_player_hands_equipment_update(
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn nether_anchor_charges_from_the_correct_hand_and_sets_persistent_spawn() {
+        use crate::storage::DimensionKey::TheNether;
+        use crate::world_set::{WorldSet,NetherChunkRequest};
+        let root=std::env::temp_dir().join(format!("minecraft_anchor_use_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut worlds=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        let NetherChunkRequest::Generate(job)=worlds.request_nether_chunk(0,0).unwrap() else { panic!("fresh Nether"); };
+        worlds.publish_nether_chunk_if_missing(job.generate()).unwrap();
+        let key=1; let uuid=[0xB5;16];
+        let prepared=worlds.prepare_player_session_state(uuid,"AnchorUse").unwrap();
+        worlds.commit_player_session_state(key,1,"AnchorUse",uuid,prepared).unwrap();
+        worlds.set_player_pos(key,(8.5,100.0,6.5)); worlds.test_set_player_dimension(key,TheNether);
+        let pos=(8,100,8); let anchor=crate::worldgen::block_id("respawn_anchor").unwrap();
+        worlds.set_nether_block(pos,anchor).unwrap();
+        let glowstone=crate::items::item_registry().id_of("glowstone").unwrap() as u32;
+        worlds.inventories.get_mut(&key).unwrap().set_slot(crate::inventory::SLOT_OFFHAND,crate::inventory::Stack::of(glowstone,2));
+        let hit=crate::block_interaction::BlockHit { hand:0,pos,direction:2,click:(0.5,0.5,0.0),inside:false,world_border_hit:false,sequence:1 };
+        assert!(try_nether_respawn_anchor_use(&mut worlds,key,hit));
+        assert_eq!(worlds.nether_state(pos),crate::state_props::state_id(anchor,&[("charges","0")]));
+        assert!(try_nether_respawn_anchor_use(&mut worlds,key,crate::block_interaction::BlockHit { hand:1,..hit }));
+        assert_eq!(worlds.nether_state(pos),crate::state_props::state_id(anchor,&[("charges","1")]));
+        assert_eq!(worlds.inventories[&key].slot(crate::inventory::SLOT_OFFHAND).count,1);
+        worlds.inventories.get_mut(&key).unwrap().set_slot(crate::inventory::SLOT_OFFHAND,crate::inventory::Stack::EMPTY);
+        assert!(try_nether_respawn_anchor_use(&mut worlds,key,hit));
+        assert_eq!(worlds.respawn_dimension(key),TheNether);
+        assert_eq!(worlds.bed_respawn.get(&key),Some(&(pos,0.0,0.0)));
+        worlds.save_player_state(key).unwrap(); worlds.save_nether_runtime().unwrap(); drop(worlds);
+        let mut storage=crate::storage::WorldStorage::open(&root);
+        let restored=storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
+        assert_eq!(restored.respawn_dimension,Some(TheNether));
+        assert_eq!(restored.respawn,Some((8,100,8,0.0,0.0,false)));
+        drop(storage); let _=std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn dimension_slab_placement_merges_and_preserves_water_state() {

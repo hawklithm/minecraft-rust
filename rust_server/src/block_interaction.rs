@@ -8478,6 +8478,11 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
 
     /// vanilla `die()` -> death screen -> `respawn` (CB 75).
     /// Restores health / food, clears damage timers, keeps xp.
+    pub(crate) fn set_dimension_respawn_point(&mut self, key: u64, dimension: crate::storage::DimensionKey, pos: Pos, yaw: f32, pitch: f32, forced: bool) {
+        self.bed_respawn.insert(key, (pos, yaw, pitch));
+        self.player_respawn_metadata.insert(key, (dimension, forced));
+    }
+
     pub(crate) fn respawn_dimension(&self, key: u64) -> crate::storage::DimensionKey {
         self.player_respawn_metadata.get(&key).map_or(crate::storage::DimensionKey::Overworld, |(dimension, _)| *dimension)
     }
