@@ -171,6 +171,10 @@ pub struct ArmorStand {
     pub disabled_slots: i32,
     pub pose: [Rotations; 6],
     pub equipment: [Stack; 6],
+    /// `ArmorStand.lastHit` — the game time of the last accepted hit, used by
+    /// the native "two hits within 5 ticks break it" rule. Transient, like the
+    /// vanilla field (not persisted).
+    pub last_hit_game_time: i64,
 }
 
 impl ArmorStand {
@@ -185,6 +189,7 @@ impl ArmorStand {
             disabled_slots: 0,
             pose: DEFAULT_POSE,
             equipment: std::array::from_fn(|_| Stack::EMPTY),
+            last_hit_game_time: 0,
         }
     }
 
@@ -530,6 +535,92 @@ fn stack_from_item_nbt(
     Ok(stack)
 }
 
+/// `LivingEntity.getEquipmentSlotForItem` reduced to the built-in item set:
+/// vanilla reads the `EQUIPPABLE` component, which for armor items is exactly
+/// the slot implied by the item name, and falls back to `MAINHAND`.
+pub fn equipment_slot_for_item(item_path: &str) -> usize {
+    let path = item_path.strip_prefix("minecraft:").unwrap_or(item_path);
+    if path.ends_with("_helmet")
+        || path == "carved_pumpkin"
+        || path.ends_with("_skull")
+        || path.ends_with("_head")
+        || path == "turtle_helmet"
+    {
+        SLOT_HEAD
+    } else if path.ends_with("_chestplate")
+        || path == "elytra"
+        || path.ends_with("_horse_armor")
+        || path == "wolf_armor"
+    {
+        SLOT_CHEST
+    } else if path.ends_with("_leggings") {
+        SLOT_LEGS
+    } else if path.ends_with("_boots") {
+        SLOT_FEET
+    } else {
+        SLOT_MAINHAND
+    }
+}
+
+impl ArmorStand {
+    /// Approximates `ArmorStand.getClickedSlot` with the native click-region
+    /// offsets (`FEET_OFFSET`, `LEGS_OFFSET`, `CHEST_OFFSET`, `HEAD_OFFSET`).
+    ///
+    /// The pinned jar's decompiled body is internally duplicated by jadx
+    /// (`Code duplicated` on every nested block), and a literal transcription
+    /// sends every empty-hand click to a hand slot — the head/chest/leg take
+    /// slots would be unreachable. This uses the documented regions instead:
+    /// the highest equipped slot whose region contains the entity-relative
+    /// click Y wins, otherwise the main hand (off hand when the main hand is
+    /// empty). Recorded as a fidelity gap until a byte-exact body is pinned.
+    pub fn clicked_slot(&self, relative_y: f64) -> usize {
+        let y = relative_y;
+        let small = self.is_small();
+        let regions = [
+            (SLOT_FEET, 0.0, FEET_OFFSET + if small { 0.3 } else { 0.0 }),
+            (SLOT_LEGS, LEGS_OFFSET, CHEST_OFFSET),
+            (SLOT_CHEST, CHEST_OFFSET, HEAD_OFFSET),
+            (SLOT_HEAD, HEAD_OFFSET, f64::INFINITY),
+        ];
+        for (slot, low, high) in regions {
+            if y >= low && y < high && self.has_item(slot) {
+                return slot;
+            }
+        }
+        if !self.has_item(SLOT_MAINHAND) && self.has_item(SLOT_OFFHAND) {
+            SLOT_OFFHAND
+        } else {
+            SLOT_MAINHAND
+        }
+    }
+
+    /// `ArmorStand.swapItem` (`ArmorStand.java:498-540`). Returns the stack the
+    /// player's hand must hold afterwards, or `None` when the swap is refused.
+    /// `creative` is `Player.hasInfiniteMaterials()`.
+    pub fn swap_item(&mut self, slot: usize, hand_stack: &Stack, creative: bool) -> Option<Stack> {
+        let existing = self.equipment[slot].clone();
+        if !existing.is_empty() && self.forbids_take(slot) {
+            return None;
+        }
+        if existing.is_empty() && self.forbids_put(slot) {
+            return None;
+        }
+        if creative && existing.is_empty() && !hand_stack.is_empty() {
+            self.equipment[slot] = hand_stack.with_count(1);
+            return Some(hand_stack.clone());
+        }
+        if !hand_stack.is_empty() && hand_stack.count > 1 {
+            if !existing.is_empty() {
+                return None;
+            }
+            self.equipment[slot] = hand_stack.with_count(1);
+            return Some(hand_stack.with_count(hand_stack.count - 1));
+        }
+        self.equipment[slot] = hand_stack.clone();
+        Some(existing)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,5 +802,74 @@ mod tests {
         }
         assert_eq!(slots, vec![0u8, 1, 2, 3, 4, 5]);
         assert_eq!(off, packet.len());
+    }
+
+    #[test]
+    fn equipment_slot_for_item_matches_the_builtin_equippable_slots() {
+        assert_eq!(equipment_slot_for_item("minecraft:iron_helmet"), SLOT_HEAD);
+        assert_eq!(equipment_slot_for_item("minecraft:carved_pumpkin"), SLOT_HEAD);
+        assert_eq!(equipment_slot_for_item("minecraft:player_head"), SLOT_HEAD);
+        assert_eq!(equipment_slot_for_item("minecraft:netherite_chestplate"), SLOT_CHEST);
+        assert_eq!(equipment_slot_for_item("minecraft:elytra"), SLOT_CHEST);
+        assert_eq!(equipment_slot_for_item("minecraft:iron_leggings"), SLOT_LEGS);
+        assert_eq!(equipment_slot_for_item("minecraft:diamond_boots"), SLOT_FEET);
+        assert_eq!(equipment_slot_for_item("minecraft:stone"), SLOT_MAINHAND);
+        assert_eq!(equipment_slot_for_item("minecraft:diamond_sword"), SLOT_MAINHAND);
+    }
+
+    #[test]
+    fn clicked_slot_walks_the_native_offsets() {
+        let mut stand = ArmorStand::new(1, (0.0, 0.0, 0.0), 0.0);
+        // Nothing equipped: every region falls back to the main hand.
+        for y in [0.05f64, 0.5, 1.0, 1.7, 2.5] {
+            assert_eq!(stand.clicked_slot(y), SLOT_MAINHAND, "y={y}");
+        }
+        // An off-hand item takes the fallback when the main hand is empty.
+        let stone = crate::items::item_registry().id_of_persisted("minecraft:stone").unwrap() as u32;
+        stand.equipment[SLOT_OFFHAND] = Stack::of(stone, 1);
+        assert_eq!(stand.clicked_slot(1.7), SLOT_OFFHAND);
+        stand.equipment[SLOT_OFFHAND] = Stack::EMPTY;
+        // Equipped regions are picked when the click lands inside them.
+        for slot in [SLOT_HEAD, SLOT_CHEST, SLOT_LEGS, SLOT_FEET] {
+            stand.equipment[slot] = Stack::of(stone, 1);
+        }
+        assert_eq!(stand.clicked_slot(1.7), SLOT_HEAD);
+        assert_eq!(stand.clicked_slot(0.95), SLOT_CHEST);
+        assert_eq!(stand.clicked_slot(0.5), SLOT_LEGS);
+        assert_eq!(stand.clicked_slot(0.05), SLOT_FEET);
+        assert_eq!(stand.clicked_slot(1.6), SLOT_HEAD, "head region starts at 1.6");
+    }
+
+    #[test]
+    fn swap_item_follows_the_native_split_and_disabled_rules() {
+        let stone = crate::items::item_registry().id_of_persisted("minecraft:stone").unwrap() as u32;
+        let helmet = crate::items::item_registry().id_of_persisted("minecraft:iron_helmet").unwrap() as u32;
+        let mut stand = ArmorStand::new(1, (0.0, 0.0, 0.0), 0.0);
+        // A single held item goes into the stand; the previous stack returns.
+        let hand_after = stand.swap_item(SLOT_HEAD, &Stack::of(helmet, 1), false).unwrap();
+        assert!(hand_after.is_empty());
+        assert_eq!(stand.equipment[SLOT_HEAD].item, Some(helmet));
+        let hand_after = stand.swap_item(SLOT_HEAD, &Stack::EMPTY, false).unwrap();
+        assert_eq!(hand_after.item, Some(helmet), "empty hand takes the item back");
+        assert!(stand.equipment[SLOT_HEAD].is_empty());
+        // A stack of two splits one into an empty slot.
+        let hand_after = stand.swap_item(SLOT_MAINHAND, &Stack::of(stone, 2), false).unwrap();
+        assert_eq!(stand.equipment[SLOT_MAINHAND].count, 1);
+        assert_eq!(hand_after.count, 1);
+        // Split refuses when the slot is occupied.
+        assert!(stand.swap_item(SLOT_MAINHAND, &Stack::of(stone, 2), false).is_none());
+        // Creative fills an empty slot without consuming the hand stack.
+        let mut creative = ArmorStand::new(2, (0.0, 0.0, 0.0), 0.0);
+        let hand_after = creative.swap_item(SLOT_HEAD, &Stack::of(helmet, 5), true).unwrap();
+        assert_eq!(hand_after.count, 5);
+        assert_eq!(creative.equipment[SLOT_HEAD].count, 1);
+        // Disabled take bit refuses taking; disabled put bit refuses inserting.
+        let mut locked = ArmorStand::new(3, (0.0, 0.0, 0.0), 0.0);
+        locked.equipment[SLOT_HEAD] = Stack::of(helmet, 1);
+        locked.disabled_slots = 1i32.wrapping_shl(filter_bit(SLOT_HEAD, DISABLE_TAKING_OFFSET));
+        assert!(locked.swap_item(SLOT_HEAD, &Stack::EMPTY, false).is_none());
+        locked.disabled_slots = 1i32.wrapping_shl(filter_bit(SLOT_HEAD, DISABLE_PUTTING_OFFSET));
+        locked.equipment[SLOT_HEAD] = Stack::EMPTY;
+        assert!(locked.swap_item(SLOT_HEAD, &Stack::of(helmet, 1), false).is_none());
     }
 }

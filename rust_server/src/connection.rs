@@ -3942,6 +3942,26 @@ async fn configuration_stage(
                         let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
                         continue;
                     }
+                    let stand_hit = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        if world.armor_stands.contains_key(&target) {
+                            let mode = world.player_vitals(player_key).unwrap_or_default().game_mode;
+                            let creative = mode == crate::vitals::GameMode::Creative;
+                            let may_build = !matches!(
+                                mode,
+                                crate::vitals::GameMode::Adventure | crate::vitals::GameMode::Spectator
+                            );
+                            let source = crate::damage::DamageSource::of_type("player_attack");
+                            world.hurt_armor_stand(target, &source, creative, may_build)
+                        } else {
+                            false
+                        }
+                    };
+                    if stand_hit {
+                        let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
+                        let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
+                        continue;
+                    }
                     // E151: 攻击矿车 → 破坏 + 掉落 minecart 物品（CB 73 + CB 1 + CB 101）。
                     let cart_pos = {
                         let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -4406,6 +4426,21 @@ async fn configuration_stage(
                         );
                         if passengers.is_empty() {
                             w.set_player_pos(player_key, pos);
+                        }
+                        continue;
+                    }
+                    let stand_result: Option<bool> = {
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        // `ArmorStand.interact` mutates the stand's equipment
+                        // and the player's hand; the inventory sync below sends
+                        // both the CB 104 broadcast and the hand correction.
+                        w.armor_stands
+                            .contains_key(&eid)
+                            .then(|| w.armor_stand_interact(player_key, eid, hand, loc))
+                    };
+                    if let Some(changed) = stand_result {
+                        if changed {
+                            sync_inventory(conn, &state, player_key).await;
                         }
                         continue;
                     }

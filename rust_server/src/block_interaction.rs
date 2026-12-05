@@ -1693,6 +1693,169 @@ self.end_crystals_dirty = true;
             || self.armor_stands.values().any(|stand| bounds.intersects(&stand.bounds())))
     }
 
+    /// `ArmorStand.interact` — equip / take / swap through `swapItem`. The
+    /// `location` is the entity-relative packet location the client sends.
+    pub fn armor_stand_interact(
+        &mut self,
+        player_key: u64,
+        id: u32,
+        hand: u32,
+        location: (f64, f64, f64),
+    ) -> bool {
+        let Some(stand) = self.armor_stands.get(&id).cloned() else { return false };
+        if stand.is_marker() {
+            return false;
+        }
+        let Some(mode) = self.player_vitals(player_key).map(|v| v.game_mode) else { return false };
+        if mode == crate::vitals::GameMode::Spectator {
+            return false;
+        }
+        let creative = mode == crate::vitals::GameMode::Creative;
+        let inventory_slot = if hand == 0 {
+            self.inventories.get(&player_key).map(|inv| inv.selected()).unwrap_or(0)
+        } else {
+            crate::inventory::SLOT_OFFHAND
+        };
+        let held = self
+            .inventories
+            .get(&player_key)
+            .map(|inv| inv.slot(inventory_slot))
+            .unwrap_or(crate::inventory::Stack::EMPTY);
+        let held_path = held
+            .item
+            .and_then(|item| crate::items::item_registry().name_of(item as usize))
+            .unwrap_or("")
+            .to_string();
+        // `NAME_TAG` falls through to `super.interact` (naming), which is not
+        // modeled; refuse instead of silently equipping it.
+        if held_path == "name_tag" {
+            return false;
+        }
+        let item_slot = crate::armor_stand::equipment_slot_for_item(&held_path);
+        let target = if held.is_empty() {
+            let clicked = stand.clicked_slot(location.1);
+            if stand.is_disabled(clicked) { item_slot } else { clicked }
+        } else {
+            if stand.is_disabled(item_slot) {
+                return false;
+            }
+            if crate::armor_stand::is_hand_slot(item_slot) && !stand.show_arms() {
+                return false;
+            }
+            item_slot
+        };
+        if held.is_empty() && !stand.has_item(target) {
+            return false;
+        }
+        let mut stand = stand;
+        let Some(hand_after) = stand.swap_item(target, &held, creative) else { return false };
+        {
+            let mut inventory = self.join_inventory(player_key);
+            inventory.set_slot(inventory_slot, hand_after);
+            inventory.dirty = true;
+        }
+        self.armor_stands.insert(id, stand.clone());
+        self.broadcast_entity(
+            crate::game_packets_data::CB_SET_EQUIPMENT,
+            stand.equipment_packet(),
+            stand.pos,
+            160.0,
+        );
+        self.armor_stands_dirty = true;
+        true
+    }
+
+    /// `ArmorStand.hurtServer` for the damage sources this server can deliver.
+    /// `creative` is `source.isCreativePlayer()`, `may_build` the attacking
+    /// player's `abilities.mayBuild`. Returns true when the hit was accepted.
+    pub fn hurt_armor_stand(
+        &mut self,
+        id: u32,
+        source: &crate::damage::DamageSource,
+        creative: bool,
+        may_build: bool,
+    ) -> bool {
+        let Some(stand) = self.armor_stands.get(&id) else { return false };
+        if stand.invisible || stand.is_marker() {
+            return false;
+        }
+        let origin = stand.pos;
+        // `DamageTypeTags.ALWAYS_KILLS_ARMOR_STANDS` — removed, no drops.
+        if matches!(source.type_name, "out_of_world" | "generic_kill") {
+            self.remove_armor_stand(id, false, false);
+            return true;
+        }
+        // `DamageTypeTags.IS_EXPLOSION` — broken by anything, drops.
+        if matches!(source.type_name, "explosion" | "player_explosion" | "bad_respawn_point") {
+            self.remove_armor_stand(id, true, true);
+            return true;
+        }
+        // `DamageTypeTags.CAN_BREAK_ARMOR_STAND`.
+        if !matches!(
+            source.type_name,
+            "player_attack" | "arrow" | "trident" | "mob_attack" | "mob_projectile"
+                | "fireworks" | "wind_charge" | "spear"
+        ) {
+            return false;
+        }
+        if source.type_name == "player_attack" && !may_build {
+            return false;
+        }
+        if creative {
+            // `source.isCreativePlayer()`: broken sound and removal, no drops.
+            self.remove_armor_stand(id, false, false);
+            return true;
+        }
+        let now = self.clock.game_time;
+        let last = self.armor_stands.get(&id).map(|s| s.last_hit_game_time).unwrap_or(0);
+        if now.saturating_sub(last) <= 5 {
+            self.remove_armor_stand(id, true, true);
+            return true;
+        }
+        if let Some(stand) = self.armor_stands.get_mut(&id) {
+            stand.last_hit_game_time = now;
+        }
+        let event = crate::death::encode_entity_event(id as i32, 32);
+        self.broadcast_entity(crate::game_packets_data::CB_ENTITY_EVENT, event, origin, 160.0);
+        true
+    }
+
+    /// `kill` plus `brokenByPlayer`/`brokenByAnything` drops. `with_item` is the
+    /// recovered armor stand item; `with_equipment` the per-slot `popResource`
+    /// loop at `blockPosition().above()`.
+    pub fn remove_armor_stand(&mut self, id: u32, with_item: bool, with_equipment: bool) {
+        let Some(stand) = self.armor_stands.remove(&id) else { return };
+        self.armor_stands_dirty = true;
+        let block_pos = (
+            stand.pos.0.floor() as i32,
+            stand.pos.1.floor() as i32,
+            stand.pos.2.floor() as i32,
+        );
+        if let Some(sound) = crate::sound_particle::sound_holder_wire_id("entity.armor_stand.break") {
+            let seed = self.sound_seed_generator.next_long();
+            let packet = crate::game_packets_extra::encode_sound(sound, 4, stand.pos, 1.0, 1.0, seed);
+            self.broadcast_entity(crate::game_packets_data::CB_SOUND, packet, stand.pos, 16.0);
+        }
+        let mut payload = Vec::new();
+        crate::protocol::write_varint(&mut payload, 1);
+        crate::protocol::write_varint(&mut payload, id);
+        self.broadcast_entity(crate::game_packets_data::CB_REMOVE_ENTITIES, payload, stand.pos, 160.0);
+        if with_item {
+            if let Some(item) = item_id_of("armor_stand") {
+                self.pop_resource(block_pos, crate::inventory::Stack::of(item as u32, 1));
+            }
+        }
+        if with_equipment {
+            let above = (block_pos.0, block_pos.1 + 1, block_pos.2);
+            for slot in 0..crate::armor_stand::EQUIPMENT_SLOTS {
+                let stack = stand.equipment[slot].clone();
+                if !stack.is_empty() {
+                    self.pop_resource(above, stack);
+                }
+            }
+        }
+    }
+
     fn spawn_primed_tnt(&mut self, pos: Pos, owner: Option<u32>, fuse: i32, play_sound: bool) -> bool {
         if matches!(self.game_rules.get("minecraft:tnt_explodes"),
             Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) || !(1..=80).contains(&fuse) { return false; }
@@ -6550,10 +6713,18 @@ end_crystals: std::collections::BTreeMap::new(),
                 (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
             ));
         }
-        if let Some(crystal) = self.end_crystals.get(&target_id) {
+if let Some(crystal) = self.end_crystals.get(&target_id) {
             let pos = crystal.pos;
             return Some((crate::attack_admission::AttackTargetClass::Other, crystal.bounds(),
                 (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32)));
+        }
+        if let Some(stand) = self.armor_stands.get(&target_id) {
+            let pos = stand.pos;
+            return Some((
+                crate::attack_admission::AttackTargetClass::Other,
+                stand.bounds(),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+            ));
         }
         if let Some(cart) = self.minecarts.get(&target_id) {
             let pos = cart.pos();
@@ -18222,6 +18393,73 @@ assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
         assert_ne!(resolved, temp);
         assert!(resolved.starts_with(temp));
         std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn armor_stand_equips_takes_back_and_breaks_with_drops() {
+        use crate::armor_stand::{CLIENT_FLAG_SHOW_ARMS, SLOT_HEAD, SLOT_MAINHAND};
+        let mut world = BlockWorld::new(42);
+        world.get_or_generate(0, 0);
+        let base = (8, 99, 8);
+        world.set_block(base, crate::worldgen::STONE);
+        for y in 100..=102 {
+            world.set_block((8, y, 8), crate::worldgen::AIR);
+            world.set_block((8, y, 9), crate::worldgen::AIR);
+        }
+        world.set_block((8, 99, 9), crate::worldgen::STONE);
+        let key = 91;
+        world.set_player_pos(key, (8.5, 100.0, 6.5));
+        world.set_player_tracked_chunks(key, &[(0, 0)].into_iter().collect());
+        world.register_broadcast_listener(key);
+        world.join_vitals(key);
+        world.set_player_rot(key, 0.0, 0.0);
+        world.clock.game_time = 100;
+
+        let helmet = crate::items::item_registry().id_of("iron_helmet").unwrap() as u32;
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        assert!(world.spawn_armor_stand((8, 100, 8), 0.0));
+        let id = *world.armor_stands.keys().next().unwrap();
+
+        // Equip the helmet with a full hand; the hand becomes empty.
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(helmet, 1));
+        assert!(world.armor_stand_interact(key, id, 0, (0.0, 1.7, 0.0)));
+        assert_eq!(world.armor_stands[&id].equipment[SLOT_HEAD].item, Some(helmet));
+        assert!(world.inventories[&key].held().is_empty());
+        // Empty-hand click at head height takes it back.
+        assert!(world.armor_stand_interact(key, id, 0, (0.0, 1.7, 0.0)));
+        assert!(world.armor_stands[&id].equipment[SLOT_HEAD].is_empty());
+        assert_eq!(world.inventories[&key].held().item, Some(helmet));
+        // Hand slots require ShowArms: refused before the flag, allowed after.
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(stone, 1));
+        assert!(!world.armor_stand_interact(key, id, 0, (0.0, 0.2, 0.0)));
+        world.armor_stands.get_mut(&id).unwrap().set_flag(CLIENT_FLAG_SHOW_ARMS, true);
+        assert!(world.armor_stand_interact(key, id, 0, (0.0, 0.2, 0.0)));
+        assert_eq!(world.armor_stands[&id].equipment[SLOT_MAINHAND].item, Some(stone));
+
+        // First hit only marks the stand (native `lastHit`); the second hit
+        // within 5 ticks breaks it and drops the stand item plus equipment.
+        let drops_before = world.dropped_items.len();
+        let source = crate::damage::DamageSource::of_type("player_attack");
+        assert!(world.hurt_armor_stand(id, &source, false, true));
+        assert_eq!(world.armor_stands.len(), 1, "first hit does not destroy");
+        assert_eq!(world.armor_stands[&id].last_hit_game_time, 100);
+        assert!(world.hurt_armor_stand(id, &source, false, true));
+        assert!(world.armor_stands.is_empty(), "second hit within 5 ticks breaks it");
+        assert_eq!(world.dropped_items.len(), drops_before + 2, "armor stand + held stone");
+        let packets = world.take_broadcast(key);
+        assert!(
+            packets.iter().any(|(packet, _)| *packet == crate::game_packets_data::CB_REMOVE_ENTITIES),
+            "CB 73 removal must reach viewers"
+        );
+
+        // `out_of_world` removes without drops (`ALWAYS_KILLS_ARMOR_STANDS`).
+        assert!(world.spawn_armor_stand((8, 100, 9), 0.0));
+        let second = *world.armor_stands.keys().next().unwrap();
+        let drops_before = world.dropped_items.len();
+        let kill = crate::damage::DamageSource::of_type("out_of_world");
+        assert!(world.hurt_armor_stand(second, &kill, false, true));
+        assert!(world.armor_stands.is_empty());
+        assert_eq!(world.dropped_items.len(), drops_before, "always-kill drops nothing");
     }
 
     #[test]
