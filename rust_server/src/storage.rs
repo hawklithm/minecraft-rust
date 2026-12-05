@@ -2868,6 +2868,135 @@ impl WorldStorage {
             .collect()
     }
 
+    /// Persist display entities with the native entity fields this runtime owns
+    /// (`id`, `Pos`, `Rotation`) plus `Display.addAdditionalSaveData`'s
+    /// transformation, billboard, timers, view/shadow/dimension fields and the
+    /// per-subtype compounds.
+    pub fn save_displays(
+        &self,
+        displays: &[crate::display::DisplayEntity],
+    ) -> Result<(), String> {
+        let mut entries = Vec::with_capacity(displays.len());
+        for display in displays {
+            entries.push(Tag::Compound(display.to_nbt(self.component_context.as_ref())?));
+        }
+        let mut root = Compound::new();
+        root.put_list("entities", entries);
+        let raw = nbt::to_bytes_checked(&root, "")
+            .map_err(|error| format!("encode display entity NBT: {error:?}"))?;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).map_err(|error| error.to_string())?;
+        let gz = encoder.finish().map_err(|error| error.to_string())?;
+        install_component_file(
+            &self.root().join("displays.dat"),
+            &gz,
+            Some(&self.root().join("displays.dat_old")),
+        )
+    }
+
+    /// Load the display-entity sidecar. A missing file means no entities;
+    /// runtime ids are assigned by the caller.
+    pub fn load_displays(
+        root: &Path,
+        context: &impl component_core::persistent::RegistryIds,
+    ) -> Result<Vec<crate::display::DisplayEntity>, String> {
+        let path = root.join("displays.dat");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(format!("display entity sidecar is too large: {}", path.display()));
+        }
+        let mut decoder = std::io::Read::take(
+            flate2::read::GzDecoder::new(&bytes[..]),
+            64 * 1024 * 1024 + 1,
+        );
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut raw)
+            .map_err(|error| format!("decompress {}: {error}", path.display()))?;
+        if raw.len() > 64 * 1024 * 1024 {
+            return Err(format!("display entity NBT is too large: {}", path.display()));
+        }
+        let (_, root) = nbt::from_bytes_utf16(&raw)
+            .map_err(|error| format!("parse {}: {error:?}", path.display()))?;
+        let entries = root
+            .get_list("entities")
+            .ok_or("display entity sidecar is missing entities")?;
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let Tag::Compound(entry) = entry else {
+                    return Err(format!("display entity entry {index} must be a compound"));
+                };
+                crate::display::DisplayEntity::from_nbt(entry, context)
+            })
+            .collect()
+    }
+
+    /// Persist `Interaction` hitbox entities.
+    pub fn save_interactions(
+        &self,
+        interactions: &[crate::display::Interaction],
+    ) -> Result<(), String> {
+        let mut entries = Vec::with_capacity(interactions.len());
+        for interaction in interactions {
+            entries.push(Tag::Compound(interaction.to_nbt()?));
+        }
+        let mut root = Compound::new();
+        root.put_list("entities", entries);
+        let raw = nbt::to_bytes_checked(&root, "")
+            .map_err(|error| format!("encode interaction entity NBT: {error:?}"))?;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).map_err(|error| error.to_string())?;
+        let gz = encoder.finish().map_err(|error| error.to_string())?;
+        install_component_file(
+            &self.root().join("interactions.dat"),
+            &gz,
+            Some(&self.root().join("interactions.dat_old")),
+        )
+    }
+
+    /// Load the interaction-entity sidecar. A missing file means no entities.
+    pub fn load_interactions(root: &Path) -> Result<Vec<crate::display::Interaction>, String> {
+        let path = root.join("interactions.dat");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(format!("interaction entity sidecar is too large: {}", path.display()));
+        }
+        let mut decoder = std::io::Read::take(
+            flate2::read::GzDecoder::new(&bytes[..]),
+            64 * 1024 * 1024 + 1,
+        );
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut raw)
+            .map_err(|error| format!("decompress {}: {error}", path.display()))?;
+        if raw.len() > 64 * 1024 * 1024 {
+            return Err(format!("interaction entity NBT is too large: {}", path.display()));
+        }
+        let (_, root) = nbt::from_bytes_utf16(&raw)
+            .map_err(|error| format!("parse {}: {error:?}", path.display()))?;
+        let entries = root
+            .get_list("entities")
+            .ok_or("interaction entity sidecar is missing entities")?;
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let Tag::Compound(entry) = entry else {
+                    return Err(format!("interaction entity entry {index} must be a compound"));
+                };
+                crate::display::Interaction::from_nbt(entry)
+            })
+            .collect()
+    }
+
     /// Read the saved entities. A missing file means an empty entity list.
     pub fn load_experience_orbs(root: &Path) -> Vec<crate::xp_orb::PersistedExperienceOrb> {
         let Ok(raw) = std::fs::read(root.join("experience_orbs.dat")) else {

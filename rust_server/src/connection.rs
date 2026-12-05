@@ -3962,6 +3962,27 @@ async fn configuration_stage(
                         let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
                         continue;
                     }
+                    // MC30 decorative entities: `Display.hurtServer` and
+                    // `Interaction.hurtServer` both return false, so the attack
+                    // is accepted (no `invalid_entity_attacked` disconnect) but
+                    // deals no damage. `Interaction#skipAttackInteraction` still
+                    // records the attacker for its targeting state.
+                    let decorative_hit = {
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        if world.displays.contains_key(&target) {
+                            true
+                        } else if world.interactions.contains_key(&target) {
+                            world.interaction_skip_attack(player_key, target);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if decorative_hit {
+                        let swing = crate::block_interaction::encode_animate(player_entity_id, 0);
+                        let _ = conn.write_packet_plain(CB_ANIMATE, &swing).await;
+                        continue;
+                    }
                     // E151: 攻击矿车 → 破坏 + 掉落 minecart 物品（CB 73 + CB 1 + CB 101）。
                     let cart_pos = {
                         let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -4442,6 +4463,23 @@ async fn configuration_stage(
                         if changed {
                             sync_inventory(conn, &state, player_key).await;
                         }
+                        continue;
+                    }
+                    // MC30 decorative entities: `Interaction#interact` records
+                    // the `PlayerAction` and returns CONSUME; `Display` does not
+                    // override `Entity#interact`, so its right-click is a PASS
+                    // with no server state change.
+                    let decorative_result: Option<bool> = {
+                        let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        if w.interactions.contains_key(&eid) {
+                            Some(w.interaction_interact(player_key, eid, hand))
+                        } else if w.displays.contains_key(&eid) {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    };
+                    if decorative_result.is_some() {
                         continue;
                     }
                     let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
@@ -10728,6 +10766,62 @@ mod dispatch_player_command_tests {
     }
 
     #[test]
+    fn summon_command_spawns_decorative_entities() {
+        let (state, dir) = state_with_ops();
+        {
+            let mut world = state.world.lock().unwrap();
+            world.register_player_name(1, "Gamemaster");
+            world.player_uuids.insert(1, [0x11; 16]);
+            world.set_player_pos(1, (8.5, 100.0, 8.5));
+            world.join_inventory(1);
+            world.join_vitals(1);
+            world.register_broadcast_listener(1);
+        }
+        for kind in ["block_display", "item_display", "text_display", "interaction"] {
+            let response = run_command(&state, &format!("summon {kind} 8 100 8"));
+            assert!(response.contains("Summoned"), "got {response:?}");
+        }
+        {
+            let mut world = state.world.lock().unwrap();
+            assert_eq!(world.displays.len(), 3);
+            assert_eq!(world.interactions.len(), 1);
+            let kinds: Vec<_> = world.displays.values().map(|d| d.kind).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    crate::display::DisplayKind::Block,
+                    crate::display::DisplayKind::Item,
+                    crate::display::DisplayKind::Text,
+                ]
+            );
+            for display in world.displays.values() {
+                assert_eq!(display.pos, (8.0, 100.0, 8.0));
+            }
+            assert_eq!(
+                world.interactions.values().next().unwrap().pos,
+                (8.0, 100.0, 8.0)
+            );
+            // The spawn reached the registered viewer as CB 1.
+            let packets = world.take_broadcast(1);
+            assert_eq!(
+                packets.iter().filter(|(id, _)| *id == crate::game_packets_data::CB_ADD_ENTITY).count(),
+                4,
+                "CB 1 spawn for each summoned decorative entity"
+            );
+        }
+        // Bad usage and unsupported types are rejected without spawning.
+        assert!(run_command(&state, "summon block_display").contains("Usage"));
+        assert!(run_command(&state, "summon block_display 1 2").contains("Usage"));
+        assert!(run_command(&state, "summon pig 1 2 3").contains("Unsupported"));
+        {
+            let world = state.world.lock().unwrap();
+            assert_eq!(world.displays.len(), 3, "rejected commands spawn nothing");
+            assert_eq!(world.interactions.len(), 1, "rejected commands spawn nothing");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn at_e_sees_mobs_without_confusing_their_ids_for_player_keys() {
         let (state, dir) = state_with_ops();
         {
@@ -11637,6 +11731,46 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
             }
             if killed == 0 { "No entity was killed".into() }
             else { format!("Killed {killed} entity(ies)") }
+        }
+        // MC30 decorative entities: `/summon <type> <x> <y> <z>` for the
+        // display / interaction entity types. Vanilla's `SummonCommand` also
+        // takes an NBT argument; this slice spawns the position-only form and
+        // leaves the NBT argument unmodeled (documented boundary).
+        "summon" => {
+            let Some(kind) = parts.get(1).copied() else {
+                return "Usage: summon <block_display|item_display|text_display|interaction> <x> <y> <z>".into();
+            };
+            if parts.len() != 5 {
+                return "Usage: summon <block_display|item_display|text_display|interaction> <x> <y> <z>".into();
+            }
+            let coord = |index: usize| parts.get(index).and_then(|v| v.parse::<f64>().ok());
+            let (Some(x), Some(y), Some(z)) = (coord(2), coord(3), coord(4)) else {
+                return "Usage: summon <type> <x> <y> <z> (coordinates must be numbers)".into();
+            };
+            let pos = (x, y, z);
+            let mut w = state.world.lock().unwrap_or_else(|e| e.into_inner());
+            let spawned = match kind {
+                "block_display" => {
+                    w.spawn_display(crate::display::DisplayEntity::new(0, pos, 0.0, crate::display::DisplayKind::Block))
+                }
+                "item_display" => {
+                    w.spawn_display(crate::display::DisplayEntity::new(0, pos, 0.0, crate::display::DisplayKind::Item))
+                }
+                "text_display" => {
+                    w.spawn_display(crate::display::DisplayEntity::new(0, pos, 0.0, crate::display::DisplayKind::Text))
+                }
+                "interaction" => {
+                    w.spawn_interaction(crate::display::Interaction::new(0, pos, 0.0))
+                }
+                _ => {
+                    return format!("Unsupported summon type: {kind}");
+                }
+            };
+            if spawned {
+                format!("Summoned {kind} at {x}, {y}, {z}")
+            } else {
+                format!("Could not summon {kind} at {x}, {y}, {z}")
+            }
         }
         "op" | "deop" => {
             if parts.len() != 2 || parts[1].starts_with('@') { return "Usage: op|deop <online player>".into(); }

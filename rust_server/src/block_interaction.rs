@@ -1273,6 +1273,12 @@ pub(crate) end_crystals: std::collections::BTreeMap<u32, crate::end_crystal::End
     /// MC30 decorative entities: live armor stands (`ArmorStand`), id -> stand.
     pub(crate) armor_stands: std::collections::BTreeMap<u32, crate::armor_stand::ArmorStand>,
     pub(crate) armor_stands_dirty: bool,
+    /// MC30 decorative entities: live display entities (`Display`), id -> entity.
+    pub(crate) displays: std::collections::BTreeMap<u32, crate::display::DisplayEntity>,
+    pub(crate) displays_dirty: bool,
+    /// MC30 decorative entities: live `Interaction` hitbox entities.
+    pub(crate) interactions: std::collections::BTreeMap<u32, crate::display::Interaction>,
+    pub(crate) interactions_dirty: bool,
     pub(crate) ender_pearls: std::collections::BTreeMap<u32, crate::projectile::ThrownPearl>,
     pub(crate) ender_pearls_dirty: bool,
     /// Autosave gate for the XP-orb entity sidecar, including when the last orb
@@ -1856,6 +1862,116 @@ self.end_crystals_dirty = true;
         }
     }
 
+    /// Spawn one display entity. Mirrors `ServerLevel#addFreshEntity` for a
+    /// `Display`: the id is allocated, the CB 1 + CB 101 pair is broadcast to
+    /// the viewers, and the entity is recorded for persistence.
+    pub fn spawn_display(&mut self, mut entity: crate::display::DisplayEntity) -> bool {
+        if !entity.validate() {
+            return false;
+        }
+        entity.id = self.take_entity_id();
+        self.broadcast_entity(
+            crate::game_packets_data::CB_ADD_ENTITY,
+            entity.add_packet(),
+            entity.pos,
+            160.0,
+        );
+        if let Some(data) = entity.metadata_packet() {
+            self.broadcast_entity(
+                crate::game_packets_data::CB_SET_ENTITY_DATA,
+                data,
+                entity.pos,
+                160.0,
+            );
+        }
+        self.displays.insert(entity.id, entity);
+        self.displays_dirty = true;
+        true
+    }
+
+    /// Spawn one `Interaction` hitbox entity.
+    pub fn spawn_interaction(&mut self, mut entity: crate::display::Interaction) -> bool {
+        if !entity.validate() {
+            return false;
+        }
+        entity.id = self.take_entity_id();
+        self.broadcast_entity(
+            crate::game_packets_data::CB_ADD_ENTITY,
+            entity.add_packet(),
+            entity.pos,
+            160.0,
+        );
+        if let Some(data) = entity.metadata_packet() {
+            self.broadcast_entity(
+                crate::game_packets_data::CB_SET_ENTITY_DATA,
+                data,
+                entity.pos,
+                160.0,
+            );
+        }
+        self.interactions.insert(entity.id, entity);
+        self.interactions_dirty = true;
+        true
+    }
+
+    /// `Display` does not override `Entity#interact`, so a right-click is a
+    /// `PASS` and changes no state (the client continues to the block).
+    pub fn display_interact(&mut self, _player_key: u64, _id: u32, _hand: u32) -> bool {
+        false
+    }
+
+    /// `Interaction#interact`: records the `PlayerAction` and returns
+    /// `CONSUME` (`Interaction.java:165-171`).
+    pub fn interaction_interact(&mut self, player_key: u64, id: u32, _hand: u32) -> bool {
+        let Some(player_uuid) = self.player_uuids.get(&player_key).copied() else {
+            return false;
+        };
+        let Some(entity) = self.interactions.get_mut(&id) else { return false };
+        entity.interaction = Some(crate::display::PlayerAction {
+            player: player_uuid,
+            timestamp: self.clock.game_time,
+        });
+        self.interactions_dirty = true;
+        true
+    }
+
+    /// `Interaction#skipAttackInteraction` records the attacker and returns
+    /// `!getResponse()` (`Interaction.java:146-157`).
+    pub fn interaction_skip_attack(&mut self, player_key: u64, id: u32) -> bool {
+        let Some(player_uuid) = self.player_uuids.get(&player_key).copied() else {
+            return false;
+        };
+        let Some(entity) = self.interactions.get_mut(&id) else { return false };
+        entity.attack = Some(crate::display::PlayerAction {
+            player: player_uuid,
+            timestamp: self.clock.game_time,
+        });
+        self.interactions_dirty = true;
+        !entity.response
+    }
+
+    /// Remove a display entity, broadcasting CB 4 `remove_entities`.
+    pub fn remove_display(&mut self, id: u32) {
+        let Some(entity) = self.displays.remove(&id) else { return };
+        self.displays_dirty = true;
+        self.broadcast_remove_entity(entity.pos, id);
+    }
+
+    /// Remove an `Interaction` entity, broadcasting CB 4 `remove_entities`.
+    pub fn remove_interaction(&mut self, id: u32) {
+        let Some(entity) = self.interactions.remove(&id) else { return };
+        self.interactions_dirty = true;
+        self.broadcast_remove_entity(entity.pos, id);
+    }
+
+    /// CB 4 `remove_entities` for a single id.
+    fn broadcast_remove_entity(&mut self, pos: (f64, f64, f64), id: u32) {
+        let mut payload = Vec::new();
+        crate::protocol::write_varint(&mut payload, 1);
+        crate::protocol::write_varint(&mut payload, id);
+        self.broadcast_entity(crate::game_packets_data::CB_REMOVE_ENTITIES, payload, pos, 160.0);
+    }
+
     fn spawn_primed_tnt(&mut self, pos: Pos, owner: Option<u32>, fuse: i32, play_sound: bool) -> bool {
         if matches!(self.game_rules.get("minecraft:tnt_explodes"),
             Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) || !(1..=80).contains(&fuse) { return false; }
@@ -1963,6 +2079,10 @@ end_crystals: std::collections::BTreeMap::new(),
             end_crystals_dirty: false,
             armor_stands: std::collections::BTreeMap::new(),
             armor_stands_dirty: false,
+            displays: std::collections::BTreeMap::new(),
+            displays_dirty: false,
+            interactions: std::collections::BTreeMap::new(),
+            interactions_dirty: false,
             ender_pearls: std::collections::BTreeMap::new(),
             ender_pearls_dirty: false,
             xp_orbs_dirty: false,
@@ -6726,6 +6846,22 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
                 (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
             ));
         }
+        if let Some(display) = self.displays.get(&target_id) {
+            let pos = display.pos;
+            return Some((
+                crate::attack_admission::AttackTargetClass::Other,
+                display.bounds(),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+            ));
+        }
+        if let Some(interaction) = self.interactions.get(&target_id) {
+            let pos = interaction.pos;
+            return Some((
+                crate::attack_admission::AttackTargetClass::Other,
+                interaction.bounds(),
+                (pos.0.floor() as i32, pos.1.floor() as i32, pos.2.floor() as i32),
+            ));
+        }
         if let Some(cart) = self.minecarts.get(&target_id) {
             let pos = cart.pos();
             return Some((
@@ -10802,6 +10938,17 @@ for mut crystal in crate::storage::WorldStorage::load_end_crystals(storage.root(
             stand.id = world.take_entity_id();
             world.armor_stands.insert(stand.id, stand);
         }
+        for mut display in crate::storage::WorldStorage::load_displays(
+            storage.root(),
+            world.component_context.as_ref(),
+        )? {
+            display.id = world.take_entity_id();
+            world.displays.insert(display.id, display);
+        }
+        for mut interaction in crate::storage::WorldStorage::load_interactions(storage.root())? {
+            interaction.id = world.take_entity_id();
+            world.interactions.insert(interaction.id, interaction);
+        }
         // `ServerLevel` restores the map index and every map file under
         // `data/maps/` before the world becomes live.
         world.map_registry = storage.load_maps()?;
@@ -11536,6 +11683,8 @@ for mut crystal in crate::storage::WorldStorage::load_end_crystals(storage.root(
         let primed_tnt: Vec<_> = self.primed_tnt.values().cloned().collect();
 let end_crystals: Vec<_> = self.end_crystals.values().cloned().collect();
         let armor_stands: Vec<_> = self.armor_stands.values().cloned().collect();
+        let displays: Vec<_> = self.displays.values().cloned().collect();
+        let interactions: Vec<_> = self.interactions.values().cloned().collect();
         let ender_pearls: Vec<_> = self.ender_pearls.values().cloned().collect();
         let dropped_items: Vec<_> = self.dropped_items.values().cloned().collect();
         // The persisted settings carry the live size; a still-running lerp keeps
@@ -11595,6 +11744,10 @@ storage.save_end_crystals(&end_crystals)?;
         self.end_crystals_dirty = false;
         storage.save_armor_stands(&armor_stands)?;
         self.armor_stands_dirty = false;
+        storage.save_displays(&displays)?;
+        self.displays_dirty = false;
+        storage.save_interactions(&interactions)?;
+        self.interactions_dirty = false;
         storage.save_primed_tnt(&primed_tnt)?;
         self.primed_tnt_dirty = false;
         storage.save_dropped_items(&dropped_items)?;
@@ -11820,6 +11973,8 @@ storage.save_end_crystals(&end_crystals)?;
                 && !self.ender_pearls_dirty
 && !self.end_crystals_dirty
                 && !self.armor_stands_dirty
+                && !self.displays_dirty
+                && !self.interactions_dirty
                 && !self.primed_tnt_dirty
                 && !self.furnaces_dirty
                 && !self.brewing_stands_dirty
@@ -18460,6 +18615,159 @@ assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
         assert!(world.hurt_armor_stand(second, &kill, false, true));
         assert!(world.armor_stands.is_empty());
         assert_eq!(world.dropped_items.len(), drops_before, "always-kill drops nothing");
+    }
+
+    #[test]
+    fn display_and_interaction_entities_spawn_publish_metadata_and_survive_cold_reload() {
+        use crate::display::{DisplayKind, FLAG_SHADOW, INITIAL_BACKGROUND};
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_display_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let key = 121;
+        let stone = crate::items::item_registry().id_of("stone").unwrap() as u32;
+        {
+            let mut world = BlockWorld::with_storage(42, &dir);
+            world.get_or_generate(0, 0);
+            world.set_player_pos(key, (8.5, 100.0, 6.5));
+            world.set_player_tracked_chunks(key, &[(0, 0)].into_iter().collect());
+            world.register_broadcast_listener(key);
+            world.join_vitals(key);
+            world.set_player_rot(key, 0.0, 0.0);
+            world.clock.game_time = 250;
+
+            // Spawn one of each decorative entity type.
+            assert!(world.spawn_display(crate::display::DisplayEntity::new(0, (8.5, 100.0, 8.5), 0.0, DisplayKind::Block)));
+            assert!(world.spawn_display(crate::display::DisplayEntity::new(0, (8.5, 101.0, 8.5), 0.0, DisplayKind::Item)));
+            assert!(world.spawn_display(crate::display::DisplayEntity::new(0, (8.5, 102.0, 8.5), 0.0, DisplayKind::Text)));
+            assert!(world.spawn_interaction(crate::display::Interaction::new(0, (8.5, 103.0, 8.5), 0.0)));
+            assert_eq!(world.displays.len(), 3);
+            assert_eq!(world.interactions.len(), 1);
+
+            // CB 1 must reach the viewer for every entity.
+            let packets = world.take_broadcast(key);
+            assert_eq!(
+                packets.iter().filter(|(id, _)| *id == crate::game_packets_data::CB_ADD_ENTITY).count(),
+                4,
+                "CB 1 spawn for each decorative entity"
+            );
+
+            // Give the entities non-default state so CB 101 metadata is emitted.
+            let block_id = *world.displays.keys().next().unwrap();
+            world.displays.get_mut(&block_id).unwrap().block_state = 55;
+            let item_id = *world.displays.keys().nth(1).unwrap();
+            world.displays.get_mut(&item_id).unwrap().item = crate::inventory::Stack::of(stone, 2);
+            let text_id = *world.displays.keys().nth(2).unwrap();
+            let text = world.displays.get_mut(&text_id).unwrap();
+            text.text = "Hello".to_string();
+            text.style_flags = FLAG_SHADOW;
+            let interaction_id = *world.interactions.keys().next().unwrap();
+            world.interactions.get_mut(&interaction_id).unwrap().response = true;
+            world.displays_dirty = true;
+            world.interactions_dirty = true;
+
+            // Re-broadcast the metadata through the public spawn helpers'
+            // counterpart: `remove_*` uses the same broadcast path, so instead
+            // verify the metadata payloads directly.
+            let block = world.displays.get(&block_id).unwrap();
+            assert_eq!(block.metadata_packet().is_some(), true, "non-default block state is sent");
+            let item = world.displays.get(&item_id).unwrap();
+            assert!(item.metadata_packet().is_some(), "non-default item stack is sent");
+            let text = world.displays.get(&text_id).unwrap();
+            assert!(text.metadata_packet().is_some(), "non-default text is sent");
+            assert_eq!(text.background_color, INITIAL_BACKGROUND);
+            let interaction = world.interactions.get(&interaction_id).unwrap();
+            assert!(interaction.metadata_packet().is_some(), "non-default response is sent");
+
+            world.save_world().unwrap();
+        }
+        let mut world = BlockWorld::with_storage(42, &dir);
+        assert_eq!(world.displays.len(), 3, "display entities survive a cold reopen");
+        assert_eq!(world.interactions.len(), 1, "interaction entities survive a cold reopen");
+        let kinds: Vec<DisplayKind> = world.displays.values().map(|d| d.kind).collect();
+        assert_eq!(kinds, vec![DisplayKind::Block, DisplayKind::Item, DisplayKind::Text]);
+        let block = world.displays.values().find(|d| d.kind == DisplayKind::Block).unwrap();
+        assert_eq!(block.pos, (8.5, 100.0, 8.5));
+        assert_eq!(block.block_state, 55);
+        let item = world.displays.values().find(|d| d.kind == DisplayKind::Item).unwrap();
+        assert_eq!(item.item.item, Some(stone));
+        assert_eq!(item.item.count, 2);
+        let text = world.displays.values().find(|d| d.kind == DisplayKind::Text).unwrap();
+        assert_eq!(text.text, "Hello");
+        assert_eq!(text.style_flags, FLAG_SHADOW);
+        assert_eq!(text.background_color, INITIAL_BACKGROUND);
+        let interaction = world.interactions.values().next().unwrap();
+        assert_eq!(interaction.pos, (8.5, 103.0, 8.5));
+        assert!(interaction.response);
+        assert_eq!(interaction.width, crate::display::Interaction::DEFAULT_WIDTH);
+        drop(world);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&dir).unwrap();
+        assert_ne!(resolved, temp);
+        assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn interaction_entity_records_interact_and_attack_actions() {
+        let mut world = BlockWorld::new(42);
+        world.get_or_generate(0, 0);
+        let key = 122;
+        let player_uuid = crate::crypt::offline_player_uuid("DisplayPlayer");
+        world.player_uuids.insert(key, player_uuid);
+        world.clock.game_time = 777;
+        assert!(world.spawn_interaction(crate::display::Interaction::new(0, (8.5, 100.0, 8.5), 0.0)));
+        let id = *world.interactions.keys().next().unwrap();
+
+        // `Interaction#interact` records the action and returns CONSUME.
+        assert!(world.interaction_interact(key, id, 0));
+        let interaction = world.interactions.get(&id).unwrap();
+        assert_eq!(
+            interaction.interaction,
+            Some(crate::display::PlayerAction { player: player_uuid, timestamp: 777 })
+        );
+        assert!(interaction.attack.is_none());
+
+        // `Interaction#skipAttackInteraction` records the attacker and returns
+        // `!getResponse()`.
+        assert!(world.interaction_skip_attack(key, id));
+        let interaction = world.interactions.get(&id).unwrap();
+        assert_eq!(
+            interaction.attack,
+            Some(crate::display::PlayerAction { player: player_uuid, timestamp: 777 })
+        );
+        assert!(!interaction.response, "default response is false so the attack is not skipped");
+
+        // A `response` entity reports `skipAttackInteraction == false`.
+        world.interactions.get_mut(&id).unwrap().response = true;
+        assert!(!world.interaction_skip_attack(key, id));
+
+        // Unknown ids and missing player UUIDs are refused.
+        assert!(!world.interaction_interact(key, 9999, 0));
+        assert!(!world.interaction_skip_attack(key, 9999));
+        let other = 123;
+        assert!(!world.interaction_interact(other, id, 0), "no UUID for the caller");
+    }
+
+    #[test]
+    fn display_and_interaction_entities_are_tracked_attack_targets() {
+        let mut world = BlockWorld::new(42);
+        world.get_or_generate(0, 0);
+        assert!(world.spawn_display(crate::display::DisplayEntity::new(0, (8.5, 100.0, 8.5), 0.0, crate::display::DisplayKind::Block)));
+        assert!(world.spawn_interaction(crate::display::Interaction::new(0, (8.5, 101.0, 8.5), 0.0)));
+        let display_id = *world.displays.keys().next().unwrap();
+        let interaction_id = *world.interactions.keys().next().unwrap();
+
+        for (id, expected) in [(display_id, 100.0), (interaction_id, 101.0)] {
+            let facts = world.attack_target_facts(1, id).expect("tracked target");
+            assert_eq!(facts.0, crate::attack_admission::AttackTargetClass::Other);
+            assert_eq!(facts.2, (8, expected as i32, 8));
+            // Both `Display` and `Interaction` are `Other` (a valid, tracked
+            // entity), so the attack is admitted and then deals no damage.
+            assert!(!facts.0.is_invalid_entity());
+        }
+        assert!(world.attack_target_facts(1, 9999).is_none(), "unknown ids are not tracked");
     }
 
     #[test]
