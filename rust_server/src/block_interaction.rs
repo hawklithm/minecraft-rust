@@ -8222,6 +8222,10 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
     /// `ServerPlayer.changeDimension` bookkeeping: move the player record to
     /// the destination dimension and position, resetting the transient
     /// per-dimension trackers the way the native entity replacement does.
+    pub(crate) fn owns_player_session(&self, key: u64, token: u64) -> bool {
+        self.player_session_tokens.get(&key).copied() == Some(token) && self.players.contains_key(&key)
+    }
+
     pub(crate) fn commit_dimension_travel(
         &mut self,
         key: u64,

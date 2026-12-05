@@ -778,14 +778,28 @@ impl ServerState {
             .dimension_for(lease)
     }
 
-    /// `Entity.changeDimension`: rebind this token's active dimension.
-    pub fn set_player_session_dimension(
+    /// Prepare the packet and commit session and World dimension under the admission lock.
+    pub(crate) fn commit_player_dimension_transfer<T>(
         &self,
         lease: &crate::session::PlayerSessionLease,
-        dimension: crate::storage::DimensionKey,
-    ) -> Result<(), String> {
-        self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner())
-            .set_dimension_for(lease, dimension)
+        from: crate::storage::DimensionKey,
+        to: crate::storage::DimensionKey,
+        position: (f64, f64, f64),
+        yaw: f32,
+        prepare: impl FnOnce(&crate::block_interaction::BlockWorld) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        if admission.is_draining() { return Err("server is stopping".into()); }
+        if admission.dimension_for(lease) != Some(from) { return Err("session is stale or changed dimension".into()); }
+        let mut worlds = self.world.lock().unwrap_or_else(|error| error.into_inner());
+        let world = worlds.legacy_overworld_mut();
+        if !world.owns_player_session(lease.runtime_key, lease.token) || world.player_dimension(lease.runtime_key) != from {
+            return Err("player runtime ownership or dimension changed".into());
+        }
+        let prepared = prepare(world)?;
+        admission.set_dimension_for(lease, to)?;
+        world.commit_dimension_travel(lease.runtime_key, to, position, yaw);
+        Ok(prepared)
     }
 
     /// Token-own the complete World cleanup, online-list removal and done
@@ -1017,6 +1031,51 @@ mod tests {
         assert_eq!(uuid_hex(&[
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
         ]), "00010203-0405-0607-0809-0a0b0c0d0e0f");
+    }
+
+    #[test]
+    fn dimension_transfer_commits_only_for_live_owner_after_packet_preparation() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd, TheNether};
+        let root = worldset_test_dir("transfer_atomic");
+        let state = player_session_test_state(&root);
+        let uuid = [0xAC; 16];
+        let key = 0xD170;
+        let profile = GameProfile { uuid, name: "TransferAtomic".into() };
+        let mut lease = state.new_player_session(uuid, key);
+        let prepared = state.world.lock().unwrap().prepare_player_session_state(uuid, &profile.name).unwrap();
+        lease.bind_prepared_dimension(prepared.dimension).unwrap();
+        let token = lease.token;
+        state.activate_player_session(&lease, &profile, "127.0.0.1:25565".parse().unwrap(),
+            |world| world.commit_player_session_state(key, token, &profile.name, uuid, prepared)).unwrap();
+        state.world.lock().unwrap().set_player_pos(key, (4.0, 70.0, 8.0));
+        let destination = (10.0, 80.0, 20.0);
+        assert!(state.commit_player_dimension_transfer(&lease, Overworld, TheEnd, destination, 90.0,
+            |_| Err::<(), _>("packet registry unavailable".into())).is_err());
+        assert!(state.commit_player_dimension_transfer(&lease, TheNether, TheEnd, destination, 90.0,
+            |_| Ok(())).is_err());
+        assert_eq!(state.player_session_dimension(&lease), Some(Overworld));
+        {
+            let world = state.world.lock().unwrap();
+            assert_eq!(world.player_dimension(key), Overworld);
+            assert_eq!(world.players[&key], (4.0, 70.0, 8.0));
+        }
+        assert_eq!(state.commit_player_dimension_transfer(&lease, Overworld, TheEnd, destination, 90.0,
+            |_| Ok("ready")).unwrap(), "ready");
+        assert_eq!(state.player_session_dimension(&lease), Some(TheEnd));
+        {
+            let world = state.world.lock().unwrap();
+            assert_eq!(world.player_dimension(key), TheEnd);
+            assert_eq!(world.players[&key], destination);
+        }
+        let stale = state.new_player_session(uuid, key);
+        assert!(state.commit_player_dimension_transfer(&stale, TheEnd, TheNether, (1.0, 2.0, 3.0), 0.0,
+            |_| Ok(())).is_err());
+        assert_eq!(state.player_session_dimension(&lease), Some(TheEnd));
+        assert_eq!(state.world.lock().unwrap().players[&key], destination);
+        drop(state);
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+        std::fs::remove_dir_all(resolved).unwrap();
     }
 
     #[test]

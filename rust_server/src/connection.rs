@@ -6450,12 +6450,8 @@ async fn perform_dimension_travel(
                 spawn.yaw,
             )
         };
-        {
-            let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
-            worlds.legacy_overworld_mut().commit_dimension_travel(player_key, to, position, yaw);
-        }
         return finish_dimension_transfer(
-            conn, state, lease, player_key, to, (position, yaw),
+            conn, state, lease, player_key, current_dimension, to, (position, yaw),
             sent_chunks, view_center, chunk_generation, movement_session, sim_player).await;
     }
     let approximate = travel::approximate_exit(request.from, to, entity);
@@ -6478,7 +6474,7 @@ async fn perform_dimension_travel(
         (corner, request.entry_axis)
     };
     let (position, yaw) = {
-        let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
+        let worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
         let rectangle = travel_portal_rectangle(&worlds, to, exit, exit_axis);
         let entry_rectangle = travel::PortalRectangle {
             min_corner: request.entry_portal,
@@ -6488,12 +6484,10 @@ async fn perform_dimension_travel(
         let offset = travel::relative_portal_position(entity, entry_rectangle, request.entry_axis);
         let resolved = travel::exit_transition(
             rectangle, request.entry_axis, exit_axis, offset, 0.6, 1.8);
-        worlds.legacy_overworld_mut().commit_dimension_travel(player_key, to, resolved.0, resolved.1);
         resolved
     };
-    state.set_player_session_dimension(lease, to).map_err(std::io::Error::other)?;
     finish_dimension_transfer(
-        conn, state, lease, player_key, to, (position, yaw),
+        conn, state, lease, player_key, current_dimension, to, (position, yaw),
         sent_chunks, view_center, chunk_generation, movement_session, sim_player).await
 }
 
@@ -6505,6 +6499,7 @@ async fn finish_dimension_transfer(
     state: &Arc<ServerState>,
     lease: &crate::session::PlayerSessionLease,
     player_key: u64,
+    from: crate::storage::DimensionKey,
     to: crate::storage::DimensionKey,
     resolved: ((f64, f64, f64), f32),
     sent_chunks: &mut std::collections::BTreeSet<(i32, i32)>,
@@ -6514,35 +6509,32 @@ async fn finish_dimension_transfer(
     sim_player: &mut Option<crate::simulation::SimPlayer>,
 ) -> Result<(), std::io::Error> {
     let (position, yaw) = resolved;
-    let _ = lease;
-    state.set_player_session_dimension(lease, to).map_err(std::io::Error::other)?;
-    let payload = {
-        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+    if player_key != lease.runtime_key { return Err(std::io::Error::other("player key does not own session")); }
+    let (payload, shared_spawn) = state.commit_player_dimension_transfer(lease, from, to, position, yaw, |world| {
         let seed = world.seed as i64;
         let mode = world.player_vitals(player_key).map_or(0, |v| v.game_mode.id());
         let metadata = crate::game_login::SpawnMetadata::for_dimension(&world.worldgen_plan, to);
-        let registry = &state.registry_snapshot.as_ref()
-            .map_err(|error| std::io::Error::other(error.clone()))?.context;
-        crate::game_login::encode_respawn_for_dimension(
+        let registry = &state.registry_snapshot.as_ref().map_err(|error| error.clone())?.context;
+        let payload = crate::game_login::encode_respawn_for_dimension(
             seed, mode, None, crate::death::KEEP_NOTHING, metadata, to, registry,
-        ).map_err(std::io::Error::other)?
-    };
-    let _ = conn.write_packet_plain(CB_RESPAWN, &payload).await;
-    let shared_spawn = state.world.lock().unwrap_or_else(|e| e.into_inner()).shared_spawn();
-    let _ = conn.write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION,
-        &crate::game_login::encode_set_default_spawn_position(&shared_spawn)).await;
+        )?;
+        Ok((payload, world.shared_spawn()))
+    }).map_err(std::io::Error::other)?;
+    conn.write_packet_plain(CB_RESPAWN, &payload).await?;
+    conn.write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION,
+        &crate::game_login::encode_set_default_spawn_position(&shared_spawn)).await?;
     movement_session.restart_client_load_timer_after_respawn();
     let pending = movement_session.begin_teleport(position, yaw, 0.0);
     *sim_player = Some(crate::simulation::SimPlayer::new(
         crate::core::Vec3::new(position.0, position.1, position.2)));
     let position_payload = crate::death::encode_player_position(
         pending.teleport_id, position, (0.0, 0.0, 0.0), yaw, 0.0, crate::death::RELATIVE_NONE);
-    let _ = conn.write_packet_plain(CB_PLAYER_POSITION, &position_payload).await;
+    conn.write_packet_plain(CB_PLAYER_POSITION, &position_payload).await?;
     sent_chunks.clear();
     *view_center = None;
     *chunk_generation = None;
-    let _ = conn.write_packet_plain(CB_GAME_EVENT,
-        &crate::worldclock::encode_game_event(13, 0.0)).await;
+    conn.write_packet_plain(CB_GAME_EVENT,
+        &crate::worldclock::encode_game_event(13, 0.0)).await?;
     Ok(())
 }
 
