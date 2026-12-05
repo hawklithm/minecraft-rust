@@ -2,6 +2,35 @@
 use crate::storage::DimensionKey;
 use crate::world_set::WorldSet;
 
+/// Handle an admitted player use on End TNT. The caller sends corrections and
+/// synchronizes inventory after this returns.
+pub(crate) fn try_end_tnt_use(world:&mut WorldSet,key:u64,hit:crate::block_interaction::BlockHit) -> bool {
+    if world.player_dimension(key)!=DimensionKey::TheEnd || world.end_block(hit.pos)!=crate::worldgen::block_id("tnt") { return false; }
+    let Some(inv)=world.inventories.get(&key) else { return false };
+    let slot=match hit.hand { 0=>inv.selected(), 1=>crate::inventory::SLOT_OFFHAND, _=>return false };
+    let held=inv.slot(slot);
+    let item=held.item.and_then(|id|crate::items::item_registry().name_of(id as usize));
+    if held.count==0 || !matches!(item,Some("flint_and_steel" | "fire_charge")) { return false; }
+    let mode=world.player_vitals(key).unwrap_or_default().game_mode;
+    if matches!(mode,crate::vitals::GameMode::Spectator | crate::vitals::GameMode::Adventure)
+        || matches!(world.game_rules.get("minecraft:tnt_explodes"),Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false))))
+        || (hit.pos.0 as f64+0.5).abs()>30_000_000.0 || (hit.pos.2 as f64+0.5).abs()>30_000_000.0 { return true; }
+    let lights=crate::connection::snapshot_dimension_light(world,DimensionKey::TheEnd,[(hit.pos.0>>4,hit.pos.2>>4)]);
+    if let Err(error)=world.set_end_block(hit.pos,crate::worldgen::AIR) { eprintln!("End TNT ignition failed: {error}"); }
+    if world.end_block(hit.pos)!=Some(crate::worldgen::AIR) { return true; }
+    let owner=world.player_entity_ids.get(&key).copied();
+    if !world.spawn_primed_tnt_in_dimension(hit.pos,owner,80,true,DimensionKey::TheEnd) { return true; }
+    world.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
+        crate::block_interaction::encode_block_update(hit.pos,crate::worldgen::AIR),hit.pos,DimensionKey::TheEnd);
+    crate::connection::broadcast_dimension_light_changes(world,DimensionKey::TheEnd,lights);
+    if mode!=crate::vitals::GameMode::Creative {
+        if item==Some("flint_and_steel") { world.hurt_hand_tool(key,hit.hand,1); }
+        else { world.consume_hand_item(key,hit.hand); }
+        crate::connection::queue_player_hands_equipment_update(world.legacy_overworld_mut(),key);
+    }
+    true
+}
+
 pub(crate) fn tick_end_tnt(world:&mut WorldSet) {
     let ids:Vec<_>=world.primed_tnt.iter().filter_map(|(&id,tnt)|
         (tnt.dimension==DimensionKey::TheEnd).then_some(id)).collect();
@@ -43,6 +72,47 @@ mod tests {
     use super::*;
     use crate::storage::DimensionKey::{Overworld,TheEnd};
     use crate::world_set::EndChunkRequest;
+
+    #[test]
+    fn end_tnt_player_use_consumes_correct_hand_and_respects_modes_and_rule() {
+        let root=std::env::temp_dir().join(format!("end_tnt_use_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        let EndChunkRequest::Generate(job)=world.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        world.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let pos=(8,100,8); let tnt=crate::worldgen::block_id("tnt").unwrap();
+        for (key,dimension) in [(1,TheEnd),(2,Overworld)] {
+            world.set_player_pos(key,(8.5,100.0,6.5)); world.test_set_player_dimension(key,dimension);
+            world.join_vitals(key); world.join_inventory(key); world.register_broadcast_listener(key);
+            world.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        world.player_entity_ids.insert(1,19);
+        let flint=crate::items::item_registry().id_of("flint_and_steel").unwrap() as u32;
+        let charge=crate::items::item_registry().id_of("fire_charge").unwrap() as u32;
+        let hit=crate::block_interaction::BlockHit { hand:0,pos,direction:2,click:(0.5,0.5,0.0),inside:false,world_border_hit:false,sequence:1 };
+        world.set_end_block(pos,tnt).unwrap();
+        world.inventories.get_mut(&1).unwrap().set_slot(0,crate::inventory::Stack::of(flint,1));
+        assert!(try_end_tnt_use(&mut world,1,hit));
+        assert_eq!(world.end_block(pos),Some(crate::worldgen::AIR));
+        assert_eq!(world.inventories[&1].slot(0).damage(),1);
+        assert!(world.primed_tnt.values().any(|entity|entity.dimension==TheEnd && entity.owner==Some(19) && entity.fuse==80));
+        assert!(world.take_broadcast(1).iter().any(|(id,_)|*id==crate::game_packets_data::CB_ADD_ENTITY));
+        assert!(world.take_broadcast(2).iter().all(|(id,_)|*id!=crate::game_packets_data::CB_ADD_ENTITY));
+        world.set_end_block(pos,tnt).unwrap();
+        world.inventories.get_mut(&1).unwrap().set_slot(crate::inventory::SLOT_OFFHAND,crate::inventory::Stack::of(charge,2));
+        assert!(try_end_tnt_use(&mut world,1,crate::block_interaction::BlockHit { hand:1,..hit }));
+        assert_eq!(world.inventories[&1].slot(crate::inventory::SLOT_OFFHAND).count,1);
+        world.set_end_block(pos,tnt).unwrap(); world.set_player_game_mode(1,crate::vitals::GameMode::Creative);
+        assert!(try_end_tnt_use(&mut world,1,crate::block_interaction::BlockHit { hand:1,..hit }));
+        assert_eq!(world.inventories[&1].slot(crate::inventory::SLOT_OFFHAND).count,1);
+        world.set_end_block(pos,tnt).unwrap();
+        world.apply_game_rule("tnt_explodes",Some("false")).unwrap();
+        let before=world.primed_tnt.len();
+        assert!(try_end_tnt_use(&mut world,1,hit));
+        assert_eq!(world.end_block(pos),Some(tnt)); assert_eq!(world.primed_tnt.len(),before);
+        assert!(!try_end_tnt_use(&mut world,2,hit));
+        drop(world); let _=std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn end_tnt_ticks_reload_explode_and_broadcast_in_its_dimension() {

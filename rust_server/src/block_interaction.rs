@@ -8812,7 +8812,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         self.consume_hand_item(key, 0)
     }
 
-    fn consume_hand_item(&mut self, key: u64, hand: u32) -> bool {
+    pub(crate) fn consume_hand_item(&mut self, key: u64, hand: u32) -> bool {
         let Some(inv) = self.inventories.get_mut(&key) else {
             return false;
         };
@@ -8841,7 +8841,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         self.hurt_hand_tool(key, 0, amount)
     }
 
-    fn hurt_hand_tool(&mut self, key: u64, hand: u32, amount: u32) -> Option<u32> {
+    pub(crate) fn hurt_hand_tool(&mut self, key: u64, hand: u32, amount: u32) -> Option<u32> {
         if amount == 0 {
             return None;
         }
