@@ -8454,7 +8454,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             // `MapItem.update` returns in the wrong dimension or for a map the
             // server no longer has stored.
             let Some(mut data) = self.map_registry.get(map_id).cloned() else { continue };
-            if data.dimension != dimension_name { continue; }
+            if data.dimension != dimension_name || data.locked { continue; }
             // The sample closures borrow `self` immutably while the map data is
             // cloned out, so the registry is written back after sampling.
             let sample = crate::maps::MapSample {
@@ -31062,6 +31062,16 @@ mod player_shift_input_tests {
         let mut count_offset = offset + 7;
         let colours_len = read_varint(&payload, &mut count_offset) as usize;
         assert_eq!(colours_len, width * height);
+
+        // A locked map never resamples terrain, even in its own dimension.
+        let mut locked = crate::maps::MapData::new("minecraft:overworld", 8, 8, 0);
+        locked.colors[0] = 42;
+        locked.lock();
+        world.map_registry.set(map_id, locked.clone());
+        world.tick_all_maps();
+        assert_eq!(world.map_registry.get(map_id), Some(&locked));
+        assert!(world.take_broadcast(key).iter().all(|(id, _)|
+            *id != crate::game_packets_data::CB_MAP_ITEM_DATA));
 
         // The map's own dimension differs from the player's: no update.
         world.map_registry.set(map_id, crate::maps::MapData::new("minecraft:the_nether", 8, 8, 0));
