@@ -228,17 +228,37 @@ impl ResolvedSkyStateCache {
             return 0;
         }
         let Some(chunk) = world.chunks.get(&chunk_pos) else { return 0 };
-        let Some((origin_x, origin_z)) = sky_chunk_origin(chunk_pos) else { return 0 };
+        if sky_chunk_origin(chunk_pos).is_none() { return 0; }
         let min_y = chunk.min_y();
         let height = chunk.sections.len() * 16;
         let mut states = Vec::with_capacity(height * 256);
-        for gy in 0..height {
-            for lz in 0..16 {
-                for lx in 0..16 {
-                    let world_x = origin_x + lx as i32;
-                    let world_z = origin_z + lz as i32;
-                    states.push(world.state_at((world_x, min_y + gy as i32, world_z)));
-                }
+        for (section_index, section) in chunk.sections.iter().enumerate() {
+            assert_eq!(section.blocks.len(), 4096, "loaded section has invalid block count");
+            assert_eq!(section.state_ids.len(), 4096, "loaded section has invalid state count");
+            for (index, (&id, &state)) in section.blocks.iter().zip(&section.state_ids).enumerate() {
+                let y = min_y + (section_index * 16 + index / 256) as i32;
+                states.push(if y < world.min_y() || y >= world.max_y() { 0 }
+                    else if crate::block_states::block_of_state(state) == Some(id) { state }
+                    else { crate::block_states::state_of(id) });
+            }
+        }
+        let index_of = |pos: Pos| -> Option<usize> {
+            if (pos.0 >> 4, pos.2 >> 4) != chunk_pos || pos.1 < world.min_y() || pos.1 >= world.max_y() { return None; }
+            let y = pos.1.checked_sub(min_y)?;
+            if y < 0 || y as usize >= height { return None; }
+            Some((y as usize * 16 + (pos.2 & 15) as usize) * 16 + (pos.0 & 15) as usize)
+        };
+        for (&pos, &age) in &world.crops.ages {
+            if let Some(index) = index_of(pos) {
+                let block = chunk.sections[index / 4096].blocks[index % 4096];
+                if let Some(state) = crate::crop_growth::state_for_native_random_tick_stage(block, age) { states[index] = state; }
+            }
+        }
+        // Explicit state overrides take precedence over crop ages, as in state_at.
+        for (&pos, &state) in &world.states {
+            if let Some(index) = index_of(pos) {
+                let block = chunk.sections[index / 4096].blocks[index % 4096];
+                if crate::block_states::block_of_state(state) == Some(block) { states[index] = state; }
             }
         }
         let resolved_count = states.len();
@@ -17013,6 +17033,33 @@ mod tests {
                 "production output must match every byte of the uncached sky field for {pos:?}");
         }
         assert!(world.sky_dirty.is_empty(), "valid centers must be consumed");
+    }
+
+    #[test]
+    fn resolved_sky_snapshot_matches_every_world_state_with_sparse_overrides() {
+        let mut world = BlockWorld::new(42);
+        world.chunks.insert((-1, 0), empty_light_chunk(-1, 0));
+        let wheat = crate::worldgen::block_id("wheat").unwrap();
+        let stone = crate::worldgen::block_id("stone").unwrap();
+        let wheat_pos = (-1, 80, 8);
+        let stale_pos = (-2, 81, 8);
+        let chunk = world.chunks.get_mut(&(-1, 0)).unwrap();
+        chunk.set_block_in_section(15, 80, 8, wheat);
+        chunk.set_block_in_section(14, 81, 8, stone);
+        // Include an invalid palette entry and a stale out-of-band override.
+        let local_y = (81 - chunk.min_y()) as usize;
+        let section = &mut chunk.sections[local_y / 16];
+        section.state_ids[crate::worldgen::WorldSection::index(14, local_y & 15, 8)] = u32::MAX;
+        world.states.insert(stale_pos, crate::block_states::state_of(wheat));
+        world.crops.set_age(wheat_pos, 5);
+        let mut cache = ResolvedSkyStateCache::default();
+        cache.resolve_chunk(&world, (-1, 0));
+        let (min_y, states) = &cache.chunks[&(-1, 0)];
+        for (index, &cached) in states.iter().enumerate() {
+            let pos = (-16 + (index & 15) as i32, *min_y + (index / 256) as i32, ((index >> 4) & 15) as i32);
+            assert_eq!(cached, world.state_at(pos), "{pos:?}");
+        }
+        assert_eq!(states.len(), crate::worldgen::SECTION_COUNT * 4096);
     }
 
     #[test]
