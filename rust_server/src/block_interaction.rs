@@ -1268,8 +1268,11 @@ pub struct BlockWorld {
     pub xp_orbs: std::collections::BTreeMap<u32, crate::xp_orb::ExperienceOrb>,
     pub(crate) primed_tnt: std::collections::BTreeMap<u32, crate::primed_tnt::PrimedTnt>,
     pub(crate) primed_tnt_dirty: bool,
-    pub(crate) end_crystals: std::collections::BTreeMap<u32, crate::end_crystal::EndCrystal>,
+pub(crate) end_crystals: std::collections::BTreeMap<u32, crate::end_crystal::EndCrystal>,
     pub(crate) end_crystals_dirty: bool,
+    /// MC30 decorative entities: live armor stands (`ArmorStand`), id -> stand.
+    pub(crate) armor_stands: std::collections::BTreeMap<u32, crate::armor_stand::ArmorStand>,
+    pub(crate) armor_stands_dirty: bool,
     pub(crate) ender_pearls: std::collections::BTreeMap<u32, crate::projectile::ThrownPearl>,
     pub(crate) ender_pearls_dirty: bool,
     /// Autosave gate for the XP-orb entity sidecar, including when the last orb
@@ -1614,8 +1617,80 @@ impl BlockWorld {
         self.broadcast_entity(crate::game_packets_data::CB_ADD_ENTITY, crystal.add_packet(), crystal.pos, 160.0);
         if let Some(data) = crystal.metadata() { self.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_DATA, data, crystal.pos, 160.0); }
         self.end_crystals.insert(id, crystal);
-        self.end_crystals_dirty = true;
+self.end_crystals_dirty = true;
         true
+    }
+
+    /// `ArmorStandItem.useOn` placement. The DOWN face fails, the placement
+    /// cell is the `BlockPlaceContext` clicked position (or its neighbour when
+    /// the clicked block is not replaceable), and the entity box must be free
+    /// of blocks and entities before the stand appears.
+    pub fn use_armor_stand_item(&mut self, clicked: Pos, face: u8, player_yaw: f32) -> bool {
+        if face == 0 {
+            return false; // `Direction.DOWN` -> FAIL
+        }
+        let (dx, dy, dz) = match face {
+            1 => (0, 1, 0),
+            2 => (0, 0, -1),
+            3 => (0, 0, 1),
+            4 => (-1, 0, 0),
+            5 => (1, 0, 0),
+            _ => return false,
+        };
+        let replaceable = self.block(clicked).is_none_or(|id| {
+            id == crate::worldgen::AIR || crate::worldgen::is_fluid(id)
+        });
+        let target = if replaceable { clicked } else { (clicked.0 + dx, clicked.1 + dy, clicked.2 + dz) };
+        self.spawn_armor_stand(target, crate::armor_stand::placement_yaw(player_yaw))
+    }
+
+    /// Spawn one armor stand at the bottom-centre of `cell`. Mirrors
+    /// `ArmorStandItem.useOn`'s `noCollision` + `getEntities(..., box)` gate and
+    /// queues CB 1 + CB 101 + CB 104 plus the `entity.armor_stand.place` sound.
+    pub fn spawn_armor_stand(&mut self, cell: Pos, yaw: f32) -> bool {
+        let pos = (cell.0 as f64 + 0.5, cell.1 as f64, cell.2 as f64 + 0.5);
+        let mut stand = crate::armor_stand::ArmorStand::new(0, pos, yaw);
+        let bounds = stand.bounds();
+        if !self.armor_stand_space_clear(cell, &bounds) {
+            return false;
+        }
+        stand.id = self.take_entity_id();
+        if !stand.validate() {
+            return false;
+        }
+        self.broadcast_entity(crate::game_packets_data::CB_ADD_ENTITY, stand.add_packet(), pos, 160.0);
+        if let Some(data) = stand.metadata_packet() {
+            self.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_DATA, data, pos, 160.0);
+        }
+        self.broadcast_entity(crate::game_packets_data::CB_SET_EQUIPMENT, stand.equipment_packet(), pos, 160.0);
+        if let Some(sound) = crate::sound_particle::sound_holder_wire_id("entity.armor_stand.place") {
+            let seed = self.sound_seed_generator.next_long();
+            let packet = crate::game_packets_extra::encode_sound(sound, 4, pos, 0.75, 0.8, seed);
+            self.broadcast_entity(crate::game_packets_data::CB_SOUND, packet, pos, 16.0);
+        }
+        self.armor_stands.insert(stand.id, stand);
+        self.armor_stands_dirty = true;
+        true
+    }
+
+    /// `Level#noCollision(box)` plus `Level#getEntities(null, box).isEmpty()`.
+    fn armor_stand_space_clear(&self, cell: Pos, bounds: &crate::core::Aabb) -> bool {
+        const WIDTH: f32 = 0.5;
+        const HEIGHT: f32 = 1.975;
+        if !crate::mob_spawn::no_collision(self, cell, WIDTH, HEIGHT) {
+            return false;
+        }
+        !(self.players.values().any(|&pos| bounds.intersects(&player_aabb(pos)))
+            || self.mobs.values().any(|mob| bounds.intersects(&mob_aabb(mob.pos(), mob.entity_type)))
+            || self.minecarts.values().any(|cart| bounds.intersects(&minecart_aabb(cart.pos())))
+            || self.dropped_items.values().any(|item| bounds.intersects(&item_entity_aabb(item.pos)))
+            || self.projectiles.values().any(|arrow| bounds.intersects(&arrow_aabb((arrow.x, arrow.y, arrow.z))))
+            || self.xp_orbs.values().any(|orb| bounds.intersects(&xp_orb_aabb((orb.x, orb.y, orb.z))))
+            || self.primed_tnt.values().any(|tnt| bounds.intersects(&crate::core::Aabb::new(
+                tnt.pos.0 - 0.49, tnt.pos.1, tnt.pos.2 - 0.49,
+                tnt.pos.0 + 0.49, tnt.pos.1 + 0.98, tnt.pos.2 + 0.49)))
+            || self.end_crystals.values().any(|crystal| bounds.intersects(&crystal.bounds()))
+            || self.armor_stands.values().any(|stand| bounds.intersects(&stand.bounds())))
     }
 
     fn spawn_primed_tnt(&mut self, pos: Pos, owner: Option<u32>, fuse: i32, play_sound: bool) -> bool {
@@ -1721,8 +1796,10 @@ impl BlockWorld {
             xp_orbs: std::collections::BTreeMap::new(),
             primed_tnt: std::collections::BTreeMap::new(),
             primed_tnt_dirty: false,
-            end_crystals: std::collections::BTreeMap::new(),
+end_crystals: std::collections::BTreeMap::new(),
             end_crystals_dirty: false,
+            armor_stands: std::collections::BTreeMap::new(),
+            armor_stands_dirty: false,
             ender_pearls: std::collections::BTreeMap::new(),
             ender_pearls_dirty: false,
             xp_orbs_dirty: false,
@@ -10543,9 +10620,16 @@ impl BlockWorld {
             pearl.id = world.take_entity_id();
             world.ender_pearls.insert(pearl.id, pearl);
         }
-        for mut crystal in crate::storage::WorldStorage::load_end_crystals(storage.root())? {
+for mut crystal in crate::storage::WorldStorage::load_end_crystals(storage.root())? {
             crystal.id = world.take_entity_id();
             world.end_crystals.insert(crystal.id, crystal);
+        }
+        for mut stand in crate::storage::WorldStorage::load_armor_stands(
+            storage.root(),
+            world.component_context.as_ref(),
+        )? {
+            stand.id = world.take_entity_id();
+            world.armor_stands.insert(stand.id, stand);
         }
         // `ServerLevel` restores the map index and every map file under
         // `data/maps/` before the world becomes live.
@@ -11279,7 +11363,8 @@ impl BlockWorld {
             .collect();
         let xp_orbs: Vec<_> = self.xp_orbs.values().copied().collect();
         let primed_tnt: Vec<_> = self.primed_tnt.values().cloned().collect();
-        let end_crystals: Vec<_> = self.end_crystals.values().cloned().collect();
+let end_crystals: Vec<_> = self.end_crystals.values().cloned().collect();
+        let armor_stands: Vec<_> = self.armor_stands.values().cloned().collect();
         let ender_pearls: Vec<_> = self.ender_pearls.values().cloned().collect();
         let dropped_items: Vec<_> = self.dropped_items.values().cloned().collect();
         // The persisted settings carry the live size; a still-running lerp keeps
@@ -11335,8 +11420,10 @@ impl BlockWorld {
         self.xp_orbs_dirty = false;
         storage.save_ender_pearls(&ender_pearls)?;
         self.ender_pearls_dirty = false;
-        storage.save_end_crystals(&end_crystals)?;
+storage.save_end_crystals(&end_crystals)?;
         self.end_crystals_dirty = false;
+        storage.save_armor_stands(&armor_stands)?;
+        self.armor_stands_dirty = false;
         storage.save_primed_tnt(&primed_tnt)?;
         self.primed_tnt_dirty = false;
         storage.save_dropped_items(&dropped_items)?;
@@ -11560,7 +11647,8 @@ impl BlockWorld {
             || (self.dirty_chunks.is_empty()
                 && !self.xp_orbs_dirty
                 && !self.ender_pearls_dirty
-                && !self.end_crystals_dirty
+&& !self.end_crystals_dirty
+                && !self.armor_stands_dirty
                 && !self.primed_tnt_dirty
                 && !self.furnaces_dirty
                 && !self.brewing_stands_dirty
@@ -15813,7 +15901,21 @@ impl PlayerInteraction {
         if held_item_name == "end_crystal" {
             if self.player_key.and_then(|key| world.player_vitals(key))
                 .is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return Vec::new(); }
-            if world.place_end_crystal(hit.pos) && !self.creative {
+if world.place_end_crystal(hit.pos) && !self.creative {
+                if let Some(key) = self.player_key { world.consume_hand_item(key, hit.hand); }
+            }
+            return Vec::new();
+        }
+        if held_item_name == "armor_stand" {
+            if self.player_key.and_then(|key| world.player_vitals(key))
+                .is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return Vec::new(); }
+            let yaw = self.player_key
+                .and_then(|key| world.player_rot.get(&key))
+                .map(|rot| rot.0)
+                .unwrap_or(0.0);
+            // `ArmorStandItem.useOn` always `itemStack.shrink(1)`, in creative
+            // too — the held stack is authoritative on the server.
+            if world.use_armor_stand_item(hit.pos, hit.direction, yaw) {
                 if let Some(key) = self.player_key { world.consume_hand_item(key, hit.hand); }
             }
             return Vec::new();
@@ -18030,7 +18132,95 @@ mod tests {
         drop(world);
         let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let resolved = std::fs::canonicalize(&root).unwrap();
-        assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
+assert_ne!(resolved, temp); assert!(resolved.starts_with(temp));
+        std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn armor_stand_item_placement_publishes_and_survives_cold_reload() {
+        use crate::armor_stand::{
+            placement_yaw, Rotations, CLIENT_FLAG_SHOW_ARMS, POSE_HEAD, SLOT_HEAD,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "re_minecraft_armor_stand_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let base = (8, 99, 8);
+        let key = 78;
+        let helmet = crate::items::item_registry().id_of("iron_helmet").unwrap() as u32;
+        {
+            let mut world = BlockWorld::with_storage(42, &root);
+            world.get_or_generate(0, 0);
+            world.set_block(base, crate::worldgen::STONE);
+            for y in 100..=102 {
+                world.set_block((8, y, 8), crate::worldgen::AIR);
+            }
+            world.set_player_pos(key, (8.5, 100.0, 6.5));
+            world.set_player_tracked_chunks(key, &[(0, 0)].into_iter().collect());
+            world.register_broadcast_listener(key);
+            world.join_vitals(key);
+            world.set_player_rot(key, 0.0, 0.0);
+            let item = crate::items::item_registry().id_of("armor_stand").unwrap() as u32;
+            world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(item, 2));
+            let mut action = PlayerInteraction::new();
+            action.player_key = Some(key);
+            let hit = BlockHit {
+                hand: 0,
+                pos: base,
+                direction: DIR_UP,
+                click: (0.5, 1.0, 0.5),
+                inside: false,
+                world_border_hit: false,
+                sequence: 1,
+            };
+            action.handle_use_item_on(&mut world, hit);
+            assert_eq!(world.armor_stands.len(), 1);
+            assert_eq!(world.inventories[&key].held().count, 1, "useOn shrinks exactly one item");
+            let stand = world.armor_stands.values().next().unwrap();
+            assert_eq!(stand.pos, (8.5, 100.0, 8.5));
+            assert_eq!(stand.yaw, placement_yaw(0.0));
+            assert_eq!(stand.flags, 0);
+            assert_eq!(stand.equipment.iter().filter(|stack| stack.is_empty()).count(), 6);
+            let packets = world.take_broadcast(key);
+            assert!(
+                packets.iter().any(|(id, payload)| *id == crate::game_packets_data::CB_ADD_ENTITY
+                    && payload.len() > 8),
+                "CB 1 spawn must reach viewers"
+            );
+            assert!(
+                packets.iter().any(|(id, _)| *id == crate::game_packets_data::CB_SET_EQUIPMENT),
+                "CB 104 equipment must be sent on spawn"
+            );
+            // The occupied box rejects a second stand and does not consume an item.
+            action.handle_use_item_on(&mut world, hit);
+            assert_eq!(world.armor_stands.len(), 1);
+            assert_eq!(world.inventories[&key].held().count, 1);
+            let id = *world.armor_stands.keys().next().unwrap();
+            let stand = world.armor_stands.get_mut(&id).unwrap();
+            stand.set_flag(CLIENT_FLAG_SHOW_ARMS, true);
+            stand.pose[POSE_HEAD] = Rotations::new(10.0, 20.0, 30.0);
+            stand.equipment[SLOT_HEAD] = crate::inventory::Stack::of(helmet, 1);
+            world.armor_stands_dirty = true;
+            world.save_world().unwrap();
+        }
+        let mut world = BlockWorld::with_storage(42, &root);
+        assert_eq!(world.armor_stands.len(), 1);
+        let stand = world.armor_stands.values().next().unwrap();
+        assert_eq!(stand.pos, (8.5, 100.0, 8.5));
+        assert_eq!(stand.yaw, placement_yaw(0.0));
+        assert!(stand.show_arms());
+        assert_eq!(stand.pose[POSE_HEAD], Rotations::new(10.0, 20.0, 30.0));
+        assert_eq!(stand.equipment[SLOT_HEAD].item, Some(helmet));
+        assert_eq!(stand.equipment[SLOT_HEAD].count, 1);
+        drop(world);
+        let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let resolved = std::fs::canonicalize(&root).unwrap();
+        assert_ne!(resolved, temp);
+        assert!(resolved.starts_with(temp));
         std::fs::remove_dir_all(resolved).unwrap();
     }
 

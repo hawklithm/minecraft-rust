@@ -2801,6 +2801,73 @@ impl WorldStorage {
         }).collect()
     }
 
+/// Persist armor stands with the native entity fields this runtime owns
+    /// (`id`, `Pos`, `Rotation`) plus `ArmorStand.saveAdditional`'s flags,
+    /// disabled slots, `Pose` and `Equipment` compounds.
+    pub fn save_armor_stands(
+        &self,
+        stands: &[crate::armor_stand::ArmorStand],
+    ) -> Result<(), String> {
+        let mut entries = Vec::with_capacity(stands.len());
+        for stand in stands {
+            entries.push(Tag::Compound(stand.to_nbt(self.component_context.as_ref())?));
+        }
+        let mut root = Compound::new();
+        root.put_list("entities", entries);
+        let raw = nbt::to_bytes_checked(&root, "")
+            .map_err(|error| format!("encode armor stand NBT: {error:?}"))?;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).map_err(|error| error.to_string())?;
+        let gz = encoder.finish().map_err(|error| error.to_string())?;
+        install_component_file(
+            &self.root().join("armor_stands.dat"),
+            &gz,
+            Some(&self.root().join("armor_stands.dat_old")),
+        )
+    }
+
+    /// Load the armor-stand sidecar. A missing file means no stands; runtime
+    /// ids are assigned by the caller.
+    pub fn load_armor_stands(
+        root: &Path,
+        context: &impl component_core::persistent::RegistryIds,
+    ) -> Result<Vec<crate::armor_stand::ArmorStand>, String> {
+        let path = root.join("armor_stands.dat");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err(format!("armor stand sidecar is too large: {}", path.display()));
+        }
+        let mut decoder = std::io::Read::take(
+            flate2::read::GzDecoder::new(&bytes[..]),
+            64 * 1024 * 1024 + 1,
+        );
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut raw)
+            .map_err(|error| format!("decompress {}: {error}", path.display()))?;
+        if raw.len() > 64 * 1024 * 1024 {
+            return Err(format!("armor stand NBT is too large: {}", path.display()));
+        }
+        let (_, root) = nbt::from_bytes_utf16(&raw)
+            .map_err(|error| format!("parse {}: {error:?}", path.display()))?;
+        let entries = root
+            .get_list("entities")
+            .ok_or("armor stand sidecar is missing entities")?;
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let Tag::Compound(entry) = entry else {
+                    return Err(format!("armor stand entry {index} must be a compound"));
+                };
+                crate::armor_stand::ArmorStand::from_nbt(entry, context)
+            })
+            .collect()
+    }
+
     /// Read the saved entities. A missing file means an empty entity list.
     pub fn load_experience_orbs(root: &Path) -> Vec<crate::xp_orb::PersistedExperienceOrb> {
         let Ok(raw) = std::fs::read(root.join("experience_orbs.dat")) else {

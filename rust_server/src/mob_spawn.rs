@@ -838,7 +838,7 @@ fn is_valid_empty_spawn_block(
 /// use verified native collision boxes; other contextual states preserve this
 /// caller's existing solid-block fallback until its entity/world context is
 /// modeled.
-fn no_collision(world: &BlockWorld, pos: Pos, width: f32, height: f32) -> bool {
+pub(crate) fn no_collision(world: &BlockWorld, pos: Pos, width: f32, height: f32) -> bool {
     let x0 = pos.0 as f64 + 0.5 - width as f64 / 2.0;
     let x1 = pos.0 as f64 + 0.5 + width as f64 / 2.0;
     let z0 = pos.2 as f64 + 0.5 - width as f64 / 2.0;

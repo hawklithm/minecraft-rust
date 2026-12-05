@@ -123,6 +123,7 @@ mod crafting_data;
 mod recipe_advancement_data;
 mod stonecutting_data;
 mod armor_data;
+mod armor_stand;
 mod damage_tags_data;
 mod furnace;
 mod brewing;
