@@ -16172,6 +16172,10 @@ impl PlayerInteraction {
     /// `Player.isWithinBlockInteractionRange(BlockPos, 1.0)` for the currently
     /// modeled standing pose and Native default block interaction range.
     pub(crate) fn within_interaction_reach(&self, world: &BlockWorld, pos: Pos) -> bool {
+        self.within_interaction_reach_margin(world,pos,1.0)
+    }
+
+    pub(crate) fn within_interaction_reach_margin(&self, world: &BlockWorld, pos: Pos, margin:f64) -> bool {
         let Some(player) = self.player_key.and_then(|key| world.players.get(&key)) else {
             return false;
         };
@@ -16187,7 +16191,7 @@ impl PlayerInteraction {
         let dx = (x as f64 - eye.0).max(0.0).max(eye.0 - (x as f64 + 1.0));
         let dy = (y as f64 - eye.1).max(0.0).max(eye.1 - (y as f64 + 1.0));
         let dz = (z as f64 - eye.2).max(0.0).max(eye.2 - (z as f64 + 1.0));
-        let range = PLAYER_BLOCK_INTERACTION_RANGE + 1.0; // Native server callers pass margin=1.0.
+        let range = PLAYER_BLOCK_INTERACTION_RANGE + margin;
         dx * dx + dy * dy + dz * dz < range * range
     }
 
