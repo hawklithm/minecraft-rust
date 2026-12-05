@@ -3276,12 +3276,8 @@ async fn configuration_stage(
                 // defaults, so a fresh join stays byte-identical to pre-E73.
                 let vitals = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                    // E74: 存档里是 0 血（上一轮被打死且还没实现 CB 75）→ 先复活，
-                    // 否则玩家一进来就是"死的但还能动"。
-                    world.join_vitals(player_key); // 先从盘里读一次
-                    if world.player_vitals(player_key).map_or(false, |v| v.is_dead()) {
-                        world.respawn_player(player_key);
-                    }
+                    // Preserve a saved death until the client's respawn request;
+                    // respawning here could apply Overworld coordinates in another level.
                     let vitals = *world.join_vitals(player_key);
                     (!vitals.is_client_default()).then(|| {
                         crate::vitals::changed_packets(&crate::vitals::Vitals::default(), &vitals)
@@ -4281,33 +4277,24 @@ async fn configuration_stage(
             Ok(Ok(Some((SB_CLIENT_COMMAND, payload)))) if game_entered => {
                 let action = crate::death::decode_client_command(&payload);
                 if action == Some(crate::death::CLIENT_COMMAND_PERFORM_RESPAWN) {
-                    let respawn = {
-                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
-                        let restored = world.respawn_player(player_key);
+                    let respawn = state.commit_player_respawn(lease, |world| {
+                        let dimension = crate::storage::DimensionKey::Overworld;
                         let seed = world.seed as i64;
                         let mode = world.player_vitals(player_key).map_or(0, |v| v.game_mode.id());
                         let last_death = world.death_global_position(player_key);
-                        let dimension=world.player_dimension(player_key);
-                        let metadata=crate::game_login::SpawnMetadata::for_dimension(&world.worldgen_plan,dimension);
-                        let target = world.players.get(&player_key).copied();
-                        let rotation = world.player_rot.get(&player_key).copied();
-                        restored.then_some((seed, mode, last_death, metadata, target, rotation, dimension))
-                    };
-                    if let Some((seed, mode, last_death, metadata, target, rotation, dimension)) = respawn {
-                        if state.player_session_dimension(lease) != Some(dimension) {
-                            return Err(std::io::Error::other("player runtime and session dimensions differ during respawn"));
-                        }
-                        let registry=&state.registry_snapshot.as_ref().map_err(|error|std::io::Error::other(error.clone()))?.context;
+                        let metadata = crate::game_login::SpawnMetadata::for_dimension(&world.worldgen_plan, dimension);
+                        let registry = &state.registry_snapshot.as_ref().map_err(|error| error.clone())?.context;
                         let payload = crate::game_login::encode_respawn_for_dimension(
                             seed, mode, last_death.as_ref().map(|(dimension, pos)| (dimension.as_str(), *pos)),
                             crate::death::KEEP_NOTHING, metadata, dimension, registry,
-                        ).map_err(std::io::Error::other)?;
-                        let _ = conn.write_packet_plain(CB_RESPAWN, &payload).await;
-                        let shared_spawn = state.world.lock().unwrap_or_else(|e| e.into_inner()).shared_spawn();
-                        let _ = conn.write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION,
-                            &crate::game_login::encode_set_default_spawn_position(&shared_spawn)).await;
+                        )?;
+                        Ok((payload, world.shared_spawn()))
+                    }).map_err(std::io::Error::other)?;
+                    if let Some(((payload, shared_spawn), target, (yaw, pitch))) = respawn {
+                        conn.write_packet_plain(CB_RESPAWN, &payload).await?;
+                        conn.write_packet_plain(CB_SET_DEFAULT_SPAWN_POSITION,
+                            &crate::game_login::encode_set_default_spawn_position(&shared_spawn)).await?;
                         movement_session.restart_client_load_timer_after_respawn();
-                        let (Some(target), Some((yaw, pitch))) = (target, rotation) else { continue };
                         let pending = movement_session.begin_teleport(target, yaw, pitch);
                         let respawn_vec = Vec3::new(target.0, target.1, target.2);
                         sim_player = Some(crate::simulation::SimPlayer::new(respawn_vec));
@@ -4324,6 +4311,7 @@ async fn configuration_stage(
                         // 位置变了 → 区块视图必须重建（下一次 tick 重新发 25 块）。
                         sent_chunks.clear();
                         view_center = None;
+                        chunk_generation = None;
                         // Native PlayerList.respawn -> sendLevelInfo restarts
                         // client loading before the replacement chunk stream.
                         let _ = conn.write_packet_plain(CB_GAME_EVENT,
@@ -18411,7 +18399,7 @@ mod shutdown_socket_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn reconnect_in_saved_end_streams_end_login_and_chunks() {
+    async fn reconnect_in_saved_end_streams_and_respawns_in_overworld() {
         use crate::storage::DimensionKey;
         let root = std::env::temp_dir().join(format!("minecraft_end_reconnect_{}_{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -18426,7 +18414,7 @@ mod shutdown_socket_tests {
             worlds.component_context = snapshot.context.clone();
             let mut player = crate::storage::StoredPlayer::default();
             player.dimension = DimensionKey::TheEnd; player.pos = Some((8.5,100.0,8.5));
-            player.rotation = Some((30.0,10.0));
+            player.rotation = Some((30.0,10.0)); player.vitals.health = 0.0;
             worlds.storage.as_mut().unwrap().save_player_uuid(&uuid,&player).unwrap();
         }
         let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
@@ -18469,6 +18457,26 @@ mod shutdown_socket_tests {
         assert_eq!(worlds.player_dimension(key),DimensionKey::TheEnd);
         assert_eq!(worlds.players[&key],(8.5,100.0,8.5));
         assert!(worlds.chunks.is_empty(),"reconnect must not generate an Overworld chunk");
+        drop(worlds);
+        loop {
+            let (id,payload)=tokio::time::timeout(std::time::Duration::from_secs(60),read_client_frame(&mut peer,true,threshold)).await.unwrap();
+            if id==CB_KEEP_ALIVE { peer.write_all(&client_frame(true,threshold,SB_KEEP_ALIVE,&payload)).await.unwrap(); }
+            if id==CB_PLAYER_POSITION { break; }
+        }
+        assert!(state.world.lock().unwrap().player_vitals(key).unwrap().is_dead(), "dead state survives login until respawn request");
+        peer.write_all(&client_frame(true,threshold,SB_CLIENT_COMMAND,&[0])).await.unwrap();
+        let mut respawn_seen=false;
+        loop {
+            let (id,payload)=tokio::time::timeout(std::time::Duration::from_secs(60),read_client_frame(&mut peer,true,threshold)).await.unwrap();
+            if id==CB_KEEP_ALIVE { peer.write_all(&client_frame(true,threshold,SB_KEEP_ALIVE,&payload)).await.unwrap(); }
+            if id==CB_RESPAWN {
+                let mut off=0; assert_eq!(p::read_varint(&payload,&mut off),0);
+                assert_eq!(p::read_string(&payload,&mut off),"minecraft:overworld"); respawn_seen=true;
+            } else if respawn_seen && id==CB_PLAYER_POSITION { break; }
+        }
+        let worlds=state.world.lock().unwrap();
+        assert_eq!(worlds.player_dimension(key),DimensionKey::Overworld);
+        assert!(!worlds.player_vitals(key).unwrap().is_dead());
         drop(worlds); shutdown_tx.send_replace(true); drop(peer);
         tokio::time::timeout(std::time::Duration::from_secs(15),server).await.unwrap().unwrap().unwrap();
         drop(state); let _ = std::fs::remove_dir_all(root);

@@ -793,6 +793,36 @@ impl ServerState {
         Ok(prepared)
     }
 
+    /// Replace a dead player at its currently supported Overworld respawn point.
+    /// Packet preparation is fallible and happens before session/world mutation.
+    pub(crate) fn commit_player_respawn<T>(
+        &self, lease: &crate::session::PlayerSessionLease,
+        prepare: impl FnOnce(&crate::block_interaction::BlockWorld) -> Result<T, String>,
+    ) -> Result<Option<(T, (f64, f64, f64), (f32, f32))>, String> {
+        use crate::storage::DimensionKey;
+        let mut admission = self.admission_mutex.lock().unwrap_or_else(|error| error.into_inner());
+        if admission.is_draining() { return Err("server is stopping".into()); }
+        let from = admission.dimension_for(lease).ok_or("session is stale or not active")?;
+        let mut worlds = self.world.lock().unwrap_or_else(|error| error.into_inner());
+        let world = worlds.legacy_overworld_mut();
+        if !world.owns_player_session(lease.runtime_key, lease.token) || world.player_dimension(lease.runtime_key) != from {
+            return Err("player runtime ownership or dimension changed".into());
+        }
+        if world.player_vitals(lease.runtime_key).is_none_or(|v| !v.is_dead()) { return Ok(None); }
+        if DimensionKey::from_resource_location(&world.shared_spawn().dimension)? != DimensionKey::Overworld {
+            return Err("respawn into a non-Overworld shared spawn is not implemented".into());
+        }
+        let prepared = prepare(world)?;
+        admission.set_dimension_for(lease, DimensionKey::Overworld)?;
+        assert!(world.respawn_player(lease.runtime_key), "vitals were checked while holding the world lock");
+        let position = world.players[&lease.runtime_key];
+        let rotation = world.player_rot[&lease.runtime_key];
+        if from != DimensionKey::Overworld {
+            world.commit_dimension_travel(lease.runtime_key, DimensionKey::Overworld, position, rotation.0);
+        }
+        Ok(Some((prepared, position, rotation)))
+    }
+
     /// Token-own the complete World cleanup, online-list removal and done
     /// notification. A stale connection cannot remove a replacement session.
     pub fn finish_player_session<T>(
@@ -1208,6 +1238,43 @@ mod tests {
         let _ = std::fs::remove_file(resolved.parent().unwrap()
             .join(format!(".{world_name}.rust-local-server.lock")));
         std::fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn respawn_from_other_dimensions_commits_world_and_session_together() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd, TheNether};
+        for dimension in [TheEnd, TheNether] {
+            let root = worldset_test_dir("dimension_respawn");
+            let state = player_session_test_state(&root);
+            let uuid = [0xAE; 16]; let key = 0xABCD;
+            let profile = GameProfile { uuid, name: "RespawnDimension".into() };
+            let mut lease = state.new_player_session(uuid, key);
+            let prepared = state.world.lock().unwrap().prepare_player_session_state(uuid, &profile.name).unwrap();
+            lease.bind_prepared_dimension(prepared.dimension).unwrap();
+            let token = lease.token; let name = profile.name.clone();
+            state.activate_player_session(&lease, &profile, "127.0.0.1:25565".parse().unwrap(),
+                move |world| world.commit_player_session_state(key,token,&name,uuid,prepared)).unwrap();
+            state.world.lock().unwrap().set_player_pos(key,(8.5,100.0,8.5));
+            state.commit_player_dimension_transfer(&lease,Overworld,dimension,(8.5,100.0,8.5),0.0, |_| Ok(())).unwrap();
+            assert!(state.commit_player_respawn(&lease, |_| Ok(())).unwrap().is_none(), "living player cannot respawn");
+            state.world.lock().unwrap().join_vitals(key).health = 0.0;
+            assert!(state.commit_player_respawn::<()>(&lease, |_| Err("encoding failed".into())).is_err());
+            assert_eq!(state.player_session_dimension(&lease),Some(dimension));
+            assert!(state.world.lock().unwrap().player_vitals(key).unwrap().is_dead());
+            let (prepared,position,rotation) = state.commit_player_respawn(&lease, |_| Ok(17)).unwrap().unwrap();
+            assert_eq!(prepared,17); assert_eq!(state.player_session_dimension(&lease),Some(Overworld));
+            let worlds = state.world.lock().unwrap();
+            assert_eq!(worlds.player_dimension(key),Overworld); assert_eq!(worlds.players[&key],position);
+            assert_eq!(worlds.player_rot[&key],rotation); assert!(!worlds.player_vitals(key).unwrap().is_dead());
+            drop(worlds);
+            let cleanup = state.finish_player_session(&lease, |world,_| world.leave_player_session(key,token,true)).unwrap().unwrap();
+            assert!(cleanup.save_error.is_none()); drop(state);
+            let resolved = std::fs::canonicalize(&root).unwrap();
+            assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+            let name=resolved.file_name().unwrap().to_string_lossy();
+            let _=std::fs::remove_file(resolved.parent().unwrap().join(format!(".{name}.rust-local-server.lock")));
+            std::fs::remove_dir_all(resolved).unwrap();
+        }
     }
 
     #[test]
