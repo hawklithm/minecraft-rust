@@ -8102,6 +8102,10 @@ pub async fn run_world_ticker(
                 let log_entries = world.broadcast_log.len();
                 let timings = world.sim_phase_timings;
                 drop(world);
+                // `ServerFunctionManager.tick`: the `#minecraft:tick` tag runs
+                // every server tick. It is executed outside the world lock so a
+                // function command can take the lock itself.
+                run_function_tag(&state, crate::function::TICK_FUNCTION_TAG);
                 if trace {
                     eprintln!(
                         "[world-ticker] lock_wait_us={} sim_us={} autosave_us={} steps={} dropped_backlog={} log_entries={} preflight_us={} world_us={} vitals_us={} gravity_us={} block_ticks_us={} random_ticks_us={} snapshot_us={} entity_packet_us={} light_us={}",
@@ -10822,6 +10826,126 @@ mod dispatch_player_command_tests {
     }
 
     #[test]
+    fn function_command_runs_datapack_functions_and_reload_picks_up_new_ones() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_function_cmd_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(dir.join("datapacks/mypack/data/mypack/function")).unwrap();
+        std::fs::write(
+            dir.join("datapacks/mypack/pack.mcmeta"),
+            r#"{"pack":{"description":"mypack","pack_format":1}}"#,
+        )
+        .unwrap();
+        // A plain function that runs an observable command.
+        std::fs::write(
+            dir.join("datapacks/mypack/data/mypack/function/hello.mcfunction"),
+            "say from function",
+        )
+        .unwrap();
+        // A function that calls another function.
+        std::fs::write(
+            dir.join("datapacks/mypack/data/mypack/function/nested.mcfunction"),
+            "function mypack:hello\nsay after nested",
+        )
+        .unwrap();
+        // A self-recursive function is refused by the call-stack guard.
+        std::fs::write(
+            dir.join("datapacks/mypack/data/mypack/function/loop.mcfunction"),
+            "function mypack:loop",
+        )
+        .unwrap();
+
+        let properties =
+            std::collections::BTreeMap::from([("level-seed".to_string(), "42".to_string())]);
+        let state = ServerState::try_new_with_properties_path_at_world(
+            properties,
+            dir.join("server.properties"),
+            dir.clone(),
+        )
+        .expect("build server state against the function test root");
+
+        {
+            let library = state.function_library.read().unwrap();
+            assert_eq!(library.len(), 3, "three functions loaded");
+            assert!(library.get("mypack:hello").is_some());
+        }
+
+        // `/function` runs the instantiated command list.
+        let response = run_command(&state, "function mypack:hello");
+        assert!(response.contains("Ran 1 command"), "got {response:?}");
+        let response = run_command(&state, "function mypack:nested");
+        assert!(response.contains("Ran 2 command"), "got {response:?}");
+        // An unknown id is rejected.
+        assert!(run_command(&state, "function mypack:missing").contains("Unknown function"));
+        assert!(run_command(&state, "function").contains("Usage"));
+
+        // `/reload` re-reads the datapack directory.
+        std::fs::write(
+            dir.join("datapacks/mypack/data/mypack/function/added.mcfunction"),
+            "say added",
+        )
+        .unwrap();
+        let response = run_command(&state, "reload");
+        assert!(response.contains("Reloaded 4 function"), "got {response:?}");
+        assert!(run_command(&state, "function mypack:added").contains("Ran 1 command"));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tick_function_tag_runs_through_the_production_tag_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_tick_tag_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let pack = dir.join("datapacks/ticking");
+        std::fs::create_dir_all(pack.join("data/mypack/function")).unwrap();
+        std::fs::create_dir_all(pack.join("data/minecraft/tags/function")).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"description":"ticking","pack_format":1}}"#,
+        )
+        .unwrap();
+        std::fs::write(pack.join("data/mypack/function/per_tick.mcfunction"), "say tick").unwrap();
+        std::fs::write(
+            pack.join("data/minecraft/tags/function/tick.json"),
+            r#"{"values":["mypack:per_tick"]}"#,
+        )
+        .unwrap();
+
+        let properties =
+            std::collections::BTreeMap::from([("level-seed".to_string(), "42".to_string())]);
+        let state = ServerState::try_new_with_properties_path_at_world(
+            properties,
+            dir.join("server.properties"),
+            dir.clone(),
+        )
+        .expect("build server state against the tick-tag test root");
+
+        {
+            let library = state.function_library.read().unwrap();
+            let ticking = library.tag(crate::function::TICK_FUNCTION_TAG);
+            assert_eq!(ticking.len(), 1, "the tick tag resolves the function");
+            assert_eq!(ticking[0].id, "mypack:per_tick");
+        }
+        // The tick runner executes the tag's functions.
+        assert_eq!(super::run_function_tag(&state, crate::function::TICK_FUNCTION_TAG), 1);
+        // A tag that resolves nothing runs nothing.
+        assert_eq!(super::run_function_tag(&state, crate::function::LOAD_FUNCTION_TAG), 0);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn datapack_command_lists_reloads_and_toggles_packs() {
         let dir = std::env::temp_dir().join(format!(
             "re_minecraft_datapack_{}_{}",
@@ -11739,6 +11863,55 @@ fn scoreboard_command(world: &mut crate::block_interaction::BlockWorld, args: &[
     }
 }
 
+/// Run a datapack function's instantiated command list in order. A failing
+/// command does not abort the rest (`ExecutionContext` keeps draining the
+/// queue); the first error is reported alongside the success count.
+fn run_function_commands(state: &Arc<ServerState>, commands: &[String]) -> String {
+    let mut ran = 0usize;
+    let mut first_error: Option<String> = None;
+    for command in commands {
+        let result = run_command_unchecked(state, command);
+        ran += 1;
+        if first_error.is_none() && !result.is_empty() {
+            // A non-empty result is informational for most commands; only
+            // surface it when the command explicitly failed.
+            if result.starts_with("Unknown")
+                || result.starts_with("Usage")
+                || result.starts_with("Failed")
+                || result.contains("not found")
+            {
+                first_error = Some(result);
+            }
+        }
+    }
+    match first_error {
+        Some(error) => format!("Ran {ran} command(s); first error: {error}"),
+        None => format!("Ran {ran} command(s)"),
+    }
+}
+
+/// `ServerFunctionManager.tick`: run the `#minecraft:tick` function tag once
+/// per server tick. The `#minecraft:load` tag runs once after a reload.
+fn run_function_tag(state: &Arc<ServerState>, tag: &str) -> usize {
+    let functions: Vec<crate::function::CommandFunction> = {
+        let library = state.function_library.read().unwrap_or_else(|e| e.into_inner());
+        library.tag(tag).into_iter().cloned().collect()
+    };
+    let mut ran = 0usize;
+    let mut stack = crate::function::CallStack::new();
+    for function in functions {
+        if stack.push(&function.id).is_err() {
+            continue;
+        }
+        if let Ok(commands) = function.instantiate(None) {
+            run_function_commands(state, &commands);
+            ran += 1;
+        }
+        stack.pop();
+    }
+    ran
+}
+
 fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
     // R07.0: low-disturbance timing — only surfaces a command that itself took
     // >=1 s (normal commands are <30 ms). Diagnoses whether a RCON
@@ -11786,6 +11959,45 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
             }
             if killed == 0 { "No entity was killed".into() }
             else { format!("Killed {killed} entity(ies)") }
+        }
+        // `/function <id>` — instantiate from the datapack function library and
+        // run every resulting command through this same dispatcher.
+        "function" => {
+            let Some(id) = parts.get(1).copied() else {
+                return "Usage: function <namespace:path>".into();
+            };
+            if parts.len() > 2 {
+                return "Usage: function <namespace:path>".into();
+            }
+            let function = {
+                let library =
+                    state.function_library.read().unwrap_or_else(|e| e.into_inner());
+                library.get(id).cloned()
+            };
+            let Some(function) = function else {
+                return format!("Unknown function {id}");
+            };
+            match function.instantiate(None) {
+                Ok(commands) => run_function_commands(state, &commands),
+                Err(error) => format!("Failed to instantiate {id}: {error}"),
+            }
+        }
+        // `/reload` — re-read the datapack directory and rebuild the pack
+        // selection plus the function library and tags
+        // (`MinecraftServer.reloadResources`).
+        "reload" => {
+            if parts.len() > 1 {
+                return "Usage: reload".into();
+            }
+            match state.reload_data_packs() {
+                Ok(count) => {
+                    // `ServerFunctionManager.postReload`: the `#minecraft:load`
+                    // tag runs once after a reload.
+                    let loaded = run_function_tag(state, crate::function::LOAD_FUNCTION_TAG);
+                    format!("Reloaded {count} function(s); ran {loaded} load function(s)")
+                }
+                Err(error) => format!("Reload failed: {error}"),
+            }
         }
         // MC30 decorative entities: `/summon <type> <x> <y> <z>` for the
         // display / interaction entity types. Vanilla's `SummonCommand` also
@@ -15353,6 +15565,7 @@ mod r07_chunk_generation_tests {
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: 0, world: Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
             pack_repository: std::sync::RwLock::new(crate::packs::PackRepository::vanilla_only(&std::path::PathBuf::from("datapacks"))),
+            function_library: std::sync::RwLock::new(crate::function::FunctionLibrary::default()),
             _world_lock: None,
         })
     }
@@ -17111,6 +17324,7 @@ mod shutdown_socket_tests {
             status_heartbeat_interval: 0,
             world: std::sync::Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
             pack_repository: std::sync::RwLock::new(crate::packs::PackRepository::vanilla_only(&std::path::PathBuf::from("datapacks"))),
+            function_library: std::sync::RwLock::new(crate::function::FunctionLibrary::default()),
             registry_snapshot: Ok(snapshot),
             _world_lock: None,
         })

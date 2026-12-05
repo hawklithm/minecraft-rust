@@ -228,6 +228,10 @@ impl PackSet {
     pub fn is_empty(&self) -> bool {
         self.packs.is_empty()
     }
+    /// The packs in priority order (index 0 = lowest priority, last = highest).
+    pub fn packs(&self) -> &[Arc<Pack>] {
+        &self.packs
+    }
     /// `PackResources#getResource` — last matching pack wins.
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         self.packs.iter().rev().find_map(|p| p.read(path))

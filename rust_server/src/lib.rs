@@ -125,6 +125,7 @@ mod stonecutting_data;
 mod armor_data;
 mod armor_stand;
 mod display;
+mod function;
 mod damage_tags_data;
 mod furnace;
 mod brewing;

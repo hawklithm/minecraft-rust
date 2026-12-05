@@ -53,6 +53,50 @@ pub struct ServerCommandGuard {
     _guard: crate::session::CommandReadGuard,
 }
 
+/// Build the function library from the selected packs
+/// (`ServerFunctionLibrary.reload`). Discovery/parse failures are reported on
+/// stderr and the rest of the library still loads.
+fn load_function_library(
+    repository: &crate::packs::PackRepository,
+) -> crate::function::FunctionLibrary {
+    let set = repository.pack_set();
+    let (mut library, errors) = crate::function::FunctionLibrary::load(&set);
+    for error in &errors {
+        eprintln!("Failed to load function {error}");
+    }
+    for error in library.load_tags(&set) {
+        eprintln!("Failed to load function tag {error}");
+    }
+    library
+}
+
+impl ServerState {
+    /// Re-read the datapack directory, rebuild the pack selection and reload
+    /// the function library + tags from the selected packs. Returns the number
+    /// of loaded functions.
+    pub fn reload_data_packs(&self) -> Result<usize, String> {
+        let set = {
+            let mut repository = self
+                .pack_repository
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            repository.reload()?;
+            repository.pack_set()
+        };
+        let (mut library, errors) = crate::function::FunctionLibrary::load(&set);
+        let tag_errors = library.load_tags(&set);
+        let count = library.len();
+        *self
+            .function_library
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = library;
+        for error in errors.iter().chain(tag_errors.iter()) {
+            eprintln!("Failed to load function {error}");
+        }
+        Ok(count)
+    }
+}
+
 /// Mutable server state shared by the console loop and the network listeners.
 pub struct ServerState {
     pub properties: BTreeMap<String, String>,
@@ -84,6 +128,10 @@ pub struct ServerState {
     /// (`net.minecraft.server.packs.repository.PackRepository`). Shared by the
     /// console loop, the network listeners and the `/datapack` command.
     pub(crate) pack_repository: std::sync::RwLock<crate::packs::PackRepository>,
+    /// Datapack function library (`ServerFunctionLibrary`): every loaded
+    /// `.mcfunction` plus the `#minecraft:load` / `#minecraft:tick` tags.
+    /// Rebuilt by `/reload` and by `/datapack reload`.
+    pub(crate) function_library: std::sync::RwLock<crate::function::FunctionLibrary>,
     pub registry_snapshot: Result<Arc<crate::registry_snapshot::RegistrySnapshot>,String>,
     /// Keeps the canonical world directory's OS lock alive for every task that
     /// retains this shared server state.
@@ -293,6 +341,7 @@ impl ServerState {
                 crate::packs::PackRepository::vanilla_only(&datapack_dir)
             }
         };
+        let function_library = load_function_library(&pack_repository);
         Ok(Arc::new(Self {
             registry_snapshot,
             properties,
@@ -312,6 +361,7 @@ impl ServerState {
             status_heartbeat_interval: heartbeat,
             world: Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
             pack_repository: std::sync::RwLock::new(pack_repository),
+            function_library: std::sync::RwLock::new(function_library),
             _world_lock: world_lock.map(Arc::new),
         }))
     }

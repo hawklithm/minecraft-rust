@@ -40,6 +40,8 @@ impl Compound {
 
     // ---- generic access -------------------------------------------------
     pub fn get(&self, name: &str) -> Option<&Tag> { self.entries.get(name) }
+    /// Every ordinary (non-UTF16-keyed) entry in key order.
+    pub fn entries(&self) -> impl Iterator<Item = (&String, &Tag)> { self.entries.iter() }
     pub fn contains(&self, name: &str) -> bool { self.entries.contains_key(name) }
     pub fn remove(&mut self, name: &str) -> Option<Tag> { self.entries.remove(name) }
     /// UTF16 keys that cannot be represented by Rust str remain owned and
