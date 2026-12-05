@@ -233,7 +233,7 @@ pub fn read_heightmaps(buf: &[u8], off: &mut usize) -> Vec<(u32, Vec<i64>)> {
 
 /// ClientboundLightUpdatePacketData (L20-27): 4 BitSets + 2 fixed-layer lists.
 /// BitSet wire = varint numBytes + BE bytes.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LightUpdateData {
     pub sky_y_mask: u64,
     pub block_y_mask: u64,

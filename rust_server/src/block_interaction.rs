@@ -12521,11 +12521,18 @@ storage.save_end_crystals(&end_crystals)?;
         range: f64,
         except: Option<u64>,
     ) {
+        self.broadcast_entity_except_in_dimension(packet_id, payload, origin, range, except, crate::storage::DimensionKey::Overworld);
+    }
+
+    pub(crate) fn broadcast_entity_except_in_dimension(
+        &mut self, packet_id: u32, payload: Vec<u8>, origin: (f64, f64, f64),
+        range: f64, except: Option<u64>, dimension: crate::storage::DimensionKey,
+    ) {
         self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
             origin: Some(origin),
-            dimension: Some(crate::storage::DimensionKey::Overworld),
+            dimension: Some(dimension),
             range,
             except,
             only: None,

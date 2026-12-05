@@ -8705,6 +8705,23 @@ fn try_dimension_creative_destroy(
         properties.iter().any(|(name, value)| *name == "waterlogged" && *value == "true")) {
         crate::worldgen::block_id("water").map(crate::block_states::state_of).unwrap_or(air)
     } else { air };
+    let profile = match dimension {
+        DimensionKey::TheNether => crate::terrain::DimensionProfile::THE_NETHER,
+        DimensionKey::TheEnd => crate::terrain::DimensionProfile::THE_END,
+        DimensionKey::Overworld => unreachable!(),
+    };
+    let center = (packet.pos.0 >> 4, packet.pos.2 >> 4);
+    // The dimension relight solver may change any loaded chunk within two
+    // chunks of the edit. Snapshot before the write so clients receive only
+    // changed light fields, including neighboring chunks at a boundary.
+    let mut old_light = Vec::new();
+    for dx in -2..=2 { for dz in -2..=2 {
+        if let (Some(x), Some(z)) = (center.0.checked_add(dx), center.1.checked_add(dz)) {
+            if let Some(chunk) = worlds.loaded_dimension_chunk(dimension, x, z) {
+                old_light.push(((x, z), chunk.light_data_with_profile(profile)));
+            }
+        }
+    }}
     let result = match dimension {
         DimensionKey::TheNether => worlds.set_nether_state(packet.pos, replacement),
         DimensionKey::TheEnd => worlds.set_end_state(packet.pos, replacement),
@@ -8717,6 +8734,20 @@ fn try_dimension_creative_destroy(
         if after != before {
             worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
                 crate::block_interaction::encode_block_update_state(packet.pos, after), packet.pos, dimension);
+            let event = crate::game_packets_extra::encode_level_event(2001, packet.pos, before as i32, false);
+            worlds.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_LEVEL_EVENT, event,
+                (packet.pos.0 as f64, packet.pos.1 as f64, packet.pos.2 as f64), 64.0, Some(player_key), dimension);
+            for ((x, z), old) in old_light {
+                let Some(chunk) = worlds.loaded_dimension_chunk(dimension, x, z) else { continue; };
+                let updated = chunk.light_data_with_profile(profile);
+                if updated == old { continue; }
+                let mut payload = Vec::new();
+                crate::protocol::write_varint(&mut payload, x as u32);
+                crate::protocol::write_varint(&mut payload, z as u32);
+                crate::chunk_packet::write_light_data(&mut payload, &updated);
+                worlds.broadcast_block_in_dimension(crate::game_packets_data::CB_LIGHT_UPDATE, payload,
+                    (x * 16, 0, z * 16), dimension);
+            }
         }
     }
 }
@@ -8911,8 +8942,8 @@ mod player_action_drop_dispatch_tests {
         let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0, 0).unwrap() else { panic!("fresh End"); };
         worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
         let pos = (8, 100, 8);
-        let stone = crate::worldgen::block_id("end_stone").unwrap();
-        worlds.set_end_block(pos, stone).unwrap();
+        let glowstone = crate::worldgen::block_id("glowstone").unwrap();
+        worlds.set_end_block(pos, glowstone).unwrap();
         for (key, dimension, chunk) in [(1, TheEnd, (0,0)), (2, TheEnd, (0,0)), (3, Overworld, (0,0)), (4, TheNether, (0,0)), (5, TheEnd, (1,0))] {
             worlds.register_broadcast_listener(key);
             worlds.test_set_player_dimension(key, dimension);
@@ -8939,9 +8970,21 @@ mod player_action_drop_dispatch_tests {
         for key in [1,2] {
             let packets = worlds.take_broadcast(key);
             assert!(packets.contains(&(crate::block_interaction::CB_BLOCK_UPDATE,payload.clone())));
+            let light_packet = packets.iter().find(|(id, _)| *id == crate::game_packets_data::CB_LIGHT_UPDATE)
+                .expect("changed lighting sent to watcher");
+            let mut offset = 0;
+            assert_eq!(crate::protocol::read_varint(&light_packet.1, &mut offset), 0);
+            assert_eq!(crate::protocol::read_varint(&light_packet.1, &mut offset), 0);
+            let actual_light = crate::chunk_packet::read_light_data(&light_packet.1, &mut offset);
+            assert_eq!(offset, light_packet.1.len());
+            assert_eq!(actual_light, worlds.loaded_dimension_chunk(TheEnd, 0, 0).unwrap()
+                .light_data_with_profile(crate::terrain::DimensionProfile::THE_END));
+            let expected_event = crate::game_packets_extra::encode_level_event(2001, pos, before as i32, false);
+            assert_eq!(packets.contains(&(crate::game_packets_data::CB_LEVEL_EVENT, expected_event)), key == 2,
+                "break event is delivered to nearby peers and excludes actor");
         }
         for key in [3,4,5] {
-            assert!(!worlds.take_broadcast(key).iter().any(|(id, _)| *id == crate::block_interaction::CB_BLOCK_UPDATE));
+            assert!(!worlds.take_broadcast(key).iter().any(|(id, _)| [crate::block_interaction::CB_BLOCK_UPDATE, crate::game_packets_data::CB_LIGHT_UPDATE, crate::game_packets_data::CB_LEVEL_EVENT].contains(id)));
         }
         let crate::world_set::NetherChunkRequest::Generate(job) = worlds.request_nether_chunk(0, 0).unwrap() else { panic!("fresh Nether"); };
         worlds.publish_nether_chunk_if_missing(job.generate()).unwrap();
