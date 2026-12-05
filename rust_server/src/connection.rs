@@ -3764,7 +3764,7 @@ async fn configuration_stage(
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         if dimension_block_correction(&world, player_key, hit.pos).is_some()
                             && admit_use_item_on(&world, &mut interaction, hit, movement_session.has_client_loaded()) {
-                            if !try_nether_respawn_anchor_use(&mut world, player_key, hit) {
+                            if !try_dimension_respawn_anchor_use(&mut world, player_key, hit) {
                                 try_dimension_block_placement(&mut world, player_key, hit);
                             }
                         }
@@ -8958,15 +8958,21 @@ fn try_overworld_respawn_anchor_use(world: &mut crate::block_interaction::BlockW
     true
 }
 
-fn try_nether_respawn_anchor_use(
+fn try_dimension_respawn_anchor_use(
     worlds: &mut crate::world_set::WorldSet, key: u64, hit: crate::block_interaction::BlockHit,
 ) -> bool {
     use crate::storage::DimensionKey;
-    if worlds.player_dimension(key) != DimensionKey::TheNether { return false; }
+    let dimension = worlds.player_dimension(key);
+    if dimension == DimensionKey::Overworld { return false; }
     let Some(anchor) = crate::worldgen::block_id("respawn_anchor") else { return false; };
-    if worlds.nether_block(hit.pos) != Some(anchor) { return false; }
+    let state_at = |worlds: &crate::world_set::WorldSet| match dimension {
+        DimensionKey::TheNether => worlds.nether_state(hit.pos),
+        DimensionKey::TheEnd => worlds.end_state(hit.pos),
+        DimensionKey::Overworld => None,
+    };
+    let Some(state) = state_at(worlds) else { return false; };
+    if crate::block_states::block_of_state(state) != Some(anchor) { return false; }
     if worlds.player_vitals(key).is_some_and(|v| v.game_mode == crate::vitals::GameMode::Spectator) { return true; }
-    let Some(state) = worlds.nether_state(hit.pos) else { return true; };
     let Some(charges) = crate::state_props::state_value(state, "charges").and_then(|s| s.parse::<u8>().ok()).filter(|n| *n <= 4) else { return true; };
     let Some(inventory) = worlds.inventories.get(&key) else { return true; };
     let slot = match hit.hand { 0 => inventory.selected(), 1 => crate::inventory::SLOT_OFFHAND, _ => return true };
@@ -8976,10 +8982,14 @@ fn try_nether_respawn_anchor_use(
     if charges < 4 && is_fuel(&stack) {
         let next = (charges + 1).to_string();
         let Some(new_state) = crate::state_props::state_id(anchor, &[("charges", &next)]) else { return true; };
-        let lights = snapshot_dimension_light(worlds, DimensionKey::TheNether, [(hit.pos.0 >> 4, hit.pos.2 >> 4)]);
-        let result = worlds.set_nether_state(hit.pos, new_state);
+        let lights = snapshot_dimension_light(worlds, dimension, [(hit.pos.0 >> 4, hit.pos.2 >> 4)]);
+        let result = match dimension {
+            DimensionKey::TheNether => worlds.set_nether_state(hit.pos, new_state),
+            DimensionKey::TheEnd => worlds.set_end_state(hit.pos, new_state),
+            DimensionKey::Overworld => unreachable!(),
+        };
         if let Err(error) = result { eprintln!("respawn anchor charge failed: {error}"); }
-        if worlds.nether_state(hit.pos) != Some(new_state) { return true; }
+        if state_at(worlds) != Some(new_state) { return true; }
         if worlds.player_vitals(key).is_none_or(|v| v.game_mode != crate::vitals::GameMode::Creative) {
             if let Some(inv) = worlds.inventories.get_mut(&key) {
                 inv.set_slot(slot, stack.with_count(stack.count - 1)); inv.bump_state();
@@ -8987,25 +8997,28 @@ fn try_nether_respawn_anchor_use(
             queue_player_hands_equipment_update(worlds.legacy_overworld_mut(), key);
         }
         worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
-            crate::block_interaction::encode_block_update_state(hit.pos,new_state),hit.pos,DimensionKey::TheNether);
-        broadcast_dimension_light_changes(worlds, DimensionKey::TheNether, lights);
-        play_dimension_anchor_sound(worlds, hit.pos, "block.respawn_anchor.charge");
+            crate::block_interaction::encode_block_update_state(hit.pos,new_state),hit.pos,dimension);
+        broadcast_dimension_light_changes(worlds, dimension, lights);
+        play_dimension_anchor_sound(worlds, dimension, hit.pos, "block.respawn_anchor.charge");
         return true;
     }
     if hit.hand == 0 && charges < 4 && is_fuel(&inventory.slot(crate::inventory::SLOT_OFFHAND)) { return true; }
-    if charges > 0 {
-        worlds.legacy_overworld_mut().set_dimension_respawn_point(key,DimensionKey::TheNether,hit.pos,0.0,0.0,false);
-        play_dimension_anchor_sound(worlds, hit.pos, "block.respawn_anchor.set_spawn");
+    if charges == 0 { return false; }
+    if dimension == DimensionKey::TheNether && !worlds.respawn_configuration(key)
+        .is_some_and(|(saved_dimension, pos, _, _, _)| saved_dimension == dimension && pos == hit.pos) {
+        worlds.legacy_overworld_mut().set_dimension_respawn_point(key,dimension,hit.pos,0.0,0.0,false);
+        play_dimension_anchor_sound(worlds, dimension, hit.pos, "block.respawn_anchor.set_spawn");
     }
+    // End explosion still needs a dimension-owned blast and entity lifecycle.
     true
 }
 
-fn play_dimension_anchor_sound(worlds: &mut crate::world_set::WorldSet, pos: crate::block_interaction::Pos, name: &str) {
+fn play_dimension_anchor_sound(worlds: &mut crate::world_set::WorldSet, dimension: crate::storage::DimensionKey, pos: crate::block_interaction::Pos, name: &str) {
     if let Some(id) = crate::sound_particle::sound_holder_wire_id(name) {
         let origin=(pos.0 as f64+0.5,pos.1 as f64+0.5,pos.2 as f64+0.5);
         let seed=worlds.next_sound_seed();
         let payload=crate::game_packets_extra::encode_sound(id,4,origin,1.0,1.0,seed);
-        worlds.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_SOUND,payload,origin,16.0,None,crate::storage::DimensionKey::TheNether);
+        worlds.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_SOUND,payload,origin,16.0,None,dimension);
     }
 }
 
@@ -9331,26 +9344,69 @@ mod player_action_drop_dispatch_tests {
         let prepared=worlds.prepare_player_session_state(uuid,"AnchorUse").unwrap();
         worlds.commit_player_session_state(key,1,"AnchorUse",uuid,prepared).unwrap();
         worlds.set_player_pos(key,(8.5,100.0,6.5)); worlds.test_set_player_dimension(key,TheNether);
+        worlds.register_broadcast_listener(key);
         let pos=(8,100,8); let anchor=crate::worldgen::block_id("respawn_anchor").unwrap();
         worlds.set_nether_block(pos,anchor).unwrap();
         let glowstone=crate::items::item_registry().id_of("glowstone").unwrap() as u32;
         worlds.inventories.get_mut(&key).unwrap().set_slot(crate::inventory::SLOT_OFFHAND,crate::inventory::Stack::of(glowstone,2));
         let hit=crate::block_interaction::BlockHit { hand:0,pos,direction:2,click:(0.5,0.5,0.0),inside:false,world_border_hit:false,sequence:1 };
-        assert!(try_nether_respawn_anchor_use(&mut worlds,key,hit));
+        assert!(try_dimension_respawn_anchor_use(&mut worlds,key,hit));
         assert_eq!(worlds.nether_state(pos),crate::state_props::state_id(anchor,&[("charges","0")]));
-        assert!(try_nether_respawn_anchor_use(&mut worlds,key,crate::block_interaction::BlockHit { hand:1,..hit }));
+        assert!(try_dimension_respawn_anchor_use(&mut worlds,key,crate::block_interaction::BlockHit { hand:1,..hit }));
         assert_eq!(worlds.nether_state(pos),crate::state_props::state_id(anchor,&[("charges","1")]));
         assert_eq!(worlds.inventories[&key].slot(crate::inventory::SLOT_OFFHAND).count,1);
         worlds.inventories.get_mut(&key).unwrap().set_slot(crate::inventory::SLOT_OFFHAND,crate::inventory::Stack::EMPTY);
-        assert!(try_nether_respawn_anchor_use(&mut worlds,key,hit));
+        assert!(try_dimension_respawn_anchor_use(&mut worlds,key,hit));
         assert_eq!(worlds.respawn_dimension(key),TheNether);
         assert_eq!(worlds.bed_respawn.get(&key),Some(&(pos,0.0,0.0)));
+        worlds.take_broadcast(key);
+        assert!(try_dimension_respawn_anchor_use(&mut worlds,key,hit));
+        assert!(!worlds.take_broadcast(key).iter().any(|(id,_)| *id==crate::game_packets_data::CB_SOUND),"reusing the same spawn is silent");
         worlds.save_player_state(key).unwrap(); worlds.save_nether_runtime().unwrap(); drop(worlds);
         let mut storage=crate::storage::WorldStorage::open(&root);
         let restored=storage.load_player_uuid_checked(&uuid).unwrap().unwrap();
         assert_eq!(restored.respawn_dimension,Some(TheNether));
         assert_eq!(restored.respawn,Some((8,100,8,0.0,0.0,false)));
         drop(storage); let _=std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn end_anchor_charges_and_synchronizes_only_end_watchers_and_persists() {
+        use crate::storage::DimensionKey::{TheEnd,TheNether};
+        use crate::world_set::{WorldSet,EndChunkRequest};
+        let root=std::env::temp_dir().join(format!("minecraft_end_anchor_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut worlds=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        let EndChunkRequest::Generate(job)=worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let pos=(8,100,8); let anchor=crate::worldgen::block_id("respawn_anchor").unwrap();
+        worlds.set_end_block(pos,anchor).unwrap();
+        for (key,dimension) in [(1,TheEnd),(2,TheEnd),(3,TheNether)] {
+            worlds.set_player_pos(key,(8.5,100.0,6.5)); worlds.join_vitals(key); worlds.join_inventory(key);
+            worlds.test_set_player_dimension(key,dimension); worlds.register_broadcast_listener(key);
+            worlds.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        let glowstone=crate::items::item_registry().id_of("glowstone").unwrap() as u32;
+        worlds.inventories.get_mut(&1).unwrap().set_slot(crate::inventory::SLOT_OFFHAND,crate::inventory::Stack::of(glowstone,2));
+        let hit=crate::block_interaction::BlockHit { hand:0,pos,direction:2,click:(0.5,0.5,0.0),inside:false,world_border_hit:false,sequence:1 };
+        assert!(try_dimension_respawn_anchor_use(&mut worlds,1,hit));
+        assert_eq!(crate::state_props::state_value(worlds.end_state(pos).unwrap(),"charges"),Some("0"));
+        assert!(try_dimension_respawn_anchor_use(&mut worlds,1,crate::block_interaction::BlockHit { hand:1,..hit }));
+        let charged=crate::state_props::state_id(anchor,&[("charges","1")]).unwrap();
+        assert_eq!(worlds.end_state(pos),Some(charged));
+        assert_eq!(worlds.inventories[&1].slot(crate::inventory::SLOT_OFFHAND).count,1);
+        let same=worlds.take_broadcast(2);
+        assert!(same.iter().any(|(id,p)| *id==crate::block_interaction::CB_BLOCK_UPDATE && *p==crate::block_interaction::encode_block_update_state(pos,charged)));
+        assert!(same.iter().any(|(id,_)| *id==crate::game_packets_data::CB_SOUND));
+        assert!(same.iter().any(|(id,_)| *id==crate::game_packets_data::CB_LIGHT_UPDATE));
+        let other=worlds.take_broadcast(3);
+        assert!(!other.iter().any(|(id,_)| [crate::block_interaction::CB_BLOCK_UPDATE,crate::game_packets_data::CB_SOUND,crate::game_packets_data::CB_LIGHT_UPDATE].contains(id)));
+        assert!(worlds.respawn_configuration(1).is_none(),"charging does not set a respawn point");
+        worlds.save_world().unwrap(); drop(worlds);
+        let mut cold=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        assert!(matches!(cold.request_end_chunk(0,0).unwrap(),EndChunkRequest::Ready));
+        assert_eq!(cold.end_state(pos),Some(charged));
+        drop(cold); let _=std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -143,7 +143,7 @@ fn state_emission_for_valid_state(block_id: u32, state_id: u32) -> u8 {
             property("candles", 1),
             crate::state_props::state_value(state_id, "dead") == Some("true"),
             property("pickles", 1),
-            property("charge", 0),
+            property("charges", 0),
         )
         .unwrap_or_else(|| emission_for_block(block_id))
         .min(crate::lighting::MAX_LIGHT_LEVEL)
@@ -1063,6 +1063,15 @@ pub fn recompute_generated_sky(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn respawn_anchor_state_charges_drive_exact_emission() {
+        let block=crate::worldgen::block_id("respawn_anchor").unwrap();
+        for (charges,emission) in [("0",0),("1",3),("2",7),("3",11),("4",15)] {
+            let state=crate::state_props::state_id(block,&[("charges",charges)]).unwrap();
+            assert_eq!(super::state_emission(block,state),emission,"charges {charges}");
+        }
+    }
+
     use super::*;
     use crate::worldgen;
 
