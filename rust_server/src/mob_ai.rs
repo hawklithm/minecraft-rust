@@ -1045,7 +1045,7 @@ struct BlastImpulses {
     mobs: Vec<(u32, (f64, f64, f64), (f64, f64, f64))>,
 }
 
-fn blast_impulse(center: (f64, f64, f64), eye: (f64, f64, f64), distance: f64,
+pub(crate) fn blast_impulse(center: (f64, f64, f64), eye: (f64, f64, f64), distance: f64,
     radius: f64, exposure: f64) -> (f64, f64, f64) {
     let direction = (eye.0 - center.0, eye.1 - center.1, eye.2 - center.2);
     let length = (direction.0 * direction.0 + direction.1 * direction.1 + direction.2 * direction.2).sqrt();
@@ -1213,6 +1213,11 @@ fn explode_impl(
 // Approximate native bounding-box sampling with block occupancy. Collision
 // shapes and native explosion knockback still require a full implementation.
 fn blast_exposure(world: &BlockWorld, center: (f64, f64, f64), bounds: crate::core::Aabb) -> f64 {
+    blast_exposure_with(center,bounds,|pos| world.block(pos))
+}
+
+pub(crate) fn blast_exposure_with(center: (f64, f64, f64), bounds: crate::core::Aabb,
+    block: impl Fn(Pos) -> Option<u32>) -> f64 {
     let mut visible = 0;
     let mut count = 0;
     for x in [0.0, 0.5, 1.0] {
@@ -1227,7 +1232,7 @@ fn blast_exposure(world: &BlockWorld, center: (f64, f64, f64), bounds: crate::co
                     let p = ((start.0 + (center.0 - start.0) * t).floor() as i32,
                         (start.1 + (center.1 - start.1) * t).floor() as i32,
                         (start.2 + (center.2 - start.2) * t).floor() as i32);
-                    world.block(p).is_some_and(is_solid)
+                    block(p).is_some_and(is_solid)
                 });
                 count += 1;
                 if !blocked { visible += 1; }

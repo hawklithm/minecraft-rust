@@ -9026,7 +9026,11 @@ fn try_dimension_respawn_anchor_use(
         worlds.legacy_overworld_mut().set_dimension_respawn_point(key,dimension,hit.pos,0.0,0.0,false);
         play_dimension_anchor_sound(worlds, dimension, hit.pos, "block.respawn_anchor.set_spawn");
     }
-    // End explosion still needs a dimension-owned blast and entity lifecycle.
+    if dimension == DimensionKey::TheEnd {
+        if let Err(error)=crate::dimension_blast::explode_end_anchor(worlds,hit.pos) {
+            eprintln!("End respawn anchor explosion failed: {error}");
+        }
+    }
     true
 }
 
@@ -9437,6 +9441,72 @@ mod player_action_drop_dispatch_tests {
         assert_eq!(restored.respawn_dimension,Some(TheNether));
         assert_eq!(restored.respawn,Some((8,100,8,0.0,0.0,false)));
         drop(storage); let _=std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn end_anchor_explosion_affects_local_players_blocks_and_drops_with_water_shield() {
+        use crate::storage::DimensionKey::{TheEnd,TheNether,Overworld};
+        use crate::world_set::{WorldSet,EndChunkRequest};
+        for wet in [false,true] {
+            let root=std::env::temp_dir().join(format!("minecraft_end_anchor_blast_{}_{}_{}",std::process::id(),wet,
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            let mut worlds=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+            let EndChunkRequest::Generate(job)=worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+            let mut chunk=job.generate();
+            let chest=crate::worldgen::block_id("chest").unwrap();
+            chunk.sections[6].set(10,4,8,chest);
+            let mut data=crate::nbt::Compound::new(); data.put_string("CustomName","preserve me");
+            chunk.block_entities.push(crate::feature_placement::BlockEntity { x:10,y:100,z:8,id:"minecraft:chest".into(),data });
+            worlds.publish_end_chunk_if_missing(chunk).unwrap();
+            let pos=(8,100,8); let anchor=crate::worldgen::block_id("respawn_anchor").unwrap();
+            let charged=crate::state_props::state_id(anchor,&[("charges","1")]).unwrap();
+            let air=crate::block_states::state_of(crate::worldgen::AIR);
+            let dirt=crate::block_states::state_of(crate::worldgen::block_id("dirt").unwrap());
+            let water=crate::block_states::state_of(crate::worldgen::WATER);
+            let mut edits=Vec::new();
+            for x in 4..=12 { for y in 97..=104 { for z in 4..=12 {
+                let p=(x,y,z);
+                if p==(10,100,8) { continue; }
+                let state=if p==pos { charged } else if p==(9,100,8) { dirt }
+                    else if wet && p==(8,101,8) { water } else { air };
+                edits.push((p,state));
+            }}}
+            worlds.set_dimension_states_batch(TheEnd,&edits).unwrap();
+            worlds.apply_game_rule("block_explosion_drop_decay",Some("false")).unwrap();
+            for (key,dimension) in [(1,TheEnd),(2,Overworld),(3,TheNether),(4,TheEnd)] {
+                worlds.set_player_pos(key,(6.5,100.0,8.5)); worlds.test_set_player_dimension(key,dimension);
+                worlds.join_vitals(key); worlds.join_inventory(key); worlds.register_broadcast_listener(key);
+                worlds.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+            }
+            let emerald=crate::items::item_registry().id_of("emerald").unwrap() as u32;
+            worlds.inventories.get_mut(&1).unwrap().set_slot(1,crate::inventory::Stack::of(emerald,2));
+            let hit=crate::block_interaction::BlockHit { hand:0,pos,direction:2,click:(0.5,0.5,0.0),inside:false,world_border_hit:false,sequence:1 };
+            assert!(try_dimension_respawn_anchor_use(&mut worlds,1,hit));
+            assert_eq!(worlds.end_block(pos),Some(crate::worldgen::AIR));
+            assert_eq!(worlds.end_block((10,100,8)),Some(chest),"unsupported block entity is retained");
+            assert_eq!(worlds.end_state((9,100,8))==Some(dirt),wet);
+            assert!(worlds.player_vitals(1).unwrap().is_dead(),"nearby End player is killed");
+            assert_eq!(worlds.player_vitals(2).unwrap().health,20.0); assert_eq!(worlds.player_vitals(3).unwrap().health,20.0);
+            for key in [1,4] { assert!(worlds.take_broadcast(key).iter().any(|(id,_)| *id==crate::game_packets_data::CB_EXPLODE)); }
+            for key in [2,3] { assert!(!worlds.take_broadcast(key).iter().any(|(id,_)| *id==crate::game_packets_data::CB_EXPLODE)); }
+            if !wet {
+                assert!(worlds.dropped_items.values().any(|item| item.dimension==TheEnd &&
+                    item.stack.item.and_then(|id| crate::items::item_registry().name_of(id as usize))==Some("dirt")));
+            }
+            apply_world_simulation_step(&mut worlds,&Default::default());
+            let death_drops:Vec<_>=worlds.dropped_items.values().filter(|item| item.stack.item==Some(emerald)).collect();
+            assert_eq!(death_drops.len(),1); assert_eq!(death_drops[0].dimension,TheEnd); assert_eq!(death_drops[0].stack.count,2);
+            worlds.save_world().unwrap(); drop(worlds);
+            let mut cold=WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+            assert!(matches!(cold.request_end_chunk(0,0).unwrap(),EndChunkRequest::Ready));
+            assert_eq!(cold.end_block(pos),Some(crate::worldgen::AIR));
+            assert_eq!(cold.end_block((10,100,8)),Some(chest));
+            assert_eq!(cold.loaded_dimension_chunk(TheEnd,0,0).unwrap().block_entities[0].data.get_string("CustomName"),Some("preserve me"));
+            assert_eq!(cold.end_state((9,100,8))==Some(dirt),wet);
+            if !wet { assert!(cold.dropped_items.values().any(|item| item.dimension==TheEnd &&
+                item.stack.item.and_then(|id| crate::items::item_registry().name_of(id as usize))==Some("dirt"))); }
+            drop(cold); let _=std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]

@@ -15930,7 +15930,7 @@ fn block_drops_with_neighbors(
 /// ordinary interaction helper keeps its historical empty-on-incomplete
 /// behavior; fluid ticks must instead retain the target block unless every
 /// condition, function, component and item was modeled.
-fn block_drops_with_neighbors_checked(
+pub(crate) fn block_drops_with_neighbors_checked(
     block_name: &'static str,
     state_id: u32,
     above: Option<crate::loot_tables::BlockProbe>,
