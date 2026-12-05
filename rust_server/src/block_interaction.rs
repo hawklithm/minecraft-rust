@@ -9011,9 +9011,10 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             .players
             .iter()
             .filter(|(k, _)| {
-                self.vitals.get(k).map_or(true, |v| {
-                    !v.is_dead() && v.game_mode != crate::vitals::GameMode::Spectator
-                })
+                self.player_dimension(**k) == crate::storage::DimensionKey::Overworld
+                    && self.vitals.get(k).map_or(true, |v| {
+                        !v.is_dead() && v.game_mode != crate::vitals::GameMode::Spectator
+                    })
             })
             .map(|(k, p)| (*k, *p))
             .collect();
@@ -26666,6 +26667,22 @@ mod e66_tests {
         assert_eq!(world.inventories[&key].slot(0).item, Some(3));
         assert_eq!(world.inventories[&key].slot(0).count, 2);
         assert!(world.dropped_items.is_empty());
+    }
+
+    #[test]
+    fn overworld_item_pickup_ignores_players_in_other_dimensions() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
+        for dimension in [TheNether,TheEnd] {
+            let (mut world,key)=world_with_player((8.0,62.0,8.0));
+            world.test_set_player_dimension(key,dimension);
+            let mut item=DroppedItem::new(503,(8.0,62.0,8.0),3,1);
+            item.pickup_delay=0;
+            world.dropped_items.insert(503,item);
+            assert!(world.tick_pickup().taken.is_empty());
+            assert!(world.dropped_items.contains_key(&503));
+            world.test_set_player_dimension(key,Overworld);
+            assert!(world.tick_pickup().taken.iter().any(|(id,player,_)| *id==503 && *player==key));
+        }
     }
 
     #[test]

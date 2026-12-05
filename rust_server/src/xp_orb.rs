@@ -701,7 +701,8 @@ impl BlockWorld {
             *delay = delay.saturating_sub(1);
         }
         let players: Vec<(u64, (f64, f64, f64))> =
-            self.players.iter().map(|(k, p)| (*k, *p)).collect();
+            self.players.iter().filter(|(key,_)| self.player_dimension(**key) == crate::storage::DimensionKey::Overworld)
+                .map(|(k, p)| (*k, *p)).collect();
         let ids: Vec<u32> = self.xp_orbs.keys().copied().collect();
         // Freeze the fluid-support classification for this tick. Unknown orbs
         // must not participate in another orb's merge scan either.
@@ -1107,6 +1108,29 @@ mod tests {
             1,
             "a moved orb must publish once at its 20-tick update interval",
         );
+    }
+
+    #[test]
+    fn overworld_orb_ignores_other_dimension_players_for_following_and_pickup() {
+        use crate::storage::DimensionKey::{TheEnd,TheNether};
+        let run=|dimension| {
+            let mut world=crate::block_interaction::BlockWorld::new(0);
+            world.players.insert(1,(0.5,64.25,0.5));
+            world.test_set_player_dimension(1,dimension);
+            world.xp_orbs.insert(96,ExperienceOrb::new(96,(0.5,64.25,0.5),1));
+            let outcome=world.tick_xp_orbs();
+            (outcome.taken,world.xp_orbs.get(&96).copied())
+        };
+        let mut baseline=crate::block_interaction::BlockWorld::new(0);
+        baseline.xp_orbs.insert(96,ExperienceOrb::new(96,(0.5,64.25,0.5),1));
+        baseline.tick_xp_orbs();
+        let expected=baseline.xp_orbs[&96];
+        for dimension in [TheNether,TheEnd] {
+            let (taken,orb)=run(dimension);
+            assert!(taken.is_empty()); assert_eq!(orb,Some(expected),"other-dimension player cannot attract the orb");
+        }
+        let (taken,_)=run(crate::storage::DimensionKey::Overworld);
+        assert_eq!(taken,vec![(96,1,1)]);
     }
 
     #[test]
