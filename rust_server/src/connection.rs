@@ -2853,7 +2853,7 @@ async fn configuration_stage(
                 }
                 // P2 (E64): ChunkMap.move() — stream the chunks that entered
                 // the player's tracking view and forget those that left.
-                let dimension = state.player_session_dimension(lease).ok_or_else(||
+                let mut dimension = state.player_session_dimension(lease).ok_or_else(||
                     std::io::Error::other("player session lost dimension ownership before chunk streaming"))?;
                 // `Entity.handlePortal` completed a transition: perform the
                 // dimension move before this tick's chunk view is computed.
@@ -2866,6 +2866,8 @@ async fn configuration_stage(
                         &mut sent_chunks, &mut view_center, &mut chunk_generation,
                         &mut movement_session, &mut sim_player,
                     ).await?;
+                    dimension = state.player_session_dimension(lease).ok_or_else(||
+                        std::io::Error::other("player session lost dimension ownership after transfer"))?;
                 }
                 sync_chunk_view(
                     conn,
@@ -17824,6 +17826,163 @@ mod shutdown_socket_tests {
             }
         }
         assert!(saw_play_packet, "PLAY phase must start after finish_configuration");
+
+        shutdown_tx.send_replace(true);
+        drop(peer);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("connection task finishes")
+            .expect("connection task did not panic");
+        assert!(result.is_ok(), "pipeline connection must clean up: {result:?}");
+        assert!(state.world.lock().unwrap().player_entity_ids.is_empty(),
+            "shutdown cleanup must remove the admitted player");
+        let _ = std::fs::remove_dir_all(storage_root);
+    }
+
+    #[tokio::test]
+    async fn production_connection_continues_chunk_streaming_after_end_transfer() {
+        let storage_root = std::env::temp_dir().join(format!(
+            "re_minecraft_transfer_pipeline_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&storage_root).unwrap();
+        let mut state = offline_pipeline_state(&storage_root);
+        let snapshot = Arc::new(crate::registry_snapshot::RegistrySnapshot::embedded_26_3().unwrap());
+        Arc::get_mut(&mut state).unwrap().registry_snapshot = Ok(snapshot.clone());
+        state.world.lock().unwrap().component_context = snapshot.context.clone();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server_shutdown_tx = shutdown_tx.clone();
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let conn = GameConnection::new_with_shutdown(stream, 0, shutdown_rx);
+            let result = handle_connection_with_shutdown(
+                conn,
+                server_state,
+                server_shutdown_tx.subscribe(),
+            )
+            .await;
+            eprintln!("[pipeline-test] server flow result: {result:?}");
+            result
+        });
+
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        // Handshake: protocol 777, host, port, intention=LOGIN(2).
+        let mut handshake = Vec::new();
+        p::write_varint(&mut handshake, PROTOCOL_VERSION as u32);
+        p::write_string(&mut handshake, "localhost");
+        handshake.extend_from_slice(&25565u16.to_be_bytes());
+        p::write_varint(&mut handshake, 2);
+        peer.write_all(&client_frame(false, -1, 0, &handshake)).await.unwrap();
+
+        // Login hello: name + UUID.
+        let mut hello = Vec::new();
+        p::write_string(&mut hello, "PipelineProbe");
+        hello.extend_from_slice(&[0x44; 16]);
+        peer.write_all(&client_frame(false, -1, 0, &hello)).await.unwrap();
+
+        let (set_compression, payload) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_client_frame(&mut peer, false, -1))
+                .await.expect("set compression arrives");
+        assert_eq!(set_compression, 3);
+        let mut offset = 0usize;
+        let threshold = p::read_varint(&payload, &mut offset) as i32;
+        assert_eq!(threshold, 256);
+        let (login_success, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_client_frame(&mut peer, true, threshold))
+                .await.expect("login success arrives");
+        assert_eq!(login_success, 2);
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+
+        let mut saw_brand = false;
+        let mut saw_features = false;
+        let finish = loop {
+            let (id, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                read_client_frame(&mut peer, true, threshold),
+            )
+            .await
+            .expect("configuration frame arrives");
+            if id == 1 {
+                saw_brand = true;
+            }
+            if id == 13 {
+                saw_features = true;
+            }
+            if id == 3 {
+                break id;
+            }
+        };
+        assert_eq!(finish, 3);
+        assert!(saw_brand, "configuration must open with the brand payload");
+        assert!(saw_features, "configuration must advertise enabled features");
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+
+        let mut saw_play_packet = false;
+        for _ in 0..200 {
+            let (id, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                read_client_frame(&mut peer, true, threshold),
+            )
+            .await
+            .expect("play packet arrives");
+            if id == CB_PLAYER_POSITION {
+                saw_play_packet = true;
+                break;
+            }
+        }
+        assert!(saw_play_packet, "PLAY phase must start after finish_configuration");
+
+        let player_key = *state.world.lock().unwrap().player_entity_ids.keys().next().expect("admitted player");
+        {
+            let mut world = state.world.lock().unwrap();
+            let position = world.players[&player_key];
+            world.pending_dimension_travel.insert(player_key, crate::dimension_travel::PendingTravel {
+                from: crate::storage::DimensionKey::Overworld,
+                to: crate::storage::DimensionKey::TheEnd,
+                entry_portal: (position.0 as i32, position.1 as i32, position.2 as i32),
+                entry_axis: crate::portals::Axis::X,
+                entity: (position.0 as i64, position.1 as i64, position.2 as i64),
+                kind: crate::dimension_travel::PortalKind::End,
+            });
+        }
+        let mut saw_respawn = false;
+        let mut saw_end_center = false;
+        for _ in 0..1000 {
+            let (id, payload) = tokio::time::timeout(std::time::Duration::from_secs(90),
+                read_client_frame(&mut peer, true, threshold)).await.expect("transfer packet arrives");
+            if id == CB_RESPAWN {
+                let mut off = 0;
+                assert_eq!(p::read_varint(&payload, &mut off), 2);
+                assert_eq!(p::read_string(&payload, &mut off), "minecraft:the_end");
+                saw_respawn = true;
+            } else if saw_respawn && id == crate::game_packets_data::CB_SET_CHUNK_CACHE_CENTER {
+                let mut off = 0;
+                assert_eq!((p::read_varint(&payload, &mut off), p::read_varint(&payload, &mut off)), (6, 0));
+                saw_end_center = true;
+                break;
+            }
+        }
+        assert!(saw_respawn && saw_end_center, "connection must reach target dimension streaming");
+        assert_eq!(state.world.lock().unwrap().player_dimension(player_key), crate::storage::DimensionKey::TheEnd);
+
+        let mut end_chunks = std::collections::BTreeSet::new();
+        loop {
+            let (id, payload) = tokio::time::timeout(std::time::Duration::from_secs(120),
+                read_client_frame(&mut peer, true, threshold)).await.expect("End chunk batch arrives");
+            if id == crate::game_packets_data::CB_LEVEL_CHUNK_WITH_LIGHT {
+                assert!(payload.len() >= 8);
+                let x = i32::from_be_bytes(payload[0..4].try_into().unwrap());
+                let z = i32::from_be_bytes(payload[4..8].try_into().unwrap());
+                end_chunks.insert((x, z));
+            } else if id == crate::game_packets_data::CB_CHUNK_BATCH_FINISHED {
+                break;
+            }
+        }
+        assert_eq!(end_chunks, crate::chunk_streaming::view_for((6, 0), crate::chunk_streaming::VIEW_RADIUS));
 
         shutdown_tx.send_replace(true);
         drop(peer);
