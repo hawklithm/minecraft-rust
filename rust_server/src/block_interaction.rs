@@ -11992,11 +11992,6 @@ storage.save_end_crystals(&end_crystals)?;
                 } else {
                     crate::storage::DimensionKey::Overworld
                 };
-                if dimension != crate::storage::DimensionKey::Overworld {
-                    return Err(format!(
-                        "saving players in {dimension:?} is not supported by the active world session"
-                    ));
-                }
                 let stored = crate::storage::StoredPlayer {
                         dimension,
                         inventory: inv.clone(),

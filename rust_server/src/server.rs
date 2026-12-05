@@ -1305,6 +1305,12 @@ mod tests {
                 assert_eq!(worlds.player_dimension(key), dimension);
                 assert_eq!(worlds.take_restored_pose(key), Some((pos,(42.0,10.0))));
             }
+            state.save_worlds().expect("online players in either level must not block a world save");
+            {
+                let mut cold = crate::storage::WorldStorage::open(&root);
+                let saved = cold.load_player_uuid_checked(&uuid).unwrap().unwrap();
+                assert_eq!(saved.dimension, dimension); assert_eq!(saved.pos, Some(pos));
+            }
             if dimension == TheEnd {
                 state.begin_draining();
                 state.recover_draining_player_sessions_after_join().unwrap();
