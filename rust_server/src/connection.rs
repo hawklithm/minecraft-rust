@@ -3730,7 +3730,11 @@ async fn configuration_stage(
                 // PASS) and still records the sequence ack.
                 if let Some(hit) = crate::block_interaction::decode_use_item_on(&payload) {
                     let corrections = {
-                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        if dimension_block_correction(&world, player_key, hit.pos).is_some()
+                            && admit_use_item_on(&world, &mut interaction, hit, movement_session.has_client_loaded()) {
+                            try_dimension_plain_block_placement(&mut world, player_key, hit);
+                        }
                         dimension_block_correction(&world, player_key, hit.pos).map(|clicked| {
                             let mut corrections = vec![(hit.pos, clicked)];
                             let offset = match hit.direction {
@@ -3757,6 +3761,7 @@ async fn configuration_stage(
                                 }
                             }
                         }
+                        sync_inventory(conn, &state, player_key).await;
                         continue;
                     }
                     // E67: a right-click on a chest/hopper opens its menu
@@ -8835,6 +8840,74 @@ fn try_dimension_creative_destroy(
     }
 }
 
+// These full cubes have no placement orientation, block entity, falling
+// behavior or interaction. Other block families remain on the correction path
+// until their dimension-owned placement and lifecycle logic is implemented.
+fn plain_placeable_cube(name: &str) -> bool {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    matches!(name, "stone" | "cobblestone" | "cobbled_deepslate" | "dirt" | "coarse_dirt" |
+        "netherrack" | "end_stone" | "obsidian" | "crying_obsidian" | "bedrock" | "bricks" |
+        "stone_bricks" | "nether_bricks" | "red_nether_bricks" | "end_stone_bricks" |
+        "glass" | "tinted_glass" | "moss_block" | "mud_bricks" | "packed_mud")
+        || name.ends_with("_planks") || name.ends_with("_concrete") || name.ends_with("_wool")
+        || (name.ends_with("_terracotta") && !name.ends_with("_glazed_terracotta")) || name.ends_with("_stained_glass")
+}
+
+fn try_dimension_plain_block_placement(
+    worlds: &mut crate::world_set::WorldSet, player_key: u64, hit: crate::block_interaction::BlockHit,
+) -> bool {
+    use crate::storage::DimensionKey;
+    let dimension = worlds.player_dimension(player_key);
+    if dimension == DimensionKey::Overworld { return false; }
+    let mode = worlds.player_vitals(player_key).map(|v| v.game_mode);
+    if !matches!(mode, Some(crate::vitals::GameMode::Survival | crate::vitals::GameMode::Creative)) { return false; }
+    let Some(inv) = worlds.inventories.get(&player_key) else { return false; };
+    let slot = match hit.hand { 0 => inv.selected(), 1 => crate::inventory::SLOT_OFFHAND, _ => return false };
+    let stack = inv.slot(slot);
+    if stack.count == 0 { return false; }
+    let Some(item) = stack.item.and_then(|id| crate::items::item_registry().by_id(id as usize)) else { return false; };
+    let Some(block_name) = item.block_name.filter(|name| plain_placeable_cube(name)) else { return false; };
+    let Some(block_id) = crate::worldgen::block_id(block_name) else { return false; };
+    let clicked = match dimension { DimensionKey::TheNether => worlds.nether_block(hit.pos),
+        DimensionKey::TheEnd => worlds.end_block(hit.pos), DimensionKey::Overworld => None };
+    let Some(clicked) = clicked else { return false; };
+    // Do not override the use behavior of unsupported interactive blocks.
+    if clicked != crate::worldgen::AIR && !crate::worldgen::is_fluid(clicked)
+        && !plain_placeable_cube(&crate::worldgen::block_name(clicked)) { return false; }
+    let target = if clicked == crate::worldgen::AIR || crate::worldgen::is_fluid(clicked) { hit.pos } else {
+        let (dx,dy,dz) = match hit.direction { 0 => (0,-1,0), 1 => (0,1,0), 2 => (0,0,-1),
+            3 => (0,0,1), 4 => (-1,0,0), 5 => (1,0,0), _ => return false };
+        let (Some(x), Some(y), Some(z)) = (hit.pos.0.checked_add(dx), hit.pos.1.checked_add(dy), hit.pos.2.checked_add(dz)) else { return false; };
+        (x,y,z)
+    };
+    let existing = match dimension { DimensionKey::TheNether => worlds.nether_block(target),
+        DimensionKey::TheEnd => worlds.end_block(target), DimensionKey::Overworld => None };
+    if !existing.is_some_and(|id| id == crate::worldgen::AIR || crate::worldgen::is_fluid(id)) { return false; }
+    // Full-cube placement cannot intersect a player in this level.
+    if worlds.players.iter().any(|(key, &(x,y,z))| worlds.player_dimension(*key) == dimension
+        && x + 0.3 > target.0 as f64 && x - 0.3 < target.0 as f64 + 1.0
+        && y + 1.8 > target.1 as f64 && y < target.1 as f64 + 1.0
+        && z + 0.3 > target.2 as f64 && z - 0.3 < target.2 as f64 + 1.0) { return false; }
+    let state = crate::block_states::state_of(block_id);
+    let before = dimension_block_correction(worlds, player_key, target).flatten();
+    let lights = snapshot_dimension_light(worlds, dimension, [(target.0 >> 4, target.2 >> 4)]);
+    let result = worlds.set_dimension_states_batch(dimension, &[(target, state)]);
+    let after = dimension_block_correction(worlds, player_key, target).flatten();
+    if let Err(error) = result { eprintln!("dimension placement failed: {error}"); }
+    if after == before || after != Some(state) { return false; }
+    if mode == Some(crate::vitals::GameMode::Survival) {
+        if let Some(inv) = worlds.inventories.get_mut(&player_key) {
+            inv.set_slot(slot, stack.with_count(stack.count - 1));
+            inv.bump_state();
+        }
+        queue_player_hands_equipment_update(worlds.legacy_overworld_mut(), player_key);
+    }
+    worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
+        crate::block_interaction::encode_block_update_state(target, state), target, dimension);
+    broadcast_dimension_light_changes(worlds, dimension, lights);
+    true
+}
+
 fn admit_use_item_on(
     world: &crate::block_interaction::BlockWorld,
     interaction: &mut crate::block_interaction::PlayerInteraction,
@@ -9013,6 +9086,60 @@ fn queue_player_hands_equipment_update(
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn dimension_plain_placement_consumes_correct_hand_and_isolates_watchers() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd, TheNether};
+        use crate::world_set::{EndChunkRequest, NetherChunkRequest, WorldSet};
+        let root = std::env::temp_dir().join(format!("minecraft_dimension_placement_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut worlds = WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let NetherChunkRequest::Generate(job) = worlds.request_nether_chunk(0,0).unwrap() else { panic!("fresh Nether"); };
+        worlds.publish_nether_chunk_if_missing(job.generate()).unwrap();
+        let clicked = (8, 100, 8); let target = (9, 100, 8);
+        for dimension in [TheEnd, TheNether] {
+            match dimension {
+                TheEnd => { worlds.set_end_block(clicked, crate::worldgen::STONE).unwrap(); worlds.set_end_block(target, crate::worldgen::AIR).unwrap(); }
+                TheNether => { worlds.set_nether_block(clicked, crate::worldgen::STONE).unwrap(); worlds.set_nether_block(target, crate::worldgen::AIR).unwrap(); }
+                _ => unreachable!(),
+            }
+        }
+        for (key, dimension) in [(1,TheEnd),(2,TheEnd),(3,Overworld),(4,TheNether)] {
+            worlds.register_broadcast_listener(key); worlds.test_set_player_dimension(key, dimension);
+            worlds.set_player_pos(key,(8.5,100.0,6.5)); worlds.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        worlds.join_vitals(1); worlds.join_vitals(4);
+        let dirt = crate::items::item_registry().id_of("dirt").unwrap() as u32;
+        worlds.join_inventory(1).set_slot(crate::inventory::SLOT_OFFHAND, crate::inventory::Stack::of(dirt,2));
+        let mut interaction = crate::block_interaction::PlayerInteraction::new(); interaction.player_key = Some(1);
+        let hit = crate::block_interaction::BlockHit { hand: 1, pos: clicked, direction: 5, click: (1.0,0.5,0.5), inside: false, world_border_hit: false, sequence: 1 };
+        assert!(!admit_use_item_on(&worlds, &mut interaction, hit, false));
+        assert!(!admit_use_item_on(&worlds, &mut interaction, crate::block_interaction::BlockHit { pos: (100, 100, 100), ..hit }, true));
+        assert!(admit_use_item_on(&worlds, &mut interaction, hit, true));
+        worlds.set_player_pos(2, (9.5, 100.0, 8.5));
+        assert!(!try_dimension_plain_block_placement(&mut worlds,1,hit), "player collision rejects placement");
+        assert_eq!(worlds.inventories[&1].slot(crate::inventory::SLOT_OFFHAND).count,2);
+        worlds.set_player_pos(2, (8.5, 100.0, 6.5));
+        assert!(try_dimension_plain_block_placement(&mut worlds,1,hit));
+        assert_eq!(worlds.end_block(target),Some(crate::worldgen::DIRT));
+        assert_eq!(worlds.nether_block(target),Some(crate::worldgen::AIR));
+        assert_eq!(worlds.inventories[&1].slot(crate::inventory::SLOT_OFFHAND).count,1);
+        let update = crate::block_interaction::encode_block_update_state(target,crate::block_states::state_of(crate::worldgen::DIRT));
+        for key in [1,2] { assert!(worlds.take_broadcast(key).contains(&(crate::block_interaction::CB_BLOCK_UPDATE,update.clone()))); }
+        for key in [3,4] { assert!(!worlds.take_broadcast(key).iter().any(|(id,_)| *id == crate::block_interaction::CB_BLOCK_UPDATE)); }
+        worlds.set_player_game_mode(4,crate::vitals::GameMode::Creative);
+        worlds.join_inventory(4).set_slot(0,crate::inventory::Stack::of(dirt,2));
+        let main_hit = crate::block_interaction::BlockHit { hand: 0, ..hit };
+        assert!(try_dimension_plain_block_placement(&mut worlds,4,main_hit));
+        assert_eq!(worlds.nether_block(target),Some(crate::worldgen::DIRT));
+        assert_eq!(worlds.inventories[&4].slot(0).count,2);
+        assert!(!try_dimension_plain_block_placement(&mut worlds,4,main_hit), "occupied target");
+        assert!(!plain_placeable_cube("red_glazed_terracotta"));
+        assert!(!plain_placeable_cube("chest"));
+        drop(worlds); let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn creative_destroy_updates_only_the_players_dimension_and_watchers() {
