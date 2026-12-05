@@ -1062,6 +1062,7 @@ fn explode_impl(
     // Measure exposure before modifying the terrain, so a wall can shield a
     // player even when the blast subsequently destroys that wall.
     let victims: Vec<_> = world.players.iter().filter_map(|(&key, &pos)| {
+        if world.player_dimension(key) != crate::storage::DimensionKey::Overworld { return None; }
         let distance = d_at(center, pos);
         (distance <= r as f64).then_some((key, pos, distance))
     }).collect();
@@ -1669,6 +1670,23 @@ mod tests {
         let impulse = impulses.mobs.iter().find(|(id, _, _)| *id == 2004).unwrap().2;
         assert_eq!(impulse, (0.0, 0.0, 0.0));
         assert_eq!(w.mob_vitals[&2004].health, 9.0);
+    }
+
+    #[test]
+    fn overworld_explosion_does_not_damage_or_push_players_in_other_dimensions() {
+        use crate::storage::DimensionKey::{TheEnd, TheNether};
+        let mut world=flat_world();
+        for (key,dimension) in [(2,TheNether),(3,TheEnd)] {
+            world.set_player_pos(key,(8.0,62.0,8.0));
+            world.join_vitals(key);
+            world.test_set_player_dimension(key,dimension);
+        }
+        let impulses=explode_with_random(&mut world,(8.0,62.0,8.0),3.0,None,&mut AiOutcome::default(),|| 0.5);
+        assert!(world.player_vitals(1).unwrap().health < 20.0);
+        for key in [2,3] {
+            assert_eq!(world.player_vitals(key).unwrap().health,20.0);
+            assert!(!impulses.players.iter().any(|(victim,_)| *victim==key));
+        }
     }
 
     #[test]

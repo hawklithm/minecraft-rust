@@ -7907,6 +7907,7 @@ fn queue_ai_outcome(
         let poof = crate::game_packets_extra::simple_particle(poof);
         let smoke = crate::game_packets_extra::simple_particle(smoke);
         let recipients: Vec<u64> = world.players.iter().filter_map(|(&key, &pos)| {
+            if world.player_dimension(key) != crate::storage::DimensionKey::Overworld { return None; }
             let distance = (pos.0 - explosion.pos.0).powi(2)
                 + (pos.1 - explosion.pos.1).powi(2) + (pos.2 - explosion.pos.2).powi(2);
             (distance < 4096.0).then_some(key)
@@ -7931,6 +7932,11 @@ mod creeper_explosion_delivery_tests {
             world.set_player_pos(key, pos);
             world.register_broadcast_listener(key);
         }
+        for (key,dimension) in [(4,crate::storage::DimensionKey::TheNether),(5,crate::storage::DimensionKey::TheEnd)] {
+            world.set_player_pos(key,(8.0,100.0,8.0));
+            world.test_set_player_dimension(key,dimension);
+            world.register_broadcast_listener(key);
+        }
         world.get_or_generate(0, 0);
         let kind = crate::entity_types::ENTITY_TYPES.id_of("creeper").unwrap();
         let category = crate::entity_types::ENTITY_TYPES.by_id(kind).unwrap().category;
@@ -7947,7 +7953,7 @@ mod creeper_explosion_delivery_tests {
         assert_eq!(packets.len(), 2);
         assert_eq!(packets.iter().find(|entry| entry.only == Some(1)).unwrap().payload[32], 1);
         assert_eq!(packets.iter().find(|entry| entry.only == Some(2)).unwrap().payload[32], 0);
-        assert!(packets.iter().all(|entry| entry.only != Some(3)));
+        assert!(packets.iter().all(|entry| ![Some(3),Some(4),Some(5)].contains(&entry.only)));
     }
 
     #[test]
