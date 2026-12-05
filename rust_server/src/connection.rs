@@ -2694,7 +2694,7 @@ async fn configuration_stage(
         it
     };
     let mut dimension_mining = crate::dimension_mining::DimensionMining::default();
-    let mut dimension_workbench = None;
+    let mut dimension_station = None;
     // P2 (E64): the chunk view this connection has already received. The
     // initial two batches stream exactly `view_for((0,0), 2)` = 25 chunks.
     let mut sent_chunks: std::collections::BTreeSet<(i32, i32)> =
@@ -2825,7 +2825,7 @@ async fn configuration_stage(
                     let effects=interaction.tick(&mut world);
                     if movement_session.has_client_loaded() { dimension_mining.tick(&mut world,player_key,&mut interaction); }
                     else { dimension_mining.cancel(&mut world,player_key); }
-                    validate_dimension_workbench(&mut world,player_key,&interaction,&mut dimension_workbench);
+                    validate_dimension_station(&mut world,player_key,&interaction,&mut dimension_station);
                     effects
                 };
                 send_effects(conn, &state, player_key, &effects).await;
@@ -3758,13 +3758,14 @@ async fn configuration_stage(
                 if let Some(hit) = crate::block_interaction::decode_use_item_on(&payload) {
                     let opened = {
                         let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
-                        try_open_dimension_workbench(&mut world,player_key,&mut interaction,hit,movement_session.has_client_loaded())
+                        try_open_dimension_station(&mut world,player_key,&mut interaction,hit,movement_session.has_client_loaded())
                     };
                     if let Some(binding)=opened {
-                        dimension_workbench=Some(binding);
-                        let payload=crate::containers::encode_open_screen(binding.2,crate::containers::MenuKind::Crafting);
+                        dimension_station=Some(binding);
+                        let payload=crate::containers::encode_open_screen(binding.2,binding.3);
                         conn.write_packet_plain(CB_OPEN_SCREEN,&payload).await?;
                         sync_menu(conn,&state,player_key).await;
+                        if binding.3==crate::containers::MenuKind::Stonecutter { sync_stonecutter_data(conn,&state,player_key).await; }
                         continue;
                     }
                     let overworld_anchor_handled = {
@@ -4978,6 +4979,11 @@ async fn configuration_stage(
                     .await;
             }
             Ok(Ok(Some((SB_CONTAINER_BUTTON_CLICK, payload)))) if game_entered => {
+                let closed = {
+                    let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
+                    validate_dimension_station(&mut world,player_key,&interaction,&mut dimension_station)
+                };
+                if closed { sync_inventory(conn,&state,player_key).await; continue; }
                 let Some(button) = crate::containers::decode_button_click(&payload) else {
                     continue;
                 };
@@ -5080,7 +5086,7 @@ async fn configuration_stage(
             Ok(Ok(Some((SB_CONTAINER_CLICK, payload)))) if game_entered => {
                 let closed = {
                     let mut world=state.world.lock().unwrap_or_else(|e|e.into_inner());
-                    validate_dimension_workbench(&mut world,player_key,&interaction,&mut dimension_workbench)
+                    validate_dimension_station(&mut world,player_key,&interaction,&mut dimension_station)
                 };
                 if closed { sync_inventory(conn,&state,player_key).await; continue; }
                 if let Some(click) = crate::containers::decode_click(&payload) {
@@ -8930,32 +8936,37 @@ fn dimension_block_correction(
     }
 }
 
-type DimensionWorkbench = (crate::storage::DimensionKey,crate::block_interaction::Pos,u32);
+type DimensionStation = (crate::storage::DimensionKey,crate::block_interaction::Pos,u32,crate::containers::MenuKind);
 
-fn try_open_dimension_workbench(
+fn try_open_dimension_station(
     worlds:&mut crate::world_set::WorldSet,key:u64,interaction:&mut crate::block_interaction::PlayerInteraction,
     hit:crate::block_interaction::BlockHit,loaded:bool,
-) -> Option<DimensionWorkbench> {
+) -> Option<DimensionStation> {
     let dimension=worlds.player_dimension(key);
     let state=dimension_block_correction(worlds,key,hit.pos).flatten()?;
-    let table=crate::worldgen::block_id("crafting_table")?;
-    if crate::block_states::block_of_state(state)!=Some(table) { return None; }
+    let block=crate::block_states::block_of_state(state)?;
+    let kind=match crate::block_interaction::block_registry().name_of(block as usize)? {
+        "crafting_table"=>crate::containers::MenuKind::Crafting,
+        "stonecutter"=>crate::containers::MenuKind::Stonecutter,
+        _=>return None,
+    };
     if worlds.player_vitals(key).is_none_or(|v|v.is_dead() || v.game_mode==crate::vitals::GameMode::Spectator) { return None; }
     if worlds.player_shift_key_down(key) && worlds.inventories.get(&key).is_some_and(|inv|
         !inv.held().is_empty() || !inv.slot(crate::inventory::SLOT_OFFHAND).is_empty()) { return None; }
     if !admit_use_item_on(worlds.legacy_overworld(),interaction,hit,loaded) { return None; }
-    let id=worlds.open_container(key,hit.pos,crate::containers::MenuKind::Crafting);
-    Some((dimension,hit.pos,id))
+    let id=worlds.open_container(key,hit.pos,kind);
+    Some((dimension,hit.pos,id,kind))
 }
 
-/// Close an invalid table before accepting another click, returning its inputs.
-fn validate_dimension_workbench(worlds:&mut crate::world_set::WorldSet,key:u64,
-    interaction:&crate::block_interaction::PlayerInteraction,binding:&mut Option<DimensionWorkbench>) -> bool {
-    let Some((dimension,pos,id))=*binding else { return false };
-    if !worlds.open_menu(key).is_some_and(|menu|menu.container_id==id && menu.kind==crate::containers::MenuKind::Crafting) {
+/// Close an invalid station before accepting another click, returning its inputs.
+fn validate_dimension_station(worlds:&mut crate::world_set::WorldSet,key:u64,
+    interaction:&crate::block_interaction::PlayerInteraction,binding:&mut Option<DimensionStation>) -> bool {
+    let Some((dimension,pos,id,kind))=*binding else { return false };
+    if !worlds.open_menu(key).is_some_and(|menu|menu.container_id==id && menu.kind==kind) {
         *binding=None; return false;
     }
-    let table=crate::worldgen::block_id("crafting_table");
+    let table=crate::worldgen::block_id(match kind { crate::containers::MenuKind::Crafting=>"crafting_table",
+        crate::containers::MenuKind::Stonecutter=>"stonecutter", _=>return false });
     let current=dimension_block_correction(worlds,key,pos).flatten().and_then(crate::block_states::block_of_state);
     let valid=worlds.player_dimension(key)==dimension && current==table
         && interaction.within_interaction_reach_margin(worlds.legacy_overworld(),pos,4.0)
@@ -9014,7 +9025,7 @@ fn try_dimension_creative_destroy(
 // until their dimension-owned placement and lifecycle logic is implemented.
 pub(crate) fn supported_dimension_cube(name: &str) -> bool {
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    matches!(name, "crafting_table" | "stone" | "cobblestone" | "cobbled_deepslate" | "dirt" | "coarse_dirt" |
+    matches!(name, "crafting_table" | "stonecutter" | "stone" | "cobblestone" | "cobbled_deepslate" | "dirt" | "coarse_dirt" |
         "netherrack" | "end_stone" | "obsidian" | "crying_obsidian" | "bedrock" | "bricks" |
         "stone_bricks" | "nether_bricks" | "red_nether_bricks" | "end_stone_bricks" |
         "glass" | "tinted_glass" | "moss_block" | "mud_bricks" | "packed_mud" | "respawn_anchor")
@@ -9187,6 +9198,13 @@ fn try_dimension_block_placement(
         let Some(state) = crate::state_props::state_id(block_id, &[("type", kind), ("waterlogged", if wet { "true" } else { "false" })]) else { return false; };
         let (low, high) = match kind { "top" => (0.5, 1.0), "bottom" => (0.0, 0.5), _ => (0.0, 1.0) };
         (state, low, high)
+    } else if block_name=="stonecutter" {
+        let yaw=worlds.player_rot.get(&player_key).map(|rotation|rotation.0).unwrap_or(0.0);
+        if !yaw.is_finite() { return false; }
+        let index=((yaw / 90.0 + 0.5).floor() as i32).rem_euclid(4);
+        let facing=["north","east","south","west"][index as usize];
+        let Some(state)=crate::state_props::state_id(block_id,&[("facing",facing)]) else { return false; };
+        (state,0.0,9.0/16.0)
     } else {
         let props = crate::block_interaction::placement_props(block_name, hit.direction);
         let state = if props.is_empty() { crate::block_states::state_of(block_id) }
@@ -9409,6 +9427,62 @@ mod player_action_drop_dispatch_tests {
     use super::*;
 
     #[test]
+    fn dimension_stonecutter_places_orients_selects_recipe_and_returns_input() {
+        use crate::storage::DimensionKey::{TheEnd,TheNether};
+        use crate::world_set::{EndChunkRequest,NetherChunkRequest};
+        let root=std::env::temp_dir().join(format!("dimension_stonecutter_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=crate::world_set::WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        let EndChunkRequest::Generate(end)=world.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        world.publish_end_chunk_if_missing(end.generate()).unwrap();
+        let NetherChunkRequest::Generate(nether)=world.request_nether_chunk(0,0).unwrap() else { panic!("fresh Nether"); };
+        world.publish_nether_chunk_if_missing(nether.generate()).unwrap();
+        let pos=(8,100,8); let base=(8,99,8); let cutter=crate::worldgen::block_id("stonecutter").unwrap();
+        let cutter_item=crate::items::item_registry().id_of("stonecutter").unwrap() as u32;
+        let andesite=crate::items::item_registry().id_of("andesite").unwrap() as u32;
+        let stone=crate::block_states::state_of(crate::worldgen::STONE); let air=crate::block_states::state_of(crate::worldgen::AIR);
+        for (key,dimension,yaw,facing) in [(1,TheEnd,90.0,"east"),(2,TheNether,180.0,"south")] {
+            world.set_dimension_states_batch(dimension,&[(base,stone),(pos,air)]).unwrap();
+            world.set_player_pos(key,(8.5,100.0,6.5)); world.test_set_player_dimension(key,dimension); world.set_player_rot(key,yaw,0.0);
+            world.join_vitals(key); world.join_inventory(key); world.register_broadcast_listener(key);
+            world.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+            world.inventories.get_mut(&key).unwrap().set_slot(0,crate::inventory::Stack::of(cutter_item,1));
+            let hit=crate::block_interaction::BlockHit { hand:0,pos:base,direction:1,click:(0.5,1.0,0.5),inside:false,world_border_hit:false,sequence:1 };
+            assert!(try_dimension_block_placement(&mut world,key,hit));
+            let state=dimension_block_correction(&world,key,pos).flatten().unwrap();
+            assert_eq!(crate::block_states::block_of_state(state),Some(cutter));
+            assert_eq!(crate::state_props::state_value(state,"facing"),Some(facing));
+            world.inventories.get_mut(&key).unwrap().set_slot(0,crate::inventory::Stack::of(andesite,3));
+            let mut interaction=crate::block_interaction::PlayerInteraction::new(); interaction.player_key=Some(key);
+            let mut binding=Some(try_open_dimension_station(&mut world,key,&mut interaction,crate::block_interaction::BlockHit { pos,..hit },true).unwrap());
+            assert_eq!(binding.unwrap().3,crate::containers::MenuKind::Stonecutter);
+            let click=|world:&crate::world_set::WorldSet,slot| {
+                let menu=world.open_menu(key).unwrap();
+                crate::containers::Click { container_id:menu.container_id,state_id:menu.state_id as u32,slot,button:0,
+                    input:crate::containers::INPUT_PICKUP,changed_slots:Vec::new(),carried:crate::inventory::Stack::EMPTY,
+                    changed_hashed:Vec::new(),carried_hashed:crate::containers::HashedStack::EMPTY }
+            };
+            let c=click(&world,29); assert!(world.click_stonecutter(key,&c).unwrap().applied);
+            let c=click(&world,0); assert!(world.click_stonecutter(key,&c).unwrap().applied);
+            let recipe=crate::stonecutting_data::recipes_for(andesite)[1].1;
+            let (selected,_)=world.select_stonecutter_recipe(key,1).unwrap();
+            assert_eq!(selected,crate::inventory::Stack::of(recipe.result,recipe.count));
+            let c=click(&world,1); let result=world.click_stonecutter(key,&c).unwrap();
+            assert_eq!(result.carried,selected);
+            world.set_player_pos(key,(100.0,100.0,100.0));
+            assert!(validate_dimension_station(&mut world,key,&interaction,&mut binding));
+            assert!(world.open_menu(key).is_none());
+            assert!(world.inventories[&key].total_items()>=2+recipe.count);
+        }
+        world.save_world().unwrap(); drop(world);
+        let mut cold=crate::world_set::WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        assert!(matches!(cold.request_end_chunk(0,0).unwrap(),EndChunkRequest::Ready));
+        assert!(matches!(cold.request_nether_chunk(0,0).unwrap(),NetherChunkRequest::Ready));
+        assert_eq!(cold.end_block(pos),Some(cutter)); assert_eq!(cold.nether_block(pos),Some(cutter));
+        drop(cold); let _=std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn dimension_workbench_places_crafts_and_returns_inputs_on_invalidity() {
         use crate::storage::DimensionKey::{TheEnd,TheNether};
         use crate::world_set::{EndChunkRequest,NetherChunkRequest};
@@ -9438,8 +9512,8 @@ mod player_action_drop_dispatch_tests {
             world.inventories.get_mut(&key).unwrap().set_slot(0,crate::inventory::Stack::of(log,2));
             let mut interaction=crate::block_interaction::PlayerInteraction::new(); interaction.player_key=Some(key);
             let hit=crate::block_interaction::BlockHit { pos,..hit };
-            assert!(try_open_dimension_workbench(&mut world,key,&mut interaction,hit,false).is_none());
-            let mut binding=Some(try_open_dimension_workbench(&mut world,key,&mut interaction,hit,true).unwrap());
+            assert!(try_open_dimension_station(&mut world,key,&mut interaction,hit,false).is_none());
+            let mut binding=Some(try_open_dimension_station(&mut world,key,&mut interaction,hit,true).unwrap());
             let click=|world:&crate::world_set::WorldSet,slot| {
                 let menu=world.open_menu(key).unwrap();
                 crate::containers::Click { container_id:menu.container_id,state_id:menu.state_id as u32,slot,button:0,
@@ -9451,22 +9525,22 @@ mod player_action_drop_dispatch_tests {
             let c=click(&world,0); let result=world.click_crafting_table(key,&c).unwrap();
             assert_eq!(result.carried,crate::inventory::Stack::of(planks,4));
             world.set_player_pos(key,(100.0,100.0,100.0));
-            assert!(validate_dimension_workbench(&mut world,key,&interaction,&mut binding));
+            assert!(validate_dimension_station(&mut world,key,&interaction,&mut binding));
             assert!(world.open_menu(key).is_none());
             assert!(world.inventories[&key].total_items()>=5,"grid and cursor return to inventory");
             assert!(world.take_broadcast(key).iter().any(|(id,_)|*id==crate::game_packets_data::CB_CONTAINER_CLOSE));
             world.set_player_pos(key,(8.5,100.0,6.5));
             world.set_player_shift_key_down(key,true);
-            assert!(try_open_dimension_workbench(&mut world,key,&mut interaction,hit,true).is_none(),"sneaking with an item bypasses table use");
+            assert!(try_open_dimension_station(&mut world,key,&mut interaction,hit,true).is_none(),"sneaking with an item bypasses table use");
             world.set_player_shift_key_down(key,false);
-            let mut binding=Some(try_open_dimension_workbench(&mut world,key,&mut interaction,hit,true).unwrap());
+            let mut binding=Some(try_open_dimension_station(&mut world,key,&mut interaction,hit,true).unwrap());
             let other=if dimension==TheEnd { TheNether } else { TheEnd };
             world.test_set_player_dimension(key,other);
-            assert!(validate_dimension_workbench(&mut world,key,&interaction,&mut binding),"dimension transition closes the old window");
+            assert!(validate_dimension_station(&mut world,key,&interaction,&mut binding),"dimension transition closes the old window");
             world.test_set_player_dimension(key,dimension);
-            let mut binding=Some(try_open_dimension_workbench(&mut world,key,&mut interaction,hit,true).unwrap());
+            let mut binding=Some(try_open_dimension_station(&mut world,key,&mut interaction,hit,true).unwrap());
             world.set_dimension_states_batch(dimension,&[(pos,air)]).unwrap();
-            assert!(validate_dimension_workbench(&mut world,key,&interaction,&mut binding),"removing the table closes its window");
+            assert!(validate_dimension_station(&mut world,key,&interaction,&mut binding),"removing the table closes its window");
             world.set_dimension_states_batch(dimension,&[(pos,crate::block_states::state_of(table))]).unwrap();
         }
         world.save_world().unwrap(); drop(world);
@@ -19440,6 +19514,89 @@ mod shutdown_socket_tests {
         let key=*worlds.player_entity_ids.keys().next().unwrap();
         assert_eq!(worlds.open_menu(key).unwrap().container_id,container);
         assert_eq!(worlds.open_menu(key).unwrap().kind,crate::containers::MenuKind::Crafting);
+        assert_eq!(worlds.inventories[&key].slot(0).count,1);
+        drop(worlds); shutdown_tx.send_replace(true); drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(30),server).await.unwrap().unwrap().unwrap();
+        drop(state); let _=std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn end_stonecutter_opens_over_loopback() {
+        use crate::storage::DimensionKey;
+        let root = std::env::temp_dir().join(format!("minecraft_end_stonecutter_socket_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = offline_pipeline_state(&root);
+        let snapshot = Arc::new(crate::registry_snapshot::RegistrySnapshot::embedded_26_3().unwrap());
+        Arc::get_mut(&mut state).unwrap().registry_snapshot = Ok(snapshot.clone());
+        let name = "EndStoneSocket";
+        let uuid = crate::crypt::offline_player_uuid(name);
+        let pos = (8, 100, 8);
+        let anchor = crate::worldgen::block_id("stonecutter").unwrap();
+        {
+            let mut worlds = state.world.lock().unwrap();
+            worlds.component_context = snapshot.context.clone();
+            let mut player = crate::storage::StoredPlayer::default();
+            player.dimension = DimensionKey::TheEnd;
+            player.pos = Some((8.5, 100.0, 6.5));
+            let glowstone = crate::items::item_registry().id_of("fire_charge").unwrap() as u32;
+            player.inventory.set_slot(0, crate::inventory::Stack::of(glowstone, 1));
+            worlds.storage.as_mut().unwrap().save_player_uuid(&uuid, &player).unwrap();
+            let job = worlds.request_dimension_chunk(DimensionKey::TheEnd, 0, 0).unwrap().unwrap();
+            worlds.publish_dimension_chunk(DimensionKey::TheEnd, 0, 0, job.generate()).unwrap();
+            worlds.set_end_block(pos, anchor).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let conn = GameConnection::new_with_shutdown(stream, 0, shutdown_rx.clone());
+            handle_connection_with_shutdown(conn, server_state, shutdown_rx).await
+        });
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let mut handshake = Vec::new(); p::write_varint(&mut handshake, PROTOCOL_VERSION as u32);
+        p::write_string(&mut handshake, "localhost"); handshake.extend_from_slice(&25565u16.to_be_bytes()); p::write_varint(&mut handshake, 2);
+        peer.write_all(&client_frame(false, -1, 0, &handshake)).await.unwrap();
+        let mut hello = Vec::new(); p::write_string(&mut hello, name); hello.extend_from_slice(&uuid);
+        peer.write_all(&client_frame(false, -1, 0, &hello)).await.unwrap();
+        let (id, payload) = read_client_frame(&mut peer, false, -1).await; assert_eq!(id, 3);
+        let mut off = 0; let threshold = p::read_varint(&payload, &mut off) as i32;
+        assert_eq!(read_client_frame(&mut peer, true, threshold).await.0, 2);
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+        loop { if tokio::time::timeout(std::time::Duration::from_secs(90), read_client_frame(&mut peer, true, threshold)).await.unwrap().0 == 3 { break; } }
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+        loop {
+            let (id, payload) = tokio::time::timeout(std::time::Duration::from_secs(120), read_client_frame(&mut peer, true, threshold)).await.unwrap();
+            if id == CB_KEEP_ALIVE { peer.write_all(&client_frame(true, threshold, SB_KEEP_ALIVE, &payload)).await.unwrap(); }
+            if id == CB_PLAYER_POSITION {
+                let mut at = 0; let teleport = p::read_varint(&payload, &mut at);
+                let mut ack = Vec::new(); p::write_varint(&mut ack, teleport);
+                peer.write_all(&client_frame(true, threshold, SB_ACCEPT_TELEPORTATION, &ack)).await.unwrap();
+                break;
+            }
+        }
+        peer.write_all(&client_frame(true, threshold, SB_PLAYER_LOADED, &[])).await.unwrap();
+        let hit = |sequence| {
+            let mut payload = Vec::new(); p::write_varint(&mut payload, 0);
+            crate::block_interaction::write_block_pos(&mut payload, pos);
+            p::write_varint(&mut payload, 2);
+            for value in [0.5f32, 0.5, 0.0] { payload.extend_from_slice(&value.to_be_bytes()); }
+            payload.extend_from_slice(&[0, 0]); p::write_varint(&mut payload, sequence); payload
+        };
+        peer.write_all(&client_frame(true, threshold, crate::block_interaction::SB_USE_ITEM_ON, &hit(1))).await.unwrap();
+        let payload=loop {
+            let (id,payload)=tokio::time::timeout(std::time::Duration::from_secs(90),read_client_frame(&mut peer,true,threshold)).await.unwrap();
+            if id==CB_KEEP_ALIVE { peer.write_all(&client_frame(true,threshold,SB_KEEP_ALIVE,&payload)).await.unwrap(); }
+            if id==CB_OPEN_SCREEN { break payload; }
+        };
+        let mut at=0; let container=p::read_varint(&payload,&mut at);
+        assert_eq!(p::read_varint(&payload,&mut at),crate::containers::MENU_STONECUTTER);
+        let worlds=state.world.lock().unwrap();
+        let key=*worlds.player_entity_ids.keys().next().unwrap();
+        assert_eq!(worlds.open_menu(key).unwrap().container_id,container);
+        assert_eq!(worlds.open_menu(key).unwrap().kind,crate::containers::MenuKind::Stonecutter);
         assert_eq!(worlds.inventories[&key].slot(0).count,1);
         drop(worlds); shutdown_tx.send_replace(true); drop(peer);
         tokio::time::timeout(std::time::Duration::from_secs(30),server).await.unwrap().unwrap().unwrap();
