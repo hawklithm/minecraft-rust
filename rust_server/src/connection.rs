@@ -9494,12 +9494,13 @@ mod player_action_drop_dispatch_tests {
             let charged=crate::state_props::state_id(anchor,&[("charges","1")]).unwrap();
             let air=crate::block_states::state_of(crate::worldgen::AIR);
             let dirt=crate::block_states::state_of(crate::worldgen::block_id("dirt").unwrap());
+            let tnt=crate::block_states::state_of(crate::worldgen::block_id("tnt").unwrap());
             let water=crate::block_states::state_of(crate::worldgen::WATER);
             let mut edits=Vec::new();
             for x in 4..=12 { for y in 97..=104 { for z in 4..=12 {
                 let p=(x,y,z);
                 if p==(10,100,8) { continue; }
-                let state=if p==pos { charged } else if p==(9,100,8) { dirt }
+                let state=if p==pos { charged } else if p==(9,100,8) { dirt } else if p==(8,100,9) { tnt }
                     else if wet && p==(8,101,8) { water } else { air };
                 edits.push((p,state));
             }}}
@@ -9522,6 +9523,8 @@ mod player_action_drop_dispatch_tests {
             for key in [1,4] { assert!(worlds.take_broadcast(key).iter().any(|(id,_)| *id==crate::game_packets_data::CB_EXPLODE)); }
             for key in [2,3] { assert!(!worlds.take_broadcast(key).iter().any(|(id,_)| *id==crate::game_packets_data::CB_EXPLODE)); }
             if !wet {
+                assert!(worlds.primed_tnt.values().any(|tnt|tnt.dimension==TheEnd && (10..30).contains(&tnt.fuse)),
+                    "an End anchor blast primes nearby TNT");
                 assert!(worlds.dropped_items.values().any(|item| item.dimension==TheEnd &&
                     item.stack.item.and_then(|id| crate::items::item_registry().name_of(id as usize))==Some("dirt")));
             }
@@ -9537,6 +9540,7 @@ mod player_action_drop_dispatch_tests {
             assert_eq!(cold.end_state((9,100,8))==Some(dirt),wet);
             if !wet { assert!(cold.dropped_items.values().any(|item| item.dimension==TheEnd &&
                 item.stack.item.and_then(|id| crate::items::item_registry().name_of(id as usize))==Some("dirt"))); }
+            if !wet { assert!(cold.primed_tnt.values().any(|tnt|tnt.dimension==TheEnd && (10..30).contains(&tnt.fuse))); }
             drop(cold); let _=std::fs::remove_dir_all(root);
         }
     }

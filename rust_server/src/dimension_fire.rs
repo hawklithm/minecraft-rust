@@ -93,14 +93,14 @@ pub(crate) fn tick_end_fire(world: &mut WorldSet, pos: Pos, now: i64) {
         } else { state };
     if new_state!=state { edits.insert(pos,new_state); }
     let mut created=BTreeSet::new();
+    let mut primed=BTreeSet::new();
     if !extinguish && (infinite || has_fuel) {
         for (dx,dy,dz,chance) in [(1,0,0,300),(-1,0,0,300),(0,-1,0,250),(0,1,0,250),(0,0,-1,300),(0,0,1,300)] {
             let Some(target)=offset(pos,dx,dy,dz) else { continue };
             let Some((_,burn))=odds(world,&edits,target) else { continue };
             if random.next_int_bounded_vanilla(chance) as u32>=burn || !may_change(world,target) { continue; }
             let Some(old)=state_at(world,&edits,target).and_then(crate::block_states::block_of_state) else { continue };
-            // Non-Overworld primed TNT and block-entity destruction are not wired yet.
-            if Some(old)==crate::worldgen::block_id("tnt") { continue; }
+            if Some(old)==crate::worldgen::block_id("tnt") { primed.insert(target); }
             let replacement=if random.next_int_bounded_vanilla((age+10) as i32)<5 {
                 let child_age=(age+random.next_int_bounded_vanilla(5) as u32/4).min(15);
                 let Some(value)=fire_state(world,&edits,target,child_age) else { continue }; value
@@ -144,6 +144,9 @@ pub(crate) fn tick_end_fire(world: &mut WorldSet, pos: Pos, now: i64) {
             let due=now.saturating_add(30+i64::from(random.next_int_bounded_vanilla(10)));
             if let Err(error)=world.schedule_end_fire(changed,due) { eprintln!("End fire scheduling failed at {changed:?}: {error}"); }
         }
+        if primed.contains(&changed) {
+            world.spawn_primed_tnt_in_dimension(changed,None,80,true,DimensionKey::TheEnd);
+        }
     }
     crate::connection::broadcast_dimension_light_changes(world,DimensionKey::TheEnd,lights);
 }
@@ -169,10 +172,11 @@ mod tests {
         let mut edits=Vec::new();
         for x in 4..=12 { for z in 4..=12 {
             edits.push(((x,99,z),bedrock));
-            edits.push(((x,100,z),if (x,z)==(8,8) {crate::block_states::state_of(fire)} else {air}));
+            edits.push(((x,100,z),if (x,z)==(8,8) {crate::block_states::state_of(fire)}
+                else if (x,z)==(9,8) {crate::block_states::state_of(tnt)} else {air}));
             for y in 101..=105 {
                 let id=if y==101 && (5..=11).contains(&x) && (5..=11).contains(&z) {
-                    if (x,z)==(9,8) {tnt} else {leaves}
+                    leaves
                 } else {crate::worldgen::AIR};
                 edits.push(((x,y,z),crate::block_states::state_of(id)));
             }
@@ -186,10 +190,12 @@ mod tests {
         let spread:Vec<_>=(5..=11).flat_map(|x|(5..=11).map(move |z|(x,100,z)))
             .filter(|&p|p!=(8,100,8) && world.end_block(p)==Some(fire)).collect();
         let burned=(5..=11).flat_map(|x|(5..=11).map(move |z|(x,101,z)))
-            .filter(|&p|p!=(9,101,8) && world.end_block(p)!=Some(leaves)).count();
+            .filter(|&p|world.end_block(p)!=Some(leaves)).count();
         assert!(!spread.is_empty(),"fire spreads to nearby air with fuel");
         assert!(burned>0,"neighboring leaves are consumed or ignited");
-        assert_eq!(world.end_block((9,101,8)),Some(tnt),"TNT is preserved until End priming is implemented");
+        assert_ne!(world.end_block((9,100,8)),Some(tnt),"fire consumes adjacent TNT");
+        assert!(world.primed_tnt.values().any(|entity|entity.dimension==TheEnd && entity.fuse==80),
+            "burned TNT creates an End-owned entity");
         assert!(world.take_broadcast(1).iter().any(|(id,_)|*id==crate::block_interaction::CB_BLOCK_UPDATE));
         assert!(world.take_broadcast(2).iter().all(|(id,_)|*id!=crate::block_interaction::CB_BLOCK_UPDATE));
         world.save_world().unwrap(); drop(world);

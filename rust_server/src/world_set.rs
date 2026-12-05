@@ -651,7 +651,10 @@ impl WorldSet {
     where F: FnMut(&mut BlockWorld, &crate::block_interaction::WorldSimulationStep) {
         let view = DimensionItemView { nether: self.nether_runtime.as_ref(), end: self.end_runtime.as_ref() };
         let batch = self.legacy_overworld.tick_simulation_at_with_dimension_view(now,Some(&view),on_step);
-        for step in &batch.steps { self.tick_end_fire(step.game_time); }
+        for step in &batch.steps {
+            crate::dimension_tnt::tick_end_tnt(self);
+            self.tick_end_fire(step.game_time);
+        }
         batch
     }
 
