@@ -17840,7 +17840,7 @@ mod shutdown_socket_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn production_connection_enters_end_portal_and_streams_destination() {
+    async fn production_ticker_enters_end_portal_and_streams_destination() {
         let storage_root = std::env::temp_dir().join(format!(
             "re_minecraft_transfer_pipeline_{}_{}",
             std::process::id(),
@@ -17948,19 +17948,18 @@ mod shutdown_socket_tests {
             let cell = (position.0.floor() as i32, position.1.floor() as i32, position.2.floor() as i32);
             let portal = crate::worldgen::block_id("end_portal").unwrap();
             assert!(world.set_block(cell, portal), "place the test portal in the isolated world");
-            let now = std::time::Instant::now();
-            world.refresh_player_portal_samples();
-            world.tick_simulation_at_with(now, |world, step| apply_world_simulation_step(world, step));
-            world.refresh_player_portal_samples();
-            world.tick_simulation_at_with(now + std::time::Duration::from_millis(50),
-                |world, step| apply_world_simulation_step(world, step));
-            assert!(world.pending_dimension_travel.contains_key(&player_key), "production simulation queues the portal transfer");
         }
+        let ticker = tokio::spawn(run_world_ticker(state.clone(), shutdown_tx.subscribe()));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
         let mut saw_respawn = false;
         let mut saw_end_center = false;
         for _ in 0..1000 {
-            let (id, payload) = tokio::time::timeout(std::time::Duration::from_secs(90),
-                read_client_frame(&mut peer, true, threshold)).await.expect("transfer packet arrives");
+            let (id, payload) = tokio::time::timeout_at(deadline,
+                read_client_frame(&mut peer, true, threshold)).await.unwrap_or_else(|_| {
+                    if let Ok(world) = state.world.try_lock() { eprintln!("[portal-diagnostic] clock={} player={:?} pending={:?} process={:?} dimension={:?}", world.clock.game_time, world.players.get(&player_key), world.pending_dimension_travel.get(&player_key), world.player_portal_processes.get(&player_key), world.player_dimension(player_key)); }
+                    else { eprintln!("[portal-diagnostic] world mutex held at deadline"); }
+                    panic!("transfer deadline elapsed")
+                });
             if id == CB_KEEP_ALIVE { peer.write_all(&client_frame(true, threshold, SB_KEEP_ALIVE, &payload)).await.unwrap(); }
             if id == CB_PLAYER_POSITION {
                 let mut offset = 0; let teleport = p::read_varint(&payload, &mut offset);
@@ -18000,6 +17999,7 @@ mod shutdown_socket_tests {
 
         shutdown_tx.send_replace(true);
         drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(30), ticker).await.expect("ticker shutdown").unwrap();
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), server)
             .await
             .expect("connection task finishes")

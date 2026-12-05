@@ -35,18 +35,20 @@ pub fn state_of(block_id: u32) -> u32 {
 
 /// wire state id → block id（区间反查）。
 ///
-/// 状态 id 在每个方块内部是连续区间 `[base, base + count)`，所以直接扫一遍
-/// 即可；1286 项、调用频率低（只在需要从客户端回读方块时用）。
+/// State IDs are contiguous per block. Build the reverse table once because
+/// world lighting resolves millions of state IDs in a single tick.
 pub fn block_of_state(state_id: u32) -> Option<u32> {
-    let mut base: u32 = 0;
-    for (id, count) in STATE_COUNT.iter().enumerate() {
-        let count = *count as u32;
-        if state_id < base + count {
-            return Some(id as u32);
+    static IDS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        let mut ids = Vec::new();
+        let mut base = 0usize;
+        for (id, count) in STATE_COUNT.iter().enumerate() {
+            let count = *count as usize;
+            if count != 0 { ids.resize(base + count, id as u32); }
+            base += count.max(1);
         }
-        base += count.max(1);
-    }
-    None
+        ids
+    }).get(state_id as usize).copied()
 }
 
 /// 方块名（`stone` / `minecraft:stone`）→ 默认 state id（探针/调试用）。
@@ -88,6 +90,22 @@ mod tests {
         for (id, state) in DEFAULT_STATE.iter().enumerate().take(64) {
             assert_eq!(block_of_state(*state), Some(id as u32));
         }
+    }
+
+    #[test]
+    fn reverse_table_matches_previous_lookup_for_all_states_and_bounds() {
+        let total: u32 = STATE_COUNT.iter().map(|count| u32::from(*count).max(1)).sum();
+        for state in 0..=total {
+            let mut base = 0;
+            let expected = STATE_COUNT.iter().enumerate().find_map(|(id, count)| {
+                let count = u32::from(*count);
+                let found = (state < base + count).then_some(id as u32);
+                base += count.max(1);
+                found
+            });
+            assert_eq!(block_of_state(state), expected, "state {state}");
+        }
+        assert_eq!(block_of_state(u32::MAX), None);
     }
 
     #[test]
