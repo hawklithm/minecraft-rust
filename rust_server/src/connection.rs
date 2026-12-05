@@ -8952,6 +8952,7 @@ fn try_open_dimension_station(
         "stonecutter"=>crate::containers::MenuKind::Stonecutter,
         "smithing_table"=>crate::containers::MenuKind::Smithing,
         "loom"=>crate::containers::MenuKind::Loom,
+        "grindstone"=>crate::containers::MenuKind::Grindstone,
         _=>return None,
     };
     if worlds.player_vitals(key).is_none_or(|v|v.is_dead() || v.game_mode==crate::vitals::GameMode::Spectator) { return None; }
@@ -8971,7 +8972,7 @@ fn validate_dimension_station(worlds:&mut crate::world_set::WorldSet,key:u64,
     }
     let table=crate::worldgen::block_id(match kind { crate::containers::MenuKind::Crafting=>"crafting_table",
         crate::containers::MenuKind::Stonecutter=>"stonecutter",crate::containers::MenuKind::Smithing=>"smithing_table",
-        crate::containers::MenuKind::Loom=>"loom", _=>return false });
+        crate::containers::MenuKind::Loom=>"loom",crate::containers::MenuKind::Grindstone=>"grindstone", _=>return false });
     let current=dimension_block_correction(worlds,key,pos).flatten().and_then(crate::block_states::block_of_state);
     let valid=worlds.player_dimension(key)==dimension && current==table
         && interaction.within_interaction_reach_margin(worlds.legacy_overworld(),pos,4.0)
@@ -9030,7 +9031,7 @@ fn try_dimension_creative_destroy(
 // until their dimension-owned placement and lifecycle logic is implemented.
 pub(crate) fn supported_dimension_cube(name: &str) -> bool {
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    matches!(name, "crafting_table" | "stonecutter" | "smithing_table" | "loom" | "stone" | "cobblestone" | "cobbled_deepslate" | "dirt" | "coarse_dirt" |
+    matches!(name, "crafting_table" | "stonecutter" | "smithing_table" | "loom" | "grindstone" | "stone" | "cobblestone" | "cobbled_deepslate" | "dirt" | "coarse_dirt" |
         "netherrack" | "end_stone" | "obsidian" | "crying_obsidian" | "bedrock" | "bricks" |
         "stone_bricks" | "nether_bricks" | "red_nether_bricks" | "end_stone_bricks" |
         "glass" | "tinted_glass" | "moss_block" | "mud_bricks" | "packed_mud" | "respawn_anchor")
@@ -9203,6 +9204,17 @@ fn try_dimension_block_placement(
         let Some(state) = crate::state_props::state_id(block_id, &[("type", kind), ("waterlogged", if wet { "true" } else { "false" })]) else { return false; };
         let (low, high) = match kind { "top" => (0.5, 1.0), "bottom" => (0.0, 0.5), _ => (0.0, 1.0) };
         (state, low, high)
+    } else if block_name=="grindstone" {
+        let yaw=worlds.player_rot.get(&player_key).map(|rotation|rotation.0).unwrap_or(0.0);
+        if !yaw.is_finite() { return false; }
+        let index=((yaw / 90.0 + 0.5).floor() as i32).rem_euclid(4) as usize;
+        let horizontal=["south","west","north","east"][index];
+        let (face,facing)=match hit.direction {
+            0=>("ceiling",horizontal), 1=>("floor",horizontal), 2=>("wall","north"),
+            3=>("wall","south"), 4=>("wall","west"), 5=>("wall","east"), _=>return false,
+        };
+        let Some(state)=crate::state_props::state_id(block_id,&[("face",face),("facing",facing)]) else { return false; };
+        (state,0.0,1.0)
     } else if matches!(block_name,"stonecutter" | "loom") {
         let yaw=worlds.player_rot.get(&player_key).map(|rotation|rotation.0).unwrap_or(0.0);
         if !yaw.is_finite() { return false; }
@@ -9430,6 +9442,69 @@ pub(crate) fn queue_player_hands_equipment_update(
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn dimension_grindstone_disenchants_and_awards_local_experience() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
+        use crate::world_set::{EndChunkRequest,NetherChunkRequest};
+        let root=std::env::temp_dir().join(format!("dimension_grindstone_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=crate::world_set::WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        let EndChunkRequest::Generate(end)=world.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        world.publish_end_chunk_if_missing(end.generate()).unwrap();
+        let NetherChunkRequest::Generate(nether)=world.request_nether_chunk(0,0).unwrap() else { panic!("fresh Nether"); };
+        world.publish_nether_chunk_if_missing(nether.generate()).unwrap();
+        let pos=(8,100,8); let base=(8,99,8);
+        let stone=crate::block_states::state_of(crate::worldgen::STONE); let air=crate::block_states::state_of(crate::worldgen::AIR);
+        let grinder=crate::worldgen::block_id("grindstone").unwrap();
+        let grinder_item=crate::items::item_registry().id_of("grindstone").unwrap() as u32;
+        let book=crate::items::item_registry().id_of("enchanted_book").unwrap() as u32;
+        let sharpness=crate::enchantments::ENCHANTMENTS.id_of("sharpness").unwrap() as u32;
+        world.set_player_pos(3,(8.5,100.0,6.5)); world.test_set_player_dimension(3,Overworld);
+        world.register_broadcast_listener(3); world.set_player_tracked_chunks(3,&[(0,0)].into_iter().collect());
+        for (key,dimension) in [(1,TheEnd),(2,TheNether)] {
+            world.set_dimension_states_batch(dimension,&[(base,stone),(pos,air)]).unwrap();
+            world.set_player_pos(key,(8.5,100.0,6.5)); world.test_set_player_dimension(key,dimension); world.set_player_rot(key,90.0,0.0);
+            world.join_vitals(key); world.join_inventory(key); world.register_broadcast_listener(key);
+            world.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+            world.inventories.get_mut(&key).unwrap().set_slot(0,crate::inventory::Stack::of(grinder_item,1));
+            let hit=crate::block_interaction::BlockHit { hand:0,pos:base,direction:1,click:(0.5,1.0,0.5),inside:false,world_border_hit:false,sequence:1 };
+            assert!(try_dimension_block_placement(&mut world,key,hit));
+            let placed=dimension_block_correction(&world,key,pos).flatten().unwrap();
+            assert_eq!(crate::block_states::block_of_state(placed),Some(grinder));
+            assert_eq!(crate::state_props::state_value(placed,"face"),Some("floor"));
+            assert_eq!(crate::state_props::state_value(placed,"facing"),Some("west"));
+            let mut patch=component_core::Patch::default();
+            patch.set(component_core::component_ids::STORED_ENCHANTMENTS,
+                component_core::Value::Enchantments([(sharpness,2)].into_iter().collect()));
+            world.inventories.get_mut(&key).unwrap().set_slot(0,crate::inventory::Stack::with_patch(book,1,patch));
+            let mut interaction=crate::block_interaction::PlayerInteraction::new(); interaction.player_key=Some(key);
+            let mut binding=Some(try_open_dimension_station(&mut world,key,&mut interaction,crate::block_interaction::BlockHit { pos,..hit },true).unwrap());
+            assert_eq!(binding.unwrap().3,crate::containers::MenuKind::Grindstone);
+            let click=|world:&crate::world_set::WorldSet,slot| {
+                let menu=world.open_menu(key).unwrap();
+                crate::containers::Click { container_id:menu.container_id,state_id:menu.state_id as u32,slot,button:0,
+                    input:crate::containers::INPUT_PICKUP,changed_slots:Vec::new(),carried:crate::inventory::Stack::EMPTY,
+                    changed_hashed:Vec::new(),carried_hashed:crate::containers::HashedStack::EMPTY }
+            };
+            for slot in [30,0] { let c=click(&world,slot); assert!(world.click_grindstone(key,&c).unwrap().applied); }
+            let c=click(&world,2); let result=world.click_grindstone(key,&c).unwrap();
+            assert_eq!(result.carried.item,crate::items::item_registry().id_of("book").map(|id|id as u32));
+            assert!(world.xp_orbs.values().any(|orb|orb.dimension==dimension));
+            world.set_player_pos(key,(100.0,100.0,100.0));
+            assert!(validate_dimension_station(&mut world,key,&interaction,&mut binding));
+            assert!(world.open_menu(key).is_none());
+        }
+        assert!(world.take_broadcast(3).iter().all(|(id,_)|*id!=crate::game_packets_data::CB_ADD_ENTITY));
+        world.save_world().unwrap(); drop(world);
+        let mut cold=crate::world_set::WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42,&root));
+        assert!(matches!(cold.request_end_chunk(0,0).unwrap(),EndChunkRequest::Ready));
+        assert!(matches!(cold.request_nether_chunk(0,0).unwrap(),NetherChunkRequest::Ready));
+        assert_eq!(cold.end_block(pos),Some(grinder)); assert_eq!(cold.nether_block(pos),Some(grinder));
+        assert!(cold.xp_orbs.values().any(|orb|orb.dimension==TheEnd));
+        assert!(cold.xp_orbs.values().any(|orb|orb.dimension==TheNether));
+        drop(cold); let _=std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn dimension_smithing_and_loom_run_player_sessions() {
@@ -19841,6 +19916,89 @@ mod shutdown_socket_tests {
         let key=*worlds.player_entity_ids.keys().next().unwrap();
         assert_eq!(worlds.open_menu(key).unwrap().container_id,container);
         assert_eq!(worlds.open_menu(key).unwrap().kind,crate::containers::MenuKind::Loom);
+        assert_eq!(worlds.inventories[&key].slot(0).count,1);
+        drop(worlds); shutdown_tx.send_replace(true); drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(30),server).await.unwrap().unwrap().unwrap();
+        drop(state); let _=std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn end_grindstone_opens_over_loopback() {
+        use crate::storage::DimensionKey;
+        let root = std::env::temp_dir().join(format!("minecraft_end_grindstone_socket_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = offline_pipeline_state(&root);
+        let snapshot = Arc::new(crate::registry_snapshot::RegistrySnapshot::embedded_26_3().unwrap());
+        Arc::get_mut(&mut state).unwrap().registry_snapshot = Ok(snapshot.clone());
+        let name = "EndGrindSocket";
+        let uuid = crate::crypt::offline_player_uuid(name);
+        let pos = (8, 100, 8);
+        let anchor = crate::worldgen::block_id("grindstone").unwrap();
+        {
+            let mut worlds = state.world.lock().unwrap();
+            worlds.component_context = snapshot.context.clone();
+            let mut player = crate::storage::StoredPlayer::default();
+            player.dimension = DimensionKey::TheEnd;
+            player.pos = Some((8.5, 100.0, 6.5));
+            let glowstone = crate::items::item_registry().id_of("fire_charge").unwrap() as u32;
+            player.inventory.set_slot(0, crate::inventory::Stack::of(glowstone, 1));
+            worlds.storage.as_mut().unwrap().save_player_uuid(&uuid, &player).unwrap();
+            let job = worlds.request_dimension_chunk(DimensionKey::TheEnd, 0, 0).unwrap().unwrap();
+            worlds.publish_dimension_chunk(DimensionKey::TheEnd, 0, 0, job.generate()).unwrap();
+            worlds.set_end_block(pos, anchor).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let conn = GameConnection::new_with_shutdown(stream, 0, shutdown_rx.clone());
+            handle_connection_with_shutdown(conn, server_state, shutdown_rx).await
+        });
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let mut handshake = Vec::new(); p::write_varint(&mut handshake, PROTOCOL_VERSION as u32);
+        p::write_string(&mut handshake, "localhost"); handshake.extend_from_slice(&25565u16.to_be_bytes()); p::write_varint(&mut handshake, 2);
+        peer.write_all(&client_frame(false, -1, 0, &handshake)).await.unwrap();
+        let mut hello = Vec::new(); p::write_string(&mut hello, name); hello.extend_from_slice(&uuid);
+        peer.write_all(&client_frame(false, -1, 0, &hello)).await.unwrap();
+        let (id, payload) = read_client_frame(&mut peer, false, -1).await; assert_eq!(id, 3);
+        let mut off = 0; let threshold = p::read_varint(&payload, &mut off) as i32;
+        assert_eq!(read_client_frame(&mut peer, true, threshold).await.0, 2);
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+        loop { if tokio::time::timeout(std::time::Duration::from_secs(90), read_client_frame(&mut peer, true, threshold)).await.unwrap().0 == 3 { break; } }
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+        loop {
+            let (id, payload) = tokio::time::timeout(std::time::Duration::from_secs(120), read_client_frame(&mut peer, true, threshold)).await.unwrap();
+            if id == CB_KEEP_ALIVE { peer.write_all(&client_frame(true, threshold, SB_KEEP_ALIVE, &payload)).await.unwrap(); }
+            if id == CB_PLAYER_POSITION {
+                let mut at = 0; let teleport = p::read_varint(&payload, &mut at);
+                let mut ack = Vec::new(); p::write_varint(&mut ack, teleport);
+                peer.write_all(&client_frame(true, threshold, SB_ACCEPT_TELEPORTATION, &ack)).await.unwrap();
+                break;
+            }
+        }
+        peer.write_all(&client_frame(true, threshold, SB_PLAYER_LOADED, &[])).await.unwrap();
+        let hit = |sequence| {
+            let mut payload = Vec::new(); p::write_varint(&mut payload, 0);
+            crate::block_interaction::write_block_pos(&mut payload, pos);
+            p::write_varint(&mut payload, 2);
+            for value in [0.5f32, 0.5, 0.0] { payload.extend_from_slice(&value.to_be_bytes()); }
+            payload.extend_from_slice(&[0, 0]); p::write_varint(&mut payload, sequence); payload
+        };
+        peer.write_all(&client_frame(true, threshold, crate::block_interaction::SB_USE_ITEM_ON, &hit(1))).await.unwrap();
+        let payload=loop {
+            let (id,payload)=tokio::time::timeout(std::time::Duration::from_secs(90),read_client_frame(&mut peer,true,threshold)).await.unwrap();
+            if id==CB_KEEP_ALIVE { peer.write_all(&client_frame(true,threshold,SB_KEEP_ALIVE,&payload)).await.unwrap(); }
+            if id==CB_OPEN_SCREEN { break payload; }
+        };
+        let mut at=0; let container=p::read_varint(&payload,&mut at);
+        assert_eq!(p::read_varint(&payload,&mut at),crate::containers::MENU_GRINDSTONE);
+        let worlds=state.world.lock().unwrap();
+        let key=*worlds.player_entity_ids.keys().next().unwrap();
+        assert_eq!(worlds.open_menu(key).unwrap().container_id,container);
+        assert_eq!(worlds.open_menu(key).unwrap().kind,crate::containers::MenuKind::Grindstone);
         assert_eq!(worlds.inventories[&key].slot(0).count,1);
         drop(worlds); shutdown_tx.send_replace(true); drop(peer);
         tokio::time::timeout(std::time::Duration::from_secs(30),server).await.unwrap().unwrap().unwrap();

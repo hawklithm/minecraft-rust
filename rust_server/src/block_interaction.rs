@@ -5334,7 +5334,7 @@ end_crystals: std::collections::BTreeMap::new(),
                 f64::from(menu.pos.1) + 0.5,
                 f64::from(menu.pos.2) + 0.5,
             )).unwrap_or((0.0, 64.0, 0.0));
-            self.award_experience_at(pos, half + bonus);
+            self.award_experience_in_dimension(self.player_dimension(key),pos,half + bonus);
         }
         let state = if applied {
             match self.menus.get_mut(&key) {
