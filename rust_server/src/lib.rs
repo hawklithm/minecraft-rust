@@ -4,6 +4,7 @@ mod blocks_data;
 mod worldgen;
 mod heightmap_predicates;
 mod respawn_predicates;
+mod respawn_anchor;
 mod density_dag;
 mod feature_placement;
 mod bundler;

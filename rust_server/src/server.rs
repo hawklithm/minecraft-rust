@@ -819,7 +819,7 @@ impl ServerState {
         let mut anchor_update = None;
         if let Some((dimension, pos, yaw, pitch, forced)) = config {
             if dimension == DimensionKey::TheNether {
-                for dx in -1i32..=1 { for dz in -1i32..=1 {
+                for dx in -2i32..=2 { for dz in -2i32..=2 {
                     let x = pos.0.checked_add(dx).ok_or("respawn x overflow")?;
                     let z = pos.2.checked_add(dz).ok_or("respawn z overflow")?;
                     if worlds.loaded_dimension_chunk(dimension, x >> 4, z >> 4).is_none() {
@@ -832,24 +832,14 @@ impl ServerState {
                     let state = worlds.nether_state(pos).ok_or("missing respawn anchor state")?;
                     let charges = crate::state_props::state_value(state, "charges").and_then(|v| v.parse::<u8>().ok()).filter(|n| *n <= 4).ok_or("invalid respawn anchor charges")?;
                     if charges > 0 || forced {
-                        const OFFSETS: [(i32, i32); 8] = [(0,-1),(-1,0),(0,1),(1,0),(-1,-1),(1,-1),(-1,1),(1,1)];
-                        let candidates = [0, -1, 1].into_iter().flat_map(|dy| OFFSETS.into_iter().map(move |(dx,dz)| (dx,dy,dz)))
-                            .chain(std::iter::once((0,1,0)));
-                        for (dx,dy,dz) in candidates {
-                            let (Some(x),Some(y),Some(z)) = (pos.0.checked_add(dx),pos.1.checked_add(dy),pos.2.checked_add(dz)) else { continue };
-                            let (Some(below),Some(above)) = (y.checked_sub(1),y.checked_add(1)) else { continue };
-                            if worlds.nether_block((x,y,z)) == Some(crate::worldgen::AIR)
-                                && worlds.nether_block((x,above,z)) == Some(crate::worldgen::AIR)
-                                && worlds.nether_block((x,below,z)).is_some_and(crate::block_interaction::BlockWorld::is_spawn_support_block) {
-                                let dx = (pos.0 - x) as f64;
-                                let dz = (pos.2 - z) as f64;
-                                let angle = (dz.atan2(dx).to_degrees() - 90.0 + 180.0).rem_euclid(360.0) - 180.0;
-                                target = Some(((x as f64 + 0.5,y as f64,z as f64 + 0.5),(angle as f32,0.0)));
-                                if !forced {
-                                    let next = (charges - 1).to_string();
-                                    anchor_update = Some((pos,crate::state_props::state_id(anchor.unwrap(), &[("charges", &next)]).ok_or("missing anchor state")?));
-                                }
-                                break;
+                        if let Some(position) = crate::respawn_anchor::find_stand_up(&worlds,pos)? {
+                            let dx = pos.0 as f64 + 0.5 - position.0;
+                            let dz = pos.2 as f64 + 0.5 - position.2;
+                            let angle = (dz.atan2(dx).to_degrees() - 90.0 + 180.0).rem_euclid(360.0) - 180.0;
+                            target = Some((position,(angle as f32,0.0)));
+                            if !forced {
+                                let next = (charges - 1).to_string();
+                                anchor_update = Some((pos,crate::state_props::state_id(anchor.unwrap(), &[("charges", &next)]).ok_or("missing anchor state")?));
                             }
                         }
                     }
@@ -1397,6 +1387,29 @@ mod tests {
             let mut worlds=state.world.lock().unwrap();
             assert_eq!(worlds.nether_state(pos),Some(empty));
             assert_eq!(worlds.respawn_configuration(key),config);
+            let slab=crate::worldgen::block_id("stone_slab").unwrap();
+            let slab=crate::state_props::state_id(slab,&[("type","bottom"),("waterlogged","false")]).unwrap();
+            let air=crate::block_states::state_of(crate::worldgen::AIR);
+            worlds.set_dimension_states_batch(TheNether,&[(pos,charged),((8,100,7),slab),((8,101,7),air),((8,102,7),air)]).unwrap();
+            worlds.join_vitals(key).health=0.0;
+        }
+        let (dimension,slab_position,_,missing)=state.commit_player_respawn(&lease,config,|_,dimension| Ok(dimension)).unwrap().unwrap();
+        assert_eq!(dimension,TheNether); assert!(!missing); assert_eq!(slab_position,(8.5,100.5,7.5));
+        {
+            let mut worlds=state.world.lock().unwrap();
+            assert_eq!(worlds.nether_state(pos),Some(empty));
+            let magma=crate::block_states::state_of_name("magma_block").unwrap();
+            let obsidian=crate::block_states::state_of_name("obsidian").unwrap();
+            let air=crate::block_states::state_of(crate::worldgen::AIR);
+            worlds.set_dimension_states_batch(TheNether,&[(pos,charged),((8,99,7),magma),((8,100,7),air),
+                ((7,99,8),obsidian),((7,100,8),air),((7,101,8),air),((7,102,8),air)]).unwrap();
+            worlds.join_vitals(key).health=0.0;
+        }
+        let (dimension,safe_position,_,missing)=state.commit_player_respawn(&lease,config,|_,dimension| Ok(dimension)).unwrap().unwrap();
+        assert_eq!(dimension,TheNether); assert!(!missing); assert_eq!(safe_position,(7.5,100.0,8.5));
+        {
+            let mut worlds=state.world.lock().unwrap();
+            assert_eq!(worlds.nether_state(pos),Some(empty));
             worlds.join_vitals(key).health=0.0;
         }
         let (dimension,_,_,missing)=state.commit_player_respawn(&lease,config,|_,dimension| Ok(dimension)).unwrap().unwrap();

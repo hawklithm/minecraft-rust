@@ -4285,7 +4285,7 @@ async fn configuration_stage(
                     };
                     if let Some((dimension @ (crate::storage::DimensionKey::TheNether | crate::storage::DimensionKey::TheEnd), pos, _, _, _)) = expected {
                         let mut chunks = std::collections::BTreeSet::new();
-                        for dx in -1i32..=1 { for dz in -1i32..=1 {
+                        for dx in -2i32..=2 { for dz in -2i32..=2 {
                             if let (Some(x), Some(z)) = (pos.0.checked_add(dx), pos.2.checked_add(dz)) { chunks.insert((x >> 4, z >> 4)); }
                         }}
                         prepare_travel_chunks(&state, dimension, chunks).await?;
