@@ -13,7 +13,7 @@
 //!    fluid block for its legacy block. The most common colour wins. Water
 //!    brightness uses `waterDepth*0.1 + ((x+z)&1)*0.2`; other blocks use
 //!    `(height - previousHeight)*4/(scale+4) + (((x+z)&1) - 0.5)*0.4`.
-//!  - `MapItemSavedData.scaled()` doubles the scale and halves the resolution.
+//!  - `MapItemSavedData.scaled()` creates a fresh, grid-aligned map at the next scale.
 //!  - `CartographyTableMenu.setupResultSlot`: paper extends an extendable map
 //!    that is unlocked and below scale 4; a glass pane locks an unlocked map;
 //!    a map clones the map into a count-2 result.
@@ -119,33 +119,14 @@ impl MapData {
         true
     }
 
-    /// `MapItemSavedData.scaled()`: the next scale with half the resolution.
-    /// Each new pixel takes the most common of its 2×2 source pixels.
+    /// A scaled map is fresh, grid-aligned, and starts with empty pixels.
     pub fn scaled(&self) -> Self {
-        let mut out = Self {
-            scale: (self.scale + 1).min(MAX_SCALE),
-            colors: vec![0; (MAP_SIZE * MAP_SIZE) as usize],
-            ..self.clone()
-        };
-        for y in 0..MAP_SIZE {
-            for x in 0..MAP_SIZE {
-                let mut counts: BTreeMap<u8, u32> = BTreeMap::new();
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let sx = x * 2 + dx;
-                    let sy = y * 2 + dy;
-                    if let Some(index) = Self::index(sx, sy) {
-                        *counts.entry(self.colors[index]).or_default() += 1;
-                    }
-                }
-                // `Multisets.copyHighestCountFirst` then `getFirst`: highest
-                // count wins, ties keep the smallest packed id.
-                let best = counts.iter()
-                    .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
-                    .map(|(color, _)| *color)
-                    .unwrap_or(0);
-                if let Some(index) = Self::index(x, y) { out.colors[index] = best; }
-            }
-        }
+        let scale = self.scale.saturating_add(1).min(MAX_SCALE);
+        let size = 128_i32 << scale;
+        let center = |coordinate: i32| (coordinate + 64).div_euclid(size) * size + size / 2 - 64;
+        let mut out = Self::new(&self.dimension, center(self.center_x), center(self.center_z), scale);
+        out.tracking_position = self.tracking_position;
+        out.unlimited_tracking = self.unlimited_tracking;
         out
     }
 
@@ -353,6 +334,13 @@ impl MapRegistry {
     pub fn len(&self) -> usize { self.maps.len() }
     pub fn is_empty(&self) -> bool { self.maps.is_empty() }
 
+    /// Allocate a new id for independently persisted map data.
+    pub fn insert_new(&mut self, data: MapData) -> u32 {
+        let id = self.index.next_map_id();
+        self.maps.insert(id, data);
+        id
+    }
+
     /// `ServerLevel.setMapData`.
     pub fn set(&mut self, id: u32, data: MapData) { self.maps.insert(id, data); }
 
@@ -549,22 +537,14 @@ mod tests {
         assert!(map.update_color(0, 0, 42));
         assert!(!map.update_color(128, 0, 1), "out-of-range pixels are ignored");
         assert!(!map.update_color(0, -1, 1));
-        // Scaling doubles the scale and halves the resolution.
-        let mut source = MapData::new("minecraft:overworld", 0, 0, 1);
-        for x in 0..2 { for y in 0..2 { source.update_color(x, y, 40); } }
+        let mut source = MapData::new("minecraft:the_nether", -65, 64, 1);
         source.update_color(0, 0, 44);
         let scaled = source.scaled();
         assert_eq!(scaled.scale, 2);
-        assert_eq!(scaled.center_x, source.center_x);
-        assert_eq!(scaled.colors[0], 40, "3 of 4 source pixels agree");
-        // A 2-2 tie keeps the smallest packed id (`copyHighestCountFirst`).
-        let mut tie = MapData::new("minecraft:overworld", 0, 0, 0);
-        tie.update_color(0, 0, 44);
-        tie.update_color(1, 0, 44);
-        tie.update_color(0, 1, 40);
-        tie.update_color(1, 1, 40);
-        assert_eq!(tie.scaled().colors[0], 40);
-        // A locked map stays locked and scale is capped.
+        assert_eq!((scaled.center_x, scaled.center_z), (-320, 192));
+        assert!(scaled.colors.iter().all(|color| *color == 0));
+        assert_eq!(scaled.dimension, source.dimension);
+        // Scale is capped even when called directly on locked data.
         let mut locked = MapData::new("minecraft:overworld", 0, 0, 9);
         assert_eq!(locked.scale, MAX_SCALE, "scale is clamped to 4");
         locked.lock();

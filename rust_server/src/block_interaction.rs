@@ -5798,13 +5798,13 @@ end_crystals: std::collections::BTreeMap::new(),
 
     /// `CartographyTableMenu.setupResultSlot`: the derived result for the two
     /// input stacks. Returns the result and the `MAP_POST_PROCESSING` id the
-    /// client applies on take (0 = LOCK, 1 = SCALE, None = no processing).
+    /// server applies on take (0 = LOCK, 1 = SCALE, None = no processing).
     pub fn cartography_result_preview(
         &self,
         map: &crate::inventory::Stack,
         additional: &crate::inventory::Stack,
     ) -> (crate::inventory::Stack, Option<u32>) {
-        use crate::maps::{CartographyResult, MapData};
+        use crate::maps::CartographyResult;
         if map.is_empty() || additional.is_empty() {
             return (crate::inventory::Stack::EMPTY, None);
         }
@@ -5815,27 +5815,11 @@ end_crystals: std::collections::BTreeMap::new(),
         let Some((map_name, additional_name)) = map_name.zip(additional_name) else {
             return (crate::inventory::Stack::EMPTY, None);
         };
-        // `MapItem.getSavedData`: only a map carrying a `map_id` has data.
-        let has_map_id = map.effective_value(component_core::component_ids::MAP_ID).is_some();
-        if !has_map_id {
+        let Some(data) = map_id_of(map).and_then(|id| self.map_registry.get(id)) else {
             return (crate::inventory::Stack::EMPTY, None);
-        }
-        // The scale and lock flags live on the saved data; a `map_id` that the
-        // registry does not know falls back to the pinned defaults.
-        let scale = map.effective_value(component_core::component_ids::MAP_ID)
-            .and_then(|value| match value {
-                component_core::Value::Int(id) => self.map_registry.get(*id as u32)
-                    .map(|data| data.scale),
-                _ => None,
-            })
-            .unwrap_or(0);
-        let locked = map.effective_value(component_core::component_ids::MAP_ID)
-            .and_then(|value| match value {
-                component_core::Value::Int(id) => self.map_registry.get(*id as u32)
-                    .map(|data| data.locked),
-                _ => None,
-            })
-            .unwrap_or(false);
+        };
+        let scale = data.scale;
+        let locked = data.locked;
         let extendable = map_name == "filled_map";
         match crate::maps::cartography_result(extendable, scale, locked, additional_name) {
             CartographyResult::Scale => {
@@ -5880,7 +5864,7 @@ end_crystals: std::collections::BTreeMap::new(),
         };
         let inputs_before = self.cartography_sessions.get(&key).cloned()
             .unwrap_or([crate::inventory::Stack::EMPTY; 2]);
-        let result_before = self.cartography_result_preview(&inputs_before[0], &inputs_before[1]).0;
+        let (result_before, processing) = self.cartography_result_preview(&inputs_before[0], &inputs_before[1]);
         let (updates, carried, dropped, applied) = {
             let menu = self.menus.get_mut(&key)?;
             let inv = self.inventories.entry(key).or_default();
@@ -5888,7 +5872,7 @@ end_crystals: std::collections::BTreeMap::new(),
                 .or_insert([crate::inventory::Stack::EMPTY; 2]);
             let mut drag = std::mem::take(&mut menu.quick_craft);
             let mut view = CartographyMenuView {
-                inputs, result: result_before.clone(), inv,
+                inputs, result: result_before.clone(), processing, registry: &mut self.map_registry, inv,
             };
             let effect = crate::containers::apply_click_with_drag(
                 &mut view, &mut menu.carried, &mut drag, click);
@@ -30906,6 +30890,7 @@ mod player_shift_input_tests {
         let mut patch = component_core::Patch::default();
         patch.set(component_core::component_ids::MAP_ID, component_core::Value::Int(7));
         let filled = crate::inventory::Stack::with_patch(ect_item("filled_map"), 1, patch);
+        world.map_registry.set(7, crate::maps::MapData::new("minecraft:overworld", 0, 0, 0));
         assert!(filled.effective_value(component_core::component_ids::MAP_ID).is_some());
         world.open_container(key, pos, crate::containers::MenuKind::Cartography);
 
@@ -30929,6 +30914,11 @@ mod player_shift_input_tests {
         let plain = crate::inventory::Stack::of(ect_item("map"), 1);
         assert!(world.cartography_result_preview(
             &plain, &crate::inventory::Stack::of(ect_item("paper"), 1)).0.is_empty());
+        let mut missing_patch = component_core::Patch::default();
+        missing_patch.set(component_core::component_ids::MAP_ID, component_core::Value::Int(99));
+        let missing = crate::inventory::Stack::with_patch(ect_item("filled_map"), 1, missing_patch);
+        assert!(world.cartography_result_preview(
+            &missing, &crate::inventory::Stack::of(ect_item("paper"), 1)).0.is_empty());
         // An unrelated additional item produces nothing.
         assert!(world.cartography_result_preview(
             &filled, &crate::inventory::Stack::of(ect_item("dirt"), 1)).0.is_empty());
@@ -30938,7 +30928,7 @@ mod player_shift_input_tests {
         let view_inputs = [crate::inventory::Stack::EMPTY; 2];
         let mut inv = crate::inventory::PlayerInventory::default();
         let view = CartographyMenuView {
-            inputs: &mut { view_inputs }, result: crate::inventory::Stack::EMPTY, inv: &mut inv,
+            inputs: &mut { view_inputs }, result: crate::inventory::Stack::EMPTY, processing: None, registry: &mut world.map_registry, inv: &mut inv,
         };
         assert!(crate::containers::SlotAccess::may_place(
             &view, crate::containers::CARTOGRAPHY_MAP_SLOT, &filled));
@@ -30949,6 +30939,55 @@ mod player_shift_input_tests {
             &crate::inventory::Stack::of(ect_item("paper"), 1)));
         assert!(!crate::containers::SlotAccess::may_place(
             &view, crate::containers::CARTOGRAPHY_RESULT_SLOT, &filled));
+    }
+
+    #[test]
+    fn cartography_take_persists_new_dimension_maps_and_preserves_cursor() {
+        let dir = std::env::temp_dir().join(format!("cartography_take_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world = BlockWorld::with_storage(5202, &dir);
+        let key = 562;
+        let source = world.map_registry.create("minecraft:the_nether", -65, 64, 1, true, false);
+        world.map_registry.get_mut(source).unwrap().colors[0] = 42;
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::MAP_ID, component_core::Value::Int(source as i32));
+        let filled = crate::inventory::Stack::with_patch(ect_item("filled_map"), 1, patch);
+        world.open_container(key, (0, 64, 0), crate::containers::MenuKind::Cartography);
+        world.cartography_sessions.insert(key, [filled.clone(), crate::inventory::Stack::of(ect_item("paper"), 1)]);
+        world.menus.get_mut(&key).unwrap().carried = crate::inventory::Stack::of(ect_item("dirt"), 1);
+        let click = ect_click(&world, key, 2, crate::containers::INPUT_PICKUP);
+        assert!(!world.click_cartography(key, &click).unwrap().applied);
+        assert_eq!(world.map_registry.len(), 1);
+        assert_eq!(world.menus[&key].carried.item, Some(ect_item("dirt")));
+        world.menus.get_mut(&key).unwrap().carried = crate::inventory::Stack::EMPTY;
+        let scaled = world.click_cartography(key, &click).unwrap().carried;
+        let scaled_id = map_id_of(&scaled).unwrap();
+        assert_ne!(scaled_id, source);
+        let data = world.map_registry.get(scaled_id).unwrap();
+        assert_eq!((data.dimension.as_str(), data.scale, data.center_x, data.center_z), ("minecraft:the_nether", 2, -320, 192));
+        assert!(data.colors.iter().all(|color| *color == 0));
+        world.menus.get_mut(&key).unwrap().carried = crate::inventory::Stack::EMPTY;
+        world.cartography_sessions.insert(key, [filled.clone(), crate::inventory::Stack::of(ect_item("glass_pane"), 1)]);
+        let click = ect_click(&world, key, 2, crate::containers::INPUT_QUICK_MOVE);
+        assert!(world.click_cartography(key, &click).unwrap().applied);
+        let locked_id = world.map_registry.last_map_id() as u32;
+        let locked = world.map_registry.get(locked_id).unwrap();
+        assert!(locked.locked);
+        assert_eq!(locked.colors[0], 42);
+        assert!(!world.map_registry.get(source).unwrap().locked);
+        world.cartography_sessions.insert(key, [filled.clone(), crate::inventory::Stack::of(ect_item("map"), 1)]);
+        let click = ect_click(&world, key, 2, crate::containers::INPUT_PICKUP);
+        let cloned = world.click_cartography(key, &click).unwrap().carried;
+        assert_eq!((map_id_of(&cloned), cloned.count), (Some(source), 2));
+        assert_eq!(world.map_registry.len(), 3);
+        world.save_world().unwrap();
+        drop(world);
+        let reopened = BlockWorld::with_storage(5202, &dir);
+        assert_eq!(reopened.map_registry.get(scaled_id).unwrap().dimension, "minecraft:the_nether");
+        assert!(reopened.map_registry.get(locked_id).unwrap().locked);
+        assert_eq!(reopened.map_registry.get(locked_id).unwrap().colors[0], 42);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -32487,6 +32526,8 @@ impl crate::containers::SlotAccess for CrafterMenuView<'_> {
 struct CartographyMenuView<'a> {
     inputs: &'a mut [crate::inventory::Stack; 2],
     result: crate::inventory::Stack,
+    processing: Option<u32>,
+    registry: &'a mut crate::maps::MapRegistry,
     inv: &'a mut crate::inventory::PlayerInventory,
 }
 
@@ -32564,7 +32605,29 @@ impl crate::containers::SlotAccess for CartographyMenuView<'_> {
     fn take_result(&mut self, menu_slot: i16, carried: &mut crate::inventory::Stack) -> Vec<i16> {
         if menu_slot != crate::containers::CARTOGRAPHY_RESULT_SLOT { return Vec::new(); }
         if self.result.is_empty() { return Vec::new(); }
-        *carried = self.result.clone();
+        // Process only after the result can be accepted. A new map id cannot
+        // merge with an existing cursor stack.
+        if !carried.is_empty() && (self.processing.is_some()
+            || !carried.same_item(&self.result)
+            || carried.count + self.result.count > 64) { return Vec::new(); }
+        let mut output = self.result.clone();
+        if let Some(processing) = self.processing {
+            let Some(original) = map_id_of(&output).and_then(|id| self.registry.get(id)).cloned() else {
+                return Vec::new();
+            };
+            let data = match processing {
+                crate::maps::MAP_POST_PROCESSING_SCALE => original.scaled(),
+                crate::maps::MAP_POST_PROCESSING_LOCK => { let mut locked = original; locked.lock(); locked },
+                _ => return Vec::new(),
+            };
+            let id = self.registry.insert_new(data);
+            let mut patch = crate::inventory::component_patch(&output);
+            patch.set(component_core::component_ids::MAP_ID, component_core::Value::Int(id as i32));
+            output = crate::inventory::Stack::with_patch(output.item.unwrap(), output.count, patch);
+        }
+        if carried.is_empty() { *carried = output; } else { carried.count += output.count; }
+        // Do not repeatedly consume the same cached preview during quick move.
+        self.result = crate::inventory::Stack::EMPTY;
         // `onTake` removes one map and one additional.
         let mut changed = vec![crate::containers::CARTOGRAPHY_RESULT_SLOT];
         for slot in 0..2usize {
