@@ -470,10 +470,23 @@ fn side_value(state: u32, prop: &str) -> &'static str {
     crate::state_props::state_value(state, prop).unwrap_or("none")
 }
 
-fn placement_props(
+pub(crate) fn rotated_pillar_placement(block_name: &str) -> bool {
+    let name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+    name.ends_with("_log") || name.ends_with("_wood") || name.ends_with("_hyphae")
+        || matches!(name, "crimson_stem" | "warped_stem" | "stripped_crimson_stem" | "stripped_warped_stem" | "bamboo_block" | "stripped_bamboo_block"
+            | "hay_block" | "bone_block" | "basalt" | "polished_basalt" | "quartz_pillar"
+            | "purpur_pillar" | "deepslate")
+}
+
+pub(crate) fn placement_props(
     block_name: &str,
     hit_dir: u8,
 ) -> Vec<(&'static str, &'static str)> {
+    if rotated_pillar_placement(block_name) {
+        return match hit_dir { DIR_DOWN | DIR_UP => vec![("axis", "y")],
+            DIR_NORTH | DIR_SOUTH => vec![("axis", "z")],
+            DIR_WEST | DIR_EAST => vec![("axis", "x")], _ => Vec::new() };
+    }
     if !matches!(
         crate::blocks::support_requirement(block_name),
         crate::blocks::SupportRequirement::SideSolid
@@ -8726,6 +8739,8 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
 /// slot (`BlockItem` placement).
     /// Returns true when a stack was actually
 /// decremented.
+    pub(crate) fn next_sound_seed(&mut self) -> i64 { self.sound_seed_generator.next_long() }
+
     pub fn consume_selected_item(&mut self, key: u64) -> bool {
         self.consume_hand_item(key, 0)
     }
@@ -26763,6 +26778,23 @@ mod e70_tests {
         inv.set_slot(0, stack);
         inv.dirty = false;
         w
+    }
+
+    #[test]
+    fn pillar_placement_uses_clicked_face_axis_in_overworld() {
+        for (direction, offset, axis) in [(DIR_UP,(0,1,0),"y"),(DIR_EAST,(1,0,0),"x"),(DIR_NORTH,(0,0,-1),"z")] {
+            let key = 11;
+            let mut world = world_with(key, Stack::of(item_id("oak_log"), 2));
+            let clicked = (5,70,5);
+            let target = add(clicked, offset);
+            world.set_block(clicked, crate::worldgen::STONE);
+            world.set_block(target, crate::worldgen::AIR);
+            let mut interaction = PlayerInteraction::new(); interaction.player_key = Some(key);
+            interaction.handle_use_item_on(&mut world, hit(clicked, direction, 1));
+            let log = crate::worldgen::block_id("oak_log").unwrap();
+            assert_eq!(world.state_at(target), crate::state_props::state_id(log, &[("axis", axis)]).unwrap());
+            assert_eq!(world.inventories[&key].slot(0).count, 1);
+        }
     }
 
     #[test]

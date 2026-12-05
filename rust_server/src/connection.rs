@@ -3733,7 +3733,7 @@ async fn configuration_stage(
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         if dimension_block_correction(&world, player_key, hit.pos).is_some()
                             && admit_use_item_on(&world, &mut interaction, hit, movement_session.has_client_loaded()) {
-                            try_dimension_plain_block_placement(&mut world, player_key, hit);
+                            try_dimension_block_placement(&mut world, player_key, hit);
                         }
                         dimension_block_correction(&world, player_key, hit.pos).map(|clicked| {
                             let mut corrections = vec![(hit.pos, clicked)];
@@ -8840,10 +8840,10 @@ fn try_dimension_creative_destroy(
     }
 }
 
-// These full cubes have no placement orientation, block entity, falling
-// behavior or interaction. Other block families remain on the correction path
+// These full cubes have no block entity, falling behavior or interaction.
+// Rotated pillars use the face-derived axis; other block families stay on the correction path
 // until their dimension-owned placement and lifecycle logic is implemented.
-fn plain_placeable_cube(name: &str) -> bool {
+fn supported_dimension_cube(name: &str) -> bool {
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
     matches!(name, "stone" | "cobblestone" | "cobbled_deepslate" | "dirt" | "coarse_dirt" |
         "netherrack" | "end_stone" | "obsidian" | "crying_obsidian" | "bedrock" | "bricks" |
@@ -8851,9 +8851,10 @@ fn plain_placeable_cube(name: &str) -> bool {
         "glass" | "tinted_glass" | "moss_block" | "mud_bricks" | "packed_mud")
         || name.ends_with("_planks") || name.ends_with("_concrete") || name.ends_with("_wool")
         || (name.ends_with("_terracotta") && !name.ends_with("_glazed_terracotta")) || name.ends_with("_stained_glass")
+        || crate::block_interaction::rotated_pillar_placement(name)
 }
 
-fn try_dimension_plain_block_placement(
+fn try_dimension_block_placement(
     worlds: &mut crate::world_set::WorldSet, player_key: u64, hit: crate::block_interaction::BlockHit,
 ) -> bool {
     use crate::storage::DimensionKey;
@@ -8866,14 +8867,14 @@ fn try_dimension_plain_block_placement(
     let stack = inv.slot(slot);
     if stack.count == 0 { return false; }
     let Some(item) = stack.item.and_then(|id| crate::items::item_registry().by_id(id as usize)) else { return false; };
-    let Some(block_name) = item.block_name.filter(|name| plain_placeable_cube(name)) else { return false; };
+    let Some(block_name) = item.block_name.filter(|name| supported_dimension_cube(name)) else { return false; };
     let Some(block_id) = crate::worldgen::block_id(block_name) else { return false; };
     let clicked = match dimension { DimensionKey::TheNether => worlds.nether_block(hit.pos),
         DimensionKey::TheEnd => worlds.end_block(hit.pos), DimensionKey::Overworld => None };
     let Some(clicked) = clicked else { return false; };
     // Do not override the use behavior of unsupported interactive blocks.
     if clicked != crate::worldgen::AIR && !crate::worldgen::is_fluid(clicked)
-        && !plain_placeable_cube(&crate::worldgen::block_name(clicked)) { return false; }
+        && !supported_dimension_cube(&crate::worldgen::block_name(clicked)) { return false; }
     let target = if clicked == crate::worldgen::AIR || crate::worldgen::is_fluid(clicked) { hit.pos } else {
         let (dx,dy,dz) = match hit.direction { 0 => (0,-1,0), 1 => (0,1,0), 2 => (0,0,-1),
             3 => (0,0,1), 4 => (-1,0,0), 5 => (1,0,0), _ => return false };
@@ -8888,7 +8889,9 @@ fn try_dimension_plain_block_placement(
         && x + 0.3 > target.0 as f64 && x - 0.3 < target.0 as f64 + 1.0
         && y + 1.8 > target.1 as f64 && y < target.1 as f64 + 1.0
         && z + 0.3 > target.2 as f64 && z - 0.3 < target.2 as f64 + 1.0) { return false; }
-    let state = crate::block_states::state_of(block_id);
+    let props = crate::block_interaction::placement_props(block_name, hit.direction);
+    let state = if props.is_empty() { crate::block_states::state_of(block_id) }
+        else { let Some(state) = crate::state_props::state_id(block_id, &props) else { return false; }; state };
     let before = dimension_block_correction(worlds, player_key, target).flatten();
     let lights = snapshot_dimension_light(worlds, dimension, [(target.0 >> 4, target.2 >> 4)]);
     let result = worlds.set_dimension_states_batch(dimension, &[(target, state)]);
@@ -8904,6 +8907,18 @@ fn try_dimension_plain_block_placement(
     }
     worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
         crate::block_interaction::encode_block_update_state(target, state), target, dimension);
+    if let Some((sound, volume, pitch)) = crate::sound_particle::block_place_sound(block_name) {
+        if let Some(wire_id) = crate::sound_particle::sound_holder_wire_id(sound) {
+            let volume = (volume + 1.0) / 2.0;
+            let pitch = pitch * 0.8;
+            let origin = (target.0 as f64 + 0.5, target.1 as f64 + 0.5, target.2 as f64 + 0.5);
+            let seed = worlds.next_sound_seed();
+            let payload = crate::game_packets_extra::encode_sound(wire_id, 4, origin, volume, pitch, seed);
+            let range = if volume > 1.0 { 16.0 * volume as f64 } else { 16.0 };
+            worlds.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_SOUND, payload,
+                origin, range, Some(player_key), dimension);
+        }
+    }
     broadcast_dimension_light_changes(worlds, dimension, lights);
     true
 }
@@ -9119,10 +9134,10 @@ mod player_action_drop_dispatch_tests {
         assert!(!admit_use_item_on(&worlds, &mut interaction, crate::block_interaction::BlockHit { pos: (100, 100, 100), ..hit }, true));
         assert!(admit_use_item_on(&worlds, &mut interaction, hit, true));
         worlds.set_player_pos(2, (9.5, 100.0, 8.5));
-        assert!(!try_dimension_plain_block_placement(&mut worlds,1,hit), "player collision rejects placement");
+        assert!(!try_dimension_block_placement(&mut worlds,1,hit), "player collision rejects placement");
         assert_eq!(worlds.inventories[&1].slot(crate::inventory::SLOT_OFFHAND).count,2);
         worlds.set_player_pos(2, (8.5, 100.0, 6.5));
-        assert!(try_dimension_plain_block_placement(&mut worlds,1,hit));
+        assert!(try_dimension_block_placement(&mut worlds,1,hit));
         assert_eq!(worlds.end_block(target),Some(crate::worldgen::DIRT));
         assert_eq!(worlds.nether_block(target),Some(crate::worldgen::AIR));
         assert_eq!(worlds.inventories[&1].slot(crate::inventory::SLOT_OFFHAND).count,1);
@@ -9132,12 +9147,22 @@ mod player_action_drop_dispatch_tests {
         worlds.set_player_game_mode(4,crate::vitals::GameMode::Creative);
         worlds.join_inventory(4).set_slot(0,crate::inventory::Stack::of(dirt,2));
         let main_hit = crate::block_interaction::BlockHit { hand: 0, ..hit };
-        assert!(try_dimension_plain_block_placement(&mut worlds,4,main_hit));
+        assert!(try_dimension_block_placement(&mut worlds,4,main_hit));
         assert_eq!(worlds.nether_block(target),Some(crate::worldgen::DIRT));
         assert_eq!(worlds.inventories[&4].slot(0).count,2);
-        assert!(!try_dimension_plain_block_placement(&mut worlds,4,main_hit), "occupied target");
-        assert!(!plain_placeable_cube("red_glazed_terracotta"));
-        assert!(!plain_placeable_cube("chest"));
+        assert!(!try_dimension_block_placement(&mut worlds,4,main_hit), "occupied target");
+        assert!(!supported_dimension_cube("red_glazed_terracotta"));
+        assert!(!supported_dimension_cube("chest"));
+        let log = crate::worldgen::block_id("oak_log").unwrap();
+        let log_item = crate::items::item_registry().id_of("oak_log").unwrap() as u32;
+        worlds.set_end_block((8,100,7),crate::worldgen::AIR).unwrap();
+        worlds.inventories.get_mut(&1).unwrap().set_slot(crate::inventory::SLOT_OFFHAND,crate::inventory::Stack::of(log_item,2));
+        let log_hit = crate::block_interaction::BlockHit { direction: 2, ..hit };
+        assert!(try_dimension_block_placement(&mut worlds,1,log_hit));
+        assert_eq!(worlds.end_state((8,100,7)),crate::state_props::state_id(log,&[("axis","z")]));
+        let packets = worlds.take_broadcast(2);
+        assert!(packets.iter().any(|(id,_)| *id == crate::game_packets_data::CB_SOUND), "nearby same-dimension player hears placement");
+        assert!(!worlds.take_broadcast(3).iter().any(|(id,_)| *id == crate::game_packets_data::CB_SOUND));
         drop(worlds); let _ = std::fs::remove_dir_all(root);
     }
 
