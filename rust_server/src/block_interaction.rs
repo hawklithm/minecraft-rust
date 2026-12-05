@@ -8308,6 +8308,8 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         if !self.players.contains_key(&key) { return; }
         self.players.insert(key, position);
         self.player_dimensions.insert(key, to);
+        for viewers in self.entity_seen_by.values_mut() { viewers.remove(&key); }
+        self.entity_seen_by.retain(|_, viewers| !viewers.is_empty());
         self.player_on_ground.insert(key, false);
         self.player_fall_distance.insert(key, 0.0);
         self.player_known_movement.remove(&key);
@@ -8934,7 +8936,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
                 if right.tick_count % right.merge_rate() != 0 {
                     continue;
                 }
-                if !right.stack.same_item(&left.stack)
+                if right.dimension != left.dimension || !right.stack.same_item(&left.stack)
                     || right.stack.count == 0
                     || right.stack.count >= max_stack
                     || right.age >= right.lifetime_ticks()
@@ -9011,10 +9013,9 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             .players
             .iter()
             .filter(|(k, _)| {
-                self.player_dimension(**k) == crate::storage::DimensionKey::Overworld
-                    && self.vitals.get(k).map_or(true, |v| {
-                        !v.is_dead() && v.game_mode != crate::vitals::GameMode::Spectator
-                    })
+                self.vitals.get(k).map_or(true, |v| {
+                    !v.is_dead() && v.game_mode != crate::vitals::GameMode::Spectator
+                })
             })
             .map(|(k, p)| (*k, *p))
             .collect();
@@ -9047,6 +9048,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             // |dx|,|dz| <= 1.3 + 0.125 and feet-0.5-0.125 <= iy <= feet+1.8+0.5+0.125.
             let mut best: Option<(u64, f64)> = None;
             for (key, pos) in &players {
+                if self.player_dimension(*key) != item.dimension { continue; }
                 let dx = (item.pos.0 - pos.0).abs();
                 let dz = (item.pos.2 - pos.2).abs();
                 let iy = item.pos.1;
@@ -9138,6 +9140,8 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         let interval = crate::entity_types::update_interval_of("item");
         for id in ids {
             let Some(mut item) = self.dropped_items.get(&id).cloned() else { continue };
+            // shortcut: dimension-owned item physics needs the corresponding chunk view.
+            if item.dimension != crate::storage::DimensionKey::Overworld { continue; }
             let prev_y = item.pos.1;
             // `Entity#getAirDrag()` = 0.98; on the ground the horizontal drag is
             // additionally multiplied by the block friction (0.6 for most blocks).
@@ -12473,10 +12477,14 @@ storage.save_end_crystals(&end_crystals)?;
     /// E150：实体被生成时，把所有当前可见的连接记入 `seenBy`
     /// （它们会在同一条广播里收到 CB 1，后续不再补发）。
     fn mark_entity_seen(&mut self, entity_id: u32, origin: (f64, f64, f64), range: f64) {
+        self.mark_entity_seen_in_dimension(entity_id, origin, range, crate::storage::DimensionKey::Overworld, None);
+    }
+
+    fn mark_entity_seen_in_dimension(&mut self, entity_id: u32, origin: (f64, f64, f64), range: f64, dimension: crate::storage::DimensionKey, except: Option<u64>) {
         let keys: Vec<u64> = self.broadcast_cursors.keys().copied().collect();
         let mut visible = Vec::new();
         for key in keys {
-            if self.entity_visible_to(key, origin, range) {
+            if Some(key) != except && self.entity_visible_in_dimension(key, dimension, origin, range) {
                 visible.push(key);
             }
         }
@@ -12607,6 +12615,11 @@ storage.save_end_crystals(&end_crystals)?;
         &mut self, packet_id: u32, payload: Vec<u8>, origin: (f64, f64, f64),
         range: f64, except: Option<u64>, dimension: crate::storage::DimensionKey,
     ) {
+        if packet_id == crate::game_packets_data::CB_ADD_ENTITY && !payload.is_empty() {
+            let mut off = 0;
+            let id = read_varint(&payload, &mut off);
+            self.mark_entity_seen_in_dimension(id, origin, range, dimension, except);
+        }
         self.append_broadcast(BroadcastEntry {
             packet_id,
             payload,
@@ -15649,6 +15662,7 @@ storage.save_end_crystals(&end_crystals)?;
             impulse,
             crate::inventory::PLAYER_DROP_PICKUP_DELAY_TICKS,
         );
+        self.dropped_items.get_mut(&id).expect("just spawned").dimension = self.player_dimension(key);
         let _ = thrown_from_hand; // owner is only consumed by the unmodeled thrown-item advancement.
         Some(id)
     }
@@ -26667,6 +26681,18 @@ mod e66_tests {
         assert_eq!(world.inventories[&key].slot(0).item, Some(3));
         assert_eq!(world.inventories[&key].slot(0).count, 2);
         assert!(world.dropped_items.is_empty());
+    }
+
+    #[test]
+    fn item_entities_in_different_dimensions_do_not_merge() {
+        let mut world=BlockWorld::new(42);
+        let left=DroppedItem::new(501,(8.5,62.0,8.5),3,1);
+        let mut right=DroppedItem::new(502,(8.5,62.0,8.5),3,1);
+        right.dimension=crate::storage::DimensionKey::TheEnd;
+        world.dropped_items.insert(501,left); world.dropped_items.insert(502,right);
+        let outcome=world.tick_pickup();
+        assert!(outcome.removed.is_empty());
+        assert_eq!(world.dropped_items.len(),2);
     }
 
     #[test]

@@ -7540,7 +7540,8 @@ fn queue_entity_tracking(
         if pending.contains(&t.id) {
             continue;
         }
-        let visible = world.entity_visible_to(player_key, t.origin, t.range);
+        let dimension = world.dropped_items.get(&t.id).map_or(crate::storage::DimensionKey::Overworld, |item| item.dimension);
+        let visible = world.entity_visible_in_dimension(player_key, dimension, t.origin, t.range);
         let seen = world.is_entity_seen_by(t.id, player_key);
         if visible && !seen {
             world.set_entity_seen_by(t.id, player_key, true);
@@ -8256,11 +8257,9 @@ fn queue_pickup_outcome_for_world(
     }
     for item in &pickup.updated {
         let payload = crate::block_interaction::encode_item_entity_stack(item.entity_id, &item.stack);
-        world.broadcast_entity(
-            CB_SET_ENTITY_DATA,
-            payload,
-            item.pos,
-            entity_range(crate::block_interaction::item_entity_type_id()),
+        world.broadcast_entity_except_in_dimension(
+            CB_SET_ENTITY_DATA, payload, item.pos,
+            entity_range(crate::block_interaction::item_entity_type_id()), None, item.dimension,
         );
     }
 }
@@ -8430,11 +8429,12 @@ pub(crate) fn apply_world_simulation_step(
         world.broadcast(packet_id, payload);
     }
     let item_spawns = world.take_item_spawns();
-    let packets: Vec<((f64, f64, f64), Vec<u8>, Vec<u8>)> = item_spawns
+    let packets: Vec<(crate::storage::DimensionKey, (f64, f64, f64), Vec<u8>, Vec<u8>)> = item_spawns
         .into_iter()
         .filter_map(|id| {
             world.dropped_items.get(&id).map(|item| {
                 (
+                    item.dimension,
                     item.pos,
                     crate::block_interaction::encode_item_entity_add_with_motion(
                         id,
@@ -8448,12 +8448,12 @@ pub(crate) fn apply_world_simulation_step(
             })
         })
         .collect();
-    for (pos, add, data) in packets {
+    for (dimension, pos, add, data) in packets {
         let range = entity_range(
             crate::entity_types::ENTITY_TYPES.id_of("item").unwrap_or(0) as u32,
         );
-        world.broadcast_entity(CB_ADD_ENTITY, add, pos, range);
-        world.broadcast_entity(CB_SET_ENTITY_DATA, data, pos, range);
+        world.broadcast_entity_except_in_dimension(CB_ADD_ENTITY, add, pos, range, None, dimension);
+        world.broadcast_entity_except_in_dimension(CB_SET_ENTITY_DATA, data, pos, range, None, dimension);
     }
     // Furnace container data is per-menu state; `sync_furnace_data` below the
     // connection loop compares and sends it to the actual menu holder. Do not
@@ -9294,6 +9294,58 @@ fn queue_player_hands_equipment_update(
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn death_and_manual_drops_keep_dimension_for_pickup_tracking_and_cold_reload() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
+        let root=std::env::temp_dir().join(format!("minecraft_dimension_drop_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=crate::block_interaction::BlockWorld::with_storage(42,&root);
+        for (key,dimension) in [(1,TheEnd),(2,Overworld),(3,TheEnd),(4,TheNether)] {
+            world.set_player_pos(key,(8.5,100.0,8.5)); world.test_set_player_dimension(key,dimension);
+            world.join_inventory(key); world.join_vitals(key); world.register_broadcast_listener(key);
+            world.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        let diamond=crate::items::item_registry().id_of("diamond").unwrap() as u32;
+        world.inventories.get_mut(&1).unwrap().set_slot(0,crate::inventory::Stack::of(diamond,3));
+        let drops=world.record_death(1); assert_eq!(drops.len(),1);
+        let id=drops[0].0;
+        assert_eq!(world.dropped_items[&id].dimension,TheEnd);
+        assert!(world.inventories[&1].slot(0).is_empty());
+        let gold=crate::items::item_registry().id_of("gold_ingot").unwrap() as u32;
+        let other=world.drop_from_player(4,crate::inventory::Stack::of(gold,2),false,true).unwrap();
+        assert_eq!(world.dropped_items[&other].dimension,TheNether);
+        apply_world_simulation_step(&mut world,&Default::default());
+        let contains=|packets: &[(u32,Vec<u8>)], target| packets.iter().any(|(packet,payload)| {
+            if *packet != CB_ADD_ENTITY { return false; }
+            let mut at=0; p::read_varint(payload,&mut at)==target
+        });
+        let end=world.take_broadcast(3); let overworld=world.take_broadcast(2); let nether=world.take_broadcast(4);
+        assert!(contains(&end,id)); assert!(!contains(&end,other));
+        assert!(!contains(&overworld,id)); assert!(!contains(&overworld,other));
+        assert!(contains(&nether,other)); assert!(!contains(&nether,id));
+        world.save_world().unwrap(); drop(world);
+        let mut reopened=crate::block_interaction::BlockWorld::with_storage(42,&root);
+        let end_id=*reopened.dropped_items.iter().find(|(_,item)| item.dimension==TheEnd).unwrap().0;
+        let nether_id=*reopened.dropped_items.iter().find(|(_,item)| item.dimension==TheNether).unwrap().0;
+        assert_eq!(reopened.dropped_items[&end_id].stack.count,3);
+        assert_eq!(reopened.dropped_items[&nether_id].stack.count,2);
+        for (key,dimension) in [(2,Overworld),(3,TheEnd),(4,TheNether)] {
+            reopened.set_player_pos(key,(8.5,100.0,8.5)); reopened.test_set_player_dimension(key,dimension);
+            reopened.join_inventory(key); reopened.join_vitals(key); reopened.register_broadcast_listener(key);
+            reopened.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        queue_entity_tracking(&mut reopened,3);
+        assert!(contains(&reopened.take_broadcast(3),end_id));
+        queue_entity_tracking(&mut reopened,2);
+        assert!(!contains(&reopened.take_broadcast(2),end_id));
+        for item in reopened.dropped_items.values_mut() { item.pickup_delay=0; }
+        let pickup=reopened.tick_pickup();
+        assert!(pickup.taken.iter().any(|(item,key,_)| *item==end_id && *key==3));
+        assert!(pickup.taken.iter().any(|(item,key,_)| *item==nether_id && *key==4));
+        assert!(!pickup.taken.iter().any(|(_,key,_)| *key==2));
+        drop(reopened); let _=std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn overworld_anchor_charges_then_explodes_with_water_protection_and_dimension_isolation() {

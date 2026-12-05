@@ -715,6 +715,7 @@ impl PlayerInventory {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DroppedItem {
     pub entity_id: u32,
+    pub dimension: crate::storage::DimensionKey,
     pub pos: (f64, f64, f64),
     /// `ItemEntity.age`; expires after `ITEM_ENTITY_LIFETIME_TICKS`.
     pub age: u32,
@@ -785,6 +786,7 @@ impl DroppedItem {
         // `Block.popResource` 给物品一个向上的初速度 0.2。
         DroppedItem {
             entity_id,
+            dimension: crate::storage::DimensionKey::Overworld,
             pos,
             age: 0,
             // Programmatic gameplay drops use Entity#spawnAtLocation / Block.popResource,
@@ -824,6 +826,7 @@ impl DroppedItem {
             && self.vx.is_finite() && self.vy.is_finite() && self.vz.is_finite()
         {
             Ok(PersistedDroppedItem {
+                dimension: self.dimension,
                 pos: self.pos,
                 motion: (self.vx, self.vy, self.vz),
                 age,
@@ -857,6 +860,7 @@ const EXTENDED_LIFETIME_AGE: i32 = -6000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PersistedDroppedItem {
+    pub dimension: crate::storage::DimensionKey,
     pub pos: (f64, f64, f64),
     pub motion: (f64, f64, f64),
     pub age: i32,
@@ -886,6 +890,10 @@ impl PersistedDroppedItem {
         }
         let mut tag = Compound::new();
         tag.put_string("id", "minecraft:item");
+        // This project-owned sidecar is not a native entity-region file.
+        if self.dimension != crate::storage::DimensionKey::Overworld {
+            tag.put_string("codex:dimension", self.dimension.as_resource_location());
+        }
         tag.put_short("Health", 5);
         tag.put_short("Age", self.age as i16);
         tag.put_short("PickupDelay", self.pickup_delay as i16);
@@ -952,7 +960,13 @@ impl PersistedDroppedItem {
         if pickup_delay < 0 {
             return Err(format!("invalid dropped entity PickupDelay {pickup_delay}"));
         }
+        let dimension = match tag.get("codex:dimension") {
+            None => crate::storage::DimensionKey::Overworld,
+            Some(crate::nbt::Tag::String(name)) => crate::storage::DimensionKey::from_resource_location(name)?,
+            Some(_) => return Err("dropped entity dimension must be a string".into()),
+        };
         Ok(Self {
+            dimension,
             pos,
             motion,
             age: i32::from(tag.get_short("Age").unwrap_or(0)),
@@ -974,6 +988,7 @@ impl PersistedDroppedItem {
         };
         DroppedItem {
             entity_id,
+            dimension: self.dimension,
             pos: self.pos,
             age,
             pickup_delay: self.pickup_delay,
