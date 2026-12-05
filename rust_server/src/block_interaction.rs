@@ -16016,6 +16016,14 @@ impl PlayerInteraction {
 
     pub fn acknowledge_sequence(&mut self, sequence: u32) { self.ack(sequence); }
 
+    /// A pending break belongs to the level in which it started.
+    pub(crate) fn cancel_pending_block_break(&mut self) {
+        self.destroying = None;
+        self.delayed = None;
+        self.last_sent_state = -1;
+    }
+
+
     /// `Player.isWithinBlockInteractionRange(BlockPos, 1.0)` for the currently
     /// modeled standing pose and Native default block interaction range.
     pub(crate) fn within_interaction_reach(&self, world: &BlockWorld, pos: Pos) -> bool {

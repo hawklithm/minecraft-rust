@@ -2802,6 +2802,9 @@ async fn configuration_stage(
                 // coalesced ack flush), then emit the effects on the wire.
                 let effects = {
                     let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                    if world.player_dimension(player_key) != crate::storage::DimensionKey::Overworld {
+                        interaction.cancel_pending_block_break();
+                    }
                     interaction.creative = world
                         .player_vitals(player_key)
                         .unwrap_or_default()
@@ -3656,6 +3659,25 @@ async fn configuration_stage(
                 // action surface. Effects go out immediately; the sequence
                 // ack is coalesced into the next mode tick (vanilla
                 // ServerGamePacketListenerImpl.tick).
+                if let Some(packet) = crate::block_interaction::decode_player_action(&payload) {
+                    if is_block_destroy_action(packet.action) {
+                        let correction = {
+                            let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                            dimension_block_correction(&world, player_key, packet.pos)
+                        };
+                        if let Some(state_id) = correction {
+                            interaction.cancel_pending_block_break();
+                            if movement_session.has_client_loaded() {
+                                interaction.acknowledge_sequence(packet.sequence);
+                                if let Some(state_id) = state_id {
+                                    conn.write_packet_plain(crate::block_interaction::CB_BLOCK_UPDATE,
+                                        &crate::block_interaction::encode_block_update_state(packet.pos, state_id)).await?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if let Some(dispatched) = {
                         let mut world = state.world.lock().unwrap_or_else(|e| e.into_inner());
                         dispatch_player_action_payload(
@@ -3703,6 +3725,36 @@ async fn configuration_stage(
                 // the default PlayerInteraction has an empty hand (vanilla
                 // PASS) and still records the sequence ack.
                 if let Some(hit) = crate::block_interaction::decode_use_item_on(&payload) {
+                    let corrections = {
+                        let world = state.world.lock().unwrap_or_else(|e| e.into_inner());
+                        dimension_block_correction(&world, player_key, hit.pos).map(|clicked| {
+                            let mut corrections = vec![(hit.pos, clicked)];
+                            let offset = match hit.direction {
+                                0 => Some((0, -1, 0)), 1 => Some((0, 1, 0)),
+                                2 => Some((0, 0, -1)), 3 => Some((0, 0, 1)),
+                                4 => Some((-1, 0, 0)), 5 => Some((1, 0, 0)), _ => None,
+                            };
+                            if let Some((dx, dy, dz)) = offset {
+                                if let (Some(x), Some(y), Some(z)) = (hit.pos.0.checked_add(dx), hit.pos.1.checked_add(dy), hit.pos.2.checked_add(dz)) {
+                                    let target = (x, y, z);
+                                    corrections.push((target, dimension_block_correction(&world, player_key, target).flatten()));
+                                }
+                            }
+                            corrections
+                        })
+                    };
+                    if let Some(corrections) = corrections {
+                        if movement_session.has_client_loaded() {
+                            interaction.acknowledge_sequence(hit.sequence);
+                            for (pos, state_id) in corrections {
+                                if let Some(state_id) = state_id {
+                                    conn.write_packet_plain(crate::block_interaction::CB_BLOCK_UPDATE,
+                                        &crate::block_interaction::encode_block_update_state(pos, state_id)).await?;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     // E67: a right-click on a chest/hopper opens its menu
                     // (`ChestBlock#useWithoutItem` → `ServerPlayer#openMenu`)
                     // instead of the placement path.
@@ -8610,6 +8662,24 @@ struct PlayerActionDispatch {
     effects: Vec<crate::block_interaction::Effect>,
 }
 
+fn is_block_destroy_action(action: crate::block_interaction::Action) -> bool {
+    use crate::block_interaction::Action::*;
+    matches!(action, StartDestroyBlock | ChangeDestroyDirection | AbortDestroyBlock | StopDestroyBlock)
+}
+
+// None means the legacy Overworld handler is applicable. Some(None) means the
+// other level has no loaded state; it must never fall back to the Overworld.
+fn dimension_block_correction(
+    worlds: &crate::world_set::WorldSet, player_key: u64, pos: crate::block_interaction::Pos,
+) -> Option<Option<u32>> {
+    use crate::storage::DimensionKey;
+    match worlds.player_dimension(player_key) {
+        DimensionKey::Overworld => None,
+        DimensionKey::TheNether => Some(worlds.nether_state(pos)),
+        DimensionKey::TheEnd => Some(worlds.end_state(pos)),
+    }
+}
+
 fn admit_use_item_on(
     world: &crate::block_interaction::BlockWorld,
     interaction: &mut crate::block_interaction::PlayerInteraction,
@@ -8788,6 +8858,35 @@ fn queue_player_hands_equipment_update(
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn cross_dimension_block_correction_never_uses_overworld_state() {
+        use crate::storage::DimensionKey;
+        use crate::world_set::{EndChunkRequest, NetherChunkRequest, WorldSet};
+        let root = std::env::temp_dir().join(format!("minecraft_dimension_correction_{}", std::process::id()));
+        let mut worlds = WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0, 0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let NetherChunkRequest::Generate(job) = worlds.request_nether_chunk(0, 0).unwrap() else { panic!("fresh Nether"); };
+        worlds.publish_nether_chunk_if_missing(job.generate()).unwrap();
+        let pos = (8, 100, 8);
+        let end = crate::worldgen::block_id("end_stone").unwrap();
+        let nether = crate::worldgen::block_id("netherrack").unwrap();
+        worlds.set_end_block(pos, end).unwrap();
+        worlds.set_nether_block(pos, nether).unwrap();
+        worlds.legacy_overworld_mut().test_set_player_dimension(1, DimensionKey::TheEnd);
+        worlds.legacy_overworld_mut().test_set_player_dimension(2, DimensionKey::TheNether);
+        assert_eq!(dimension_block_correction(&worlds, 1, pos), Some(worlds.end_state(pos)));
+        assert_eq!(dimension_block_correction(&worlds, 2, pos), Some(worlds.nether_state(pos)));
+        assert_ne!(worlds.end_state(pos), worlds.nether_state(pos));
+        assert_eq!(dimension_block_correction(&worlds, 1, (1000, 100, 1000)), Some(None));
+        assert_eq!(dimension_block_correction(&worlds, 3, pos), None);
+        use crate::block_interaction::Action::*;
+        for action in [StartDestroyBlock, ChangeDestroyDirection, AbortDestroyBlock, StopDestroyBlock] { assert!(is_block_destroy_action(action)); }
+        for action in [DropItem, SwapItemWithOffhand, ReleaseUseItem, Stab] { assert!(!is_block_destroy_action(action)); }
+        drop(worlds);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn use_item_on_admission_checks_loaded_reach_and_hit_coordinates() {
