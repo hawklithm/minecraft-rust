@@ -8361,6 +8361,17 @@ pub(crate) fn apply_world_simulation_step(
         .saturating_add(entity_started.elapsed().as_micros() as u64);
     queue_block_updates(world, &step.redstone.block_updates);
     for (entity_id, dy) in &step.item_moves {
+        if let Some(item) = world.dropped_items.get(entity_id) {
+            if item.dimension != crate::storage::DimensionKey::Overworld {
+                let pos=item.pos; let dimension=item.dimension;
+                let position=Vec3::new(pos.0,pos.1,pos.2);
+                let delta=Vec3::new(item.vx,item.vy,item.vz);
+                let payload=crate::entity_sync::encode_teleport_entity(*entity_id,&position,&delta,0.0,0.0,0,item.on_ground);
+                world.broadcast_entity_except_in_dimension(CB_TELEPORT_ENTITY,payload,pos,
+                    entity_range(crate::block_interaction::item_entity_type_id()),None,dimension);
+                continue;
+            }
+        }
         if (dy * 4096.0).round().abs() < 1.0 {
             continue;
         }

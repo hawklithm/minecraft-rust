@@ -43,6 +43,28 @@ pub struct WorldSet {
     nether_last_autosave_attempt: Option<std::time::Instant>,
 }
 
+struct DimensionItemView<'a> {
+    nether: Option<&'a NetherRuntime>,
+    end: Option<&'a EndRuntime>,
+}
+impl crate::block_interaction::DimensionItemAccess for DimensionItemView<'_> {
+    fn chunk_loaded(&self, dimension: DimensionKey, x: i32, z: i32) -> bool {
+        match dimension {
+            DimensionKey::TheNether => self.nether.is_some_and(|world| world.chunks.contains_key(&(x,z))),
+            DimensionKey::TheEnd => self.end.is_some_and(|world| world.chunks.contains_key(&(x,z))),
+            DimensionKey::Overworld => false,
+        }
+    }
+    fn state_at(&self, dimension: DimensionKey, pos: crate::block_interaction::Pos) -> Option<u32> {
+        if !(0..256).contains(&pos.1) { return Some(crate::block_states::state_of(crate::worldgen::AIR)); }
+        match dimension {
+            DimensionKey::TheNether => self.nether?.state(pos),
+            DimensionKey::TheEnd => self.end?.state(pos),
+            DimensionKey::Overworld => None,
+        }
+    }
+}
+
 struct DimensionFluidView<'a> {
     worlds: &'a WorldSet,
     dimension: DimensionKey,
@@ -624,6 +646,13 @@ impl WorldSet {
         self.legacy_overworld.dimension_water_samples = water_samples;
     }
 
+    pub(crate) fn tick_simulation_at_with<F>(&mut self, now: std::time::Instant, on_step: F)
+        -> crate::block_interaction::WorldSimulationBatch
+    where F: FnMut(&mut BlockWorld, &crate::block_interaction::WorldSimulationStep) {
+        let view = DimensionItemView { nether: self.nether_runtime.as_ref(), end: self.end_runtime.as_ref() };
+        self.legacy_overworld.tick_simulation_at_with_dimension_view(now,Some(&view),on_step)
+    }
+
     /// Replace only the legacy world. The Nether region backend is rebuilt
     /// against the replacement's root and seed; no data is migrated.
     #[cfg(test)]
@@ -1065,6 +1094,54 @@ mod tests {
         dirty.clear();
         assert!(apply_dimension_state_batch(&mut chunks, &mut dirty, profile, &[(pos, stone)]).unwrap().is_empty());
         assert!(dirty.is_empty());
+    }
+
+    #[test]
+    fn dimension_items_use_their_own_loaded_blocks_and_broadcast_motion() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
+        let root=test_dir("dimension_item_motion");
+        let mut worlds=WorldSet::from_legacy_overworld(BlockWorld::with_storage(42,&root));
+        let EndChunkRequest::Generate(end)=worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(end.generate()).unwrap();
+        let NetherChunkRequest::Generate(nether)=worlds.request_nether_chunk(0,0).unwrap() else { panic!("fresh Nether"); };
+        worlds.publish_nether_chunk_if_missing(nether.generate()).unwrap();
+        let stone=crate::block_states::state_of(crate::worldgen::STONE);
+        let air=crate::block_states::state_of(crate::worldgen::AIR);
+        let water=crate::block_states::state_of(crate::worldgen::WATER);
+        worlds.set_dimension_states_batch(TheEnd,&[((8,100,8),stone),((8,101,8),air),((10,100,8),water),((10,101,8),air)]).unwrap();
+        worlds.set_dimension_states_batch(TheNether,&[((8,100,8),air),((8,101,8),air)]).unwrap();
+        let mut end_item=crate::inventory::DroppedItem::new(101,(8.5,101.1,8.5),3,1);
+        end_item.dimension=TheEnd; end_item.vy=-0.3; end_item.pickup_delay=32767;
+        let mut nether_item=end_item.clone(); nether_item.entity_id=102; nether_item.dimension=TheNether;
+        let mut wet=crate::inventory::DroppedItem::new(103,(10.5,100.0,8.5),3,1);
+        wet.dimension=TheEnd; wet.vy=0.0; wet.pickup_delay=32767;
+        let mut unloaded=crate::inventory::DroppedItem::new(104,(15.9,100.0,8.5),3,1);
+        unloaded.dimension=TheEnd; unloaded.vx=0.4; unloaded.pickup_delay=32767;
+        for item in [end_item,nether_item,wet,unloaded] { worlds.dropped_items.insert(item.entity_id,item); }
+        for (key,dimension) in [(1,TheEnd),(2,TheNether),(3,Overworld)] {
+            worlds.set_player_pos(key,(8.5,100.0,8.5)); worlds.test_set_player_dimension(key,dimension);
+            worlds.register_broadcast_listener(key); worlds.set_player_tracked_chunks(key,&[(0,0)].into_iter().collect());
+        }
+        let now=std::time::Instant::now();
+        worlds.tick_simulation_at_with(now,|_,_| {});
+        let batch=worlds.tick_simulation_at_with(now+std::time::Duration::from_millis(50),|world,step| {
+            crate::connection::apply_world_simulation_step(world,step);
+        });
+        assert_eq!(batch.steps.len(),1);
+        assert_eq!(worlds.dropped_items[&101].pos.1,101.0);
+        assert!(worlds.dropped_items[&101].on_ground);
+        assert!(worlds.dropped_items[&102].pos.1<101.0);
+        assert!(worlds.dropped_items[&103].pos.1>100.0,"water applies buoyancy");
+        assert_eq!(worlds.dropped_items[&104].pos,(15.9,100.0,8.5),"unloaded destination freezes motion");
+        let has_teleport=|packets: &[(u32,Vec<u8>)],id| packets.iter().any(|(kind,payload)| {
+            if *kind!=crate::game_packets_data::CB_TELEPORT_ENTITY { return false; }
+            let mut at=0; crate::protocol::read_varint(payload,&mut at)==id
+        });
+        let end_packets=worlds.take_broadcast(1); let nether_packets=worlds.take_broadcast(2); let ow_packets=worlds.take_broadcast(3);
+        assert!(has_teleport(&end_packets,101)); assert!(!has_teleport(&end_packets,102));
+        assert!(has_teleport(&nether_packets,102)); assert!(!has_teleport(&nether_packets,101));
+        assert!(!has_teleport(&ow_packets,101)); assert!(!has_teleport(&ow_packets,102));
+        drop(worlds); remove_test_dir_safely(&root);
     }
 
     #[test]

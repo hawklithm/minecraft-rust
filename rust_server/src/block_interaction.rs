@@ -1631,6 +1631,12 @@ pub(crate) trait PlayerFluidView {
     fn fluid_occupancy_state(&self, pos: Pos) -> Option<crate::fluid_dynamics::FluidState>;
 }
 
+/// Read-only collision data for item entities in non-Overworld dimensions.
+pub(crate) trait DimensionItemAccess {
+    fn chunk_loaded(&self, dimension: crate::storage::DimensionKey, x: i32, z: i32) -> bool;
+    fn state_at(&self, dimension: crate::storage::DimensionKey, pos: Pos) -> Option<u32>;
+}
+
 impl PlayerFluidView for BlockWorld {
     fn min_y(&self) -> i32 { BlockWorld::min_y(self) }
     fn max_y(&self) -> i32 { BlockWorld::max_y(self) }
@@ -3926,14 +3932,15 @@ end_crystals: std::collections::BTreeMap::new(),
     /// state is still current, before the next step mutates it. Production
     /// tickers use this to build the per-step packet snapshot in order; unit
     /// tests use the closure-free wrapper below.
-    pub fn tick_simulation_at_with<F>(
-        &mut self,
-        now: std::time::Instant,
-        mut on_step: F,
+    pub fn tick_simulation_at_with<F>(&mut self, now: std::time::Instant, on_step: F) -> WorldSimulationBatch
+    where F: FnMut(&mut BlockWorld, &WorldSimulationStep) {
+        self.tick_simulation_at_with_dimension_view(now, None, on_step)
+    }
+
+    pub(crate) fn tick_simulation_at_with_dimension_view<F>(
+        &mut self, now: std::time::Instant, view: Option<&dyn DimensionItemAccess>, mut on_step: F,
     ) -> WorldSimulationBatch
-    where
-        F: FnMut(&mut BlockWorld, &WorldSimulationStep),
-    {
+    where F: FnMut(&mut BlockWorld, &WorldSimulationStep) {
         const MAX_CATCH_UP: u32 = 4;
         self.sim_phase_timings = SimulationPhaseTimings::default();
 
@@ -3978,7 +3985,7 @@ end_crystals: std::collections::BTreeMap::new(),
         {
             let step_time = last + step_duration;
             let phase_started = std::time::Instant::now();
-            let mut step = self.tick_simulation_step_before_world();
+            let mut step = self.tick_simulation_step_before_world(view);
             self.sim_phase_timings.preflight_us = self.sim_phase_timings.preflight_us
                 .saturating_add(phase_started.elapsed().as_micros() as u64);
             let phase_started = std::time::Instant::now();
@@ -4059,7 +4066,7 @@ end_crystals: std::collections::BTreeMap::new(),
         self.last_pickup_tick = Some(now);
     }
 
-    fn tick_simulation_step_before_world(&mut self) -> WorldSimulationStep {
+    fn tick_simulation_step_before_world(&mut self, view: Option<&dyn DimensionItemAccess>) -> WorldSimulationStep {
         let mut step = WorldSimulationStep::default();
         step.fluid_updates = std::mem::take(&mut self.pending_fluid_updates);
         step.fluid_updates.extend(self.tick_fluids());
@@ -4071,7 +4078,7 @@ end_crystals: std::collections::BTreeMap::new(),
         self.tick_pressure_plates();
         step.redstone = self.tick_redstone();
         step.block_entities = self.tick_block_entities();
-        step.item_moves = self.step_items();
+        step.item_moves = self.step_items_with_dimension_view(view);
         step.pickup = self.tick_pickup();
         step
     }
@@ -9134,21 +9141,49 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
     }
 
     fn step_items(&mut self) -> Vec<(u32, f64)> {
+        self.step_items_with_dimension_view(None)
+    }
+
+    fn step_items_with_dimension_view(&mut self, view: Option<&dyn DimensionItemAccess>) -> Vec<(u32, f64)> {
         let ids: Vec<u32> = self.dropped_items.keys().copied().collect();
         let mut moves = Vec::new();
         // E149：`EntityType.ITEM.update_interval = 20`。
         let interval = crate::entity_types::update_interval_of("item");
         for id in ids {
             let Some(mut item) = self.dropped_items.get(&id).cloned() else { continue };
-            // shortcut: dimension-owned item physics needs the corresponding chunk view.
-            if item.dimension != crate::storage::DimensionKey::Overworld { continue; }
+            let dimension = item.dimension;
+            if dimension != crate::storage::DimensionKey::Overworld {
+                let Some(view) = view else { continue };
+                if ![item.pos.0,item.pos.1,item.pos.2,item.vx,item.vy,item.vz].into_iter().all(f64::is_finite) { continue; }
+                let min_x=((item.pos.0-0.125).min(item.pos.0+item.vx-0.125)/16.0).floor() as i32;
+                let max_x=((item.pos.0+0.125).max(item.pos.0+item.vx+0.125)/16.0).floor() as i32;
+                let min_z=((item.pos.2-0.125).min(item.pos.2+item.vz-0.125)/16.0).floor() as i32;
+                let max_z=((item.pos.2+0.125).max(item.pos.2+item.vz+0.125)/16.0).floor() as i32;
+                if i64::from(max_x)-i64::from(min_x)>16 || i64::from(max_z)-i64::from(min_z)>16 ||
+                    (min_x..=max_x).any(|x| (min_z..=max_z).any(|z| !view.chunk_loaded(dimension,x,z))) { continue; }
+            }
+            let state_at = |pos| if dimension == crate::storage::DimensionKey::Overworld {
+                self.block(pos).map(|_| self.state_at(pos))
+            } else { view.and_then(|view| view.state_at(dimension,pos)) };
+            let block_at = |pos| state_at(pos).and_then(crate::block_states::block_of_state);
+            let fluid_at = |pos| {
+                if dimension == crate::storage::DimensionKey::Overworld { return self.fluid_occupancy_state(pos); }
+                let state=state_at(pos)?;
+                let block=crate::block_states::block_of_state(state)?;
+                let kind=if block==crate::worldgen::WATER { crate::fluids::FluidKind::Water }
+                    else if block==crate::worldgen::LAVA { crate::fluids::FluidKind::Lava }
+                    else if crate::state_props::state_value(state,"waterlogged")==Some("true") { return Some(crate::fluid_dynamics::FluidState::source(crate::fluids::FluidKind::Water)) }
+                    else { return None };
+                let level=crate::state_props::state_value(state,"level")?.parse::<u8>().ok()?;
+                if level==0 { Some(crate::fluid_dynamics::FluidState::source(kind)) }
+                else if level<=15 { Some(crate::fluid_dynamics::FluidState::flowing(kind,8-(level&7),level>=8)) } else { None }
+            };
             let prev_y = item.pos.1;
             // `Entity#getAirDrag()` = 0.98; on the ground the horizontal drag is
             // additionally multiplied by the block friction (0.6 for most blocks).
             const AIR_DRAG: f64 = 0.98;
             // `level.getBlockState(posBelow).getBlock().getFriction()`.
-            let block_friction = self
-                .block((item.pos.0.floor() as i32, item.pos.1.floor() as i32 - 1,
+            let block_friction = block_at((item.pos.0.floor() as i32, item.pos.1.floor() as i32 - 1,
                         item.pos.2.floor() as i32))
                 .map(|id| crate::blocks::friction_of(&block_name_of(id)))
                 .unwrap_or(0.6);
@@ -9157,14 +9192,14 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             // so horizontal motion stops at block sides instead of tunneling.
             let collision_box = |x, y, z| {
                 let pos = (x, y, z);
-                let block = self.block(pos)?;
+                let block = block_at(pos)?;
                 if !crate::worldgen::is_solid(block) {
                     return None;
                 }
                 let name = crate::worldgen::block_name(block);
                 Some(crate::xp_orb::BlockCollisionBox::for_block_state(
                     &name,
-                    self.state_at(pos),
+                    state_at(pos)?,
                 ))
             };
             const ITEM_WIDTH: f64 = 0.25;
@@ -9212,14 +9247,12 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
                                 continue;
                             }
                             let pos = (x, y, z);
-                            let Some(state) = self
-                                .fluid_occupancy_state(pos)
+                            let Some(state) = fluid_at(pos)
                                 .filter(|state| state.kind == kind)
                             else {
                                 continue;
                             };
-                            let above = self
-                                .fluid_occupancy_state((x, y + 1, z))
+                            let above = fluid_at((x, y + 1, z))
                                 .is_some_and(|above| above.kind == kind);
                             let surface = y as f64
                                 + f64::from(crate::fluids::fluid_height(
@@ -9283,8 +9316,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
             let (bx, bz) = (item.pos.0.floor() as i32, item.pos.2.floor() as i32);
             let foot = next_y.floor() as i32;
             let top = (foot + 1) as f64;
-            let solid = self
-                .block((bx, foot, bz))
+            let solid = block_at((bx, foot, bz))
                 .is_some_and(crate::worldgen::is_solid);
             if item.vy < 0.0 && solid && prev_y >= top - 1e-9 {
                 item.pos.1 = top;
