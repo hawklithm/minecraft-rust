@@ -6292,17 +6292,16 @@ async fn prepare_end_platform(state: &Arc<ServerState>) -> Result<(), std::io::E
     let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
     let dimension = crate::storage::DimensionKey::TheEnd;
     let lights = snapshot_dimension_light(&worlds, dimension, blocks.iter().map(|(x, _, z, _)| (x >> 4, z >> 4)));
-    let mut result = Ok(());
-    for (x, y, z, is_obsidian) in blocks {
-        let pos = (x, y, z);
-        let before = worlds.end_state(pos);
-        let operation = worlds.set_end_block(pos, if is_obsidian { obsidian } else { crate::worldgen::AIR });
+    let edits: Vec<_> = blocks.into_iter().map(|(x, y, z, is_obsidian)| ((x, y, z),
+        crate::block_states::state_of(if is_obsidian { obsidian } else { crate::worldgen::AIR }))).collect();
+    let previous: Vec<_> = edits.iter().map(|(pos, _)| (*pos, worlds.end_state(*pos))).collect();
+    let result = worlds.set_dimension_states_batch(dimension, &edits).map_err(std::io::Error::other);
+    for (pos, before) in previous {
         let after = worlds.end_state(pos);
         if after != before {
             if let Some(after) = after { worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
                 crate::block_interaction::encode_block_update_state(pos, after), pos, dimension); }
         }
-        if let Err(error) = operation { result = Err(std::io::Error::other(error)); break; }
     }
     broadcast_dimension_light_changes(&mut worlds, dimension, lights);
     result
@@ -6338,19 +6337,23 @@ async fn prepare_fallback_portal(
     prepare_travel_chunks(state, dimension, chunks).await?;
     let mut worlds = state.world.lock().unwrap_or_else(|e| e.into_inner());
     let lights = snapshot_dimension_light(&worlds, dimension, blocks.iter().map(|(pos, _)| (pos.0 >> 4, pos.2 >> 4)));
+    if dimension == DimensionKey::TheNether {
+        let previous: Vec<_> = blocks.iter().map(|(pos, _)| (*pos, worlds.nether_state(*pos))).collect();
+        let result = worlds.set_dimension_states_batch(dimension, &blocks).map_err(std::io::Error::other);
+        for (pos, before) in previous {
+            let after = worlds.nether_state(pos);
+            if after != before {
+                if let Some(after) = after { worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
+                    crate::block_interaction::encode_block_update_state(pos, after), pos, dimension); }
+            }
+        }
+        broadcast_dimension_light_changes(&mut worlds, dimension, lights);
+        return result;
+    }
     let mut result = Ok(());
     for (pos, desired) in blocks {
         match dimension {
-            DimensionKey::TheNether => {
-                let before = worlds.nether_state(pos);
-                let operation = worlds.set_nether_state(pos, desired);
-                let after = worlds.nether_state(pos);
-                if after != before {
-                    if let Some(after) = after { worlds.broadcast_block_in_dimension(crate::block_interaction::CB_BLOCK_UPDATE,
-                        crate::block_interaction::encode_block_update_state(pos, after), pos, dimension); }
-                }
-                if let Err(error) = operation { result = Err(std::io::Error::other(error)); break; }
-            }
+            DimensionKey::TheNether => unreachable!(),
             DimensionKey::Overworld => {
                 let id = crate::block_states::block_of_state(desired).ok_or_else(|| std::io::Error::other("portal state missing"))?;
                 let before = worlds.legacy_overworld().block(pos).map(|_| worlds.legacy_overworld().state_at(pos));

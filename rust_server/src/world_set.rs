@@ -131,6 +131,46 @@ impl DimensionChunkGenerationJob {
         Self::Nether(job) => job.generate(), Self::End(job) => job.generate() } }
 }
 
+/// Apply a dimension-local batch after validating every input. Each changed
+/// chunk has its heightmaps rebuilt once; the caller settles its light after
+/// all block states have been installed.
+fn apply_dimension_state_batch(
+    chunks: &mut BTreeMap<(i32, i32), WorldChunk>, dirty: &mut BTreeSet<(i32, i32)>,
+    profile: crate::terrain::DimensionProfile,
+    edits: &[(crate::block_interaction::Pos, u32)],
+) -> Result<BTreeSet<(i32, i32)>, String> {
+    let mut unique = BTreeMap::new();
+    for &(pos, state) in edits {
+        if unique.insert(pos, state).is_some() { return Err(format!("duplicate dimension edit at {pos:?}")); }
+        crate::block_states::block_of_state(state).ok_or_else(|| format!("unknown dimension block state {state}"))?;
+        if pos.1 < profile.min_y || pos.1 >= profile.max_y() { return Err(format!("dimension block y={} out of bounds", pos.1)); }
+        let chunk = chunks.get(&(pos.0 >> 4, pos.2 >> 4)).ok_or_else(|| format!("dimension chunk for {pos:?} not loaded"))?;
+        let section_index = ((pos.1 - profile.min_y) / 16) as usize;
+        let section = chunk.sections.get(section_index).ok_or("dimension section missing")?;
+        let (x, y, z) = ((pos.0 & 15) as usize, ((pos.1 - profile.min_y) & 15) as usize, (pos.2 & 15) as usize);
+        if section.get_state(x, y, z) != state && chunk.block_entities.iter().any(|be| (be.x, be.y, be.z) == pos) {
+            return Err(format!("dimension block entity at {pos:?} has no implemented lifecycle"));
+        }
+    }
+    let mut changed = BTreeSet::new();
+    for (pos, state) in unique {
+        let key = (pos.0 >> 4, pos.2 >> 4);
+        let chunk = chunks.get_mut(&key).expect("batch preflight checked the chunk");
+        let section = &mut chunk.sections[((pos.1 - profile.min_y) / 16) as usize];
+        let (x, y, z) = ((pos.0 & 15) as usize, ((pos.1 - profile.min_y) & 15) as usize, (pos.2 & 15) as usize);
+        if section.get_state(x, y, z) == state { continue; }
+        section.set_state(x, y, z, state)?;
+        changed.insert(key);
+        chunk.native_light_on = false;
+        dirty.insert(key);
+    }
+    for key in &changed {
+        let chunk = chunks.get_mut(key).expect("changed chunk exists");
+        chunk.heightmaps = crate::worldgen::compute_heightmaps_for_min_y(&chunk.sections, profile.min_y, &HashMap::new());
+    }
+    Ok(changed)
+}
+
 struct EndRuntime {
     storage: NativeDimensionRegionStorage,
     seed: u64,
@@ -715,6 +755,29 @@ impl WorldSet {
     pub fn set_end_block(&mut self, pos: crate::block_interaction::Pos, block: u32) -> Result<bool, String> {
         self.end_runtime.as_mut().ok_or("End storage unavailable")?.set_block(pos, block)
     }
+    /// Batch mutations in non-Overworld levels. Preflight rejects missing chunks,
+    /// invalid states, duplicate positions and unsupported block-entity changes
+    /// before mutation; a later light error may leave changes applied and dirty.
+    pub(crate) fn set_dimension_states_batch(
+        &mut self, dimension: DimensionKey, edits: &[(crate::block_interaction::Pos, u32)],
+    ) -> Result<(), String> {
+        match dimension {
+            DimensionKey::TheEnd => {
+                let runtime = self.end_runtime.as_mut().ok_or("End storage unavailable")?;
+                let changed = apply_dimension_state_batch(&mut runtime.chunks, &mut runtime.dirty,
+                    crate::terrain::DimensionProfile::THE_END, edits)?;
+                for key in changed { runtime.relight(key, true)?; }
+            }
+            DimensionKey::TheNether => {
+                let runtime = self.nether_runtime.as_mut().ok_or("Nether storage unavailable")?;
+                let changed = apply_dimension_state_batch(&mut runtime.chunks, &mut runtime.dirty_chunks, runtime.profile, edits)?;
+                for key in changed { runtime.relight(key, true)?; }
+            }
+            DimensionKey::Overworld => return Err("batch dimension writes do not support legacy Overworld".into()),
+        }
+        Ok(())
+    }
+
     pub fn end_state(&self, pos: crate::block_interaction::Pos) -> Option<u32> {
         self.end_runtime.as_ref()?.state(pos)
     }
@@ -974,6 +1037,34 @@ mod tests {
             native_fluid_ticks: Some(Vec::new()),
             native_structures: None,
         }
+    }
+
+    #[test]
+    fn dimension_batch_preflight_is_atomic_and_marks_only_changed_chunks() {
+        let mut chunk = nether_chunk(0, 0, crate::worldgen::STONE);
+        chunk.block_entities.push(crate::feature_placement::BlockEntity {
+            x: 2, y: 64, z: 2, id: "minecraft:chest".into(), data: crate::nbt::Compound::new(),
+        });
+        let mut chunks = BTreeMap::from([((0, 0), chunk)]);
+        let mut dirty = BTreeSet::new();
+        let profile = crate::terrain::DimensionProfile::THE_NETHER;
+        let pos = (1, 64, 1);
+        let chest = (2, 64, 2);
+        let stone = crate::block_states::state_of(crate::worldgen::STONE);
+        let before = chunks[&(0,0)].sections[4].get_state(1, 0, 1);
+        for edits in [vec![(pos, stone), (chest, stone)], vec![(pos, stone), ((100,64,100), stone)],
+            vec![(pos, stone), (pos, stone)], vec![(pos, stone), ((2,64,3), u32::MAX)]] {
+            assert!(apply_dimension_state_batch(&mut chunks, &mut dirty, profile, &edits).is_err());
+            assert_eq!(chunks[&(0,0)].sections[4].get_state(1, 0, 1), before);
+            assert!(dirty.is_empty());
+        }
+        let changed = apply_dimension_state_batch(&mut chunks, &mut dirty, profile, &[(pos, stone)]).unwrap();
+        assert_eq!(changed, [(0,0)].into_iter().collect());
+        assert_eq!(dirty, changed);
+        assert_eq!(chunks[&(0,0)].sections[4].get_state(1, 0, 1), stone);
+        dirty.clear();
+        assert!(apply_dimension_state_batch(&mut chunks, &mut dirty, profile, &[(pos, stone)]).unwrap().is_empty());
+        assert!(dirty.is_empty());
     }
 
     #[test]
