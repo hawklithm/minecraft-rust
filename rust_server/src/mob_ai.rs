@@ -915,6 +915,8 @@ impl MobAi {
         let ids: Vec<_> = world.primed_tnt.keys().copied().collect();
         for id in ids {
             let Some(mut tnt) = world.primed_tnt.get(&id).cloned() else { continue };
+            // Other dimensions need their own terrain and explosion consumers.
+            if tnt.dimension != crate::storage::DimensionKey::Overworld { continue; }
             let cell = (tnt.pos.0.floor() as i32, tnt.pos.1.floor() as i32, tnt.pos.2.floor() as i32);
             if world.block(cell).is_none() { continue; }
             tnt.velocity.1 -= 0.04;

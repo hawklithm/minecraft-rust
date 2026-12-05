@@ -7546,6 +7546,7 @@ fn queue_entity_tracking(
         }
         let dimension = world.dropped_items.get(&t.id).map(|item| item.dimension)
             .or_else(|| world.xp_orbs.get(&t.id).map(|orb| orb.dimension))
+            .or_else(|| world.primed_tnt.get(&t.id).map(|tnt| tnt.dimension))
             .unwrap_or(crate::storage::DimensionKey::Overworld);
         let visible = world.entity_visible_in_dimension(player_key, dimension, t.origin, t.range);
         let seen = world.is_entity_seen_by(t.id, player_key);
@@ -8040,6 +8041,37 @@ mod creeper_explosion_delivery_tests {
         assert!(packets.iter().any(|(id, body)| *id == super::CB_SET_ENTITY_DATA && *body == entity.fuse_packet()));
         super::queue_entity_tracking(&mut world, 10);
         assert!(world.take_broadcast(10).iter().all(|(id, _)| *id != super::CB_ADD_ENTITY));
+    }
+
+    #[test]
+    fn dimension_tnt_tracking_and_save_do_not_leak_to_overworld() {
+        use crate::storage::DimensionKey::{Overworld,TheEnd,TheNether};
+        let root=std::env::temp_dir().join(format!("dimension_tnt_{}_{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut world=crate::block_interaction::BlockWorld::with_storage(42,&root);
+        world.get_or_generate(0,0);
+        for (key,dimension) in [(1,TheEnd),(2,Overworld),(3,TheNether)] {
+            world.set_player_pos(key,(8.5,100.0,8.5)); world.test_set_player_dimension(key,dimension);
+            world.register_broadcast_listener(key); world.set_player_chunk_view(key,(0,0));
+        }
+        assert!(world.spawn_primed_tnt_in_dimension((8,100,8),None,30,true,TheEnd));
+        let entity=world.primed_tnt.values().next().unwrap().clone();
+        assert!(world.take_broadcast(1).iter().any(|(id,p)|*id==super::CB_ADD_ENTITY && *p==entity.add_packet()));
+        for key in [2,3] { assert!(world.take_broadcast(key).iter().all(|(id,_)|*id!=super::CB_ADD_ENTITY)); }
+        world.set_player_pos(4,(8.5,100.0,8.5)); world.test_set_player_dimension(4,TheEnd);
+        world.register_broadcast_listener(4); world.set_player_chunk_view(4,(0,0));
+        super::queue_entity_tracking(&mut world,4);
+        assert!(world.take_broadcast(4).iter().any(|(id,p)|*id==super::CB_ADD_ENTITY && *p==entity.add_packet()));
+        let mut ai=crate::mob_ai::MobAi::new(42); ai.tick(&mut world);
+        assert_eq!(world.primed_tnt[&entity.id].fuse,30,"Overworld AI must not tick End TNT");
+        world.save_world().unwrap(); drop(world);
+        let cold=crate::block_interaction::BlockWorld::with_storage(42,&root);
+        let restored=cold.primed_tnt.values().next().unwrap();
+        assert_eq!(restored.dimension,TheEnd); assert_eq!(restored.fuse,30);
+        let legacy:crate::primed_tnt::PrimedTnt=serde_json::from_str(r#"{"pos":[0,64,0],"velocity":[0,0,0],"fuse":30}"#).unwrap();
+        assert_eq!(legacy.dimension,Overworld);
+        assert!(serde_json::from_str::<crate::primed_tnt::PrimedTnt>(r#"{"pos":[0,64,0],"velocity":[0,0,0],"fuse":30,"dimension":"example:unknown"}"#).is_err());
+        drop(cold); let _=std::fs::remove_dir_all(root);
     }
 }
 

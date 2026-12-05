@@ -1679,7 +1679,7 @@ impl BlockWorld {
             || self.dropped_items.values().any(|item| aabb.intersects(&item_entity_aabb(item.pos)))
             || self.projectiles.values().any(|arrow| aabb.intersects(&arrow_aabb((arrow.x, arrow.y, arrow.z))))
             || self.xp_orbs.values().any(|orb| aabb.intersects(&xp_orb_aabb((orb.x, orb.y, orb.z))))
-            || self.primed_tnt.values().any(|tnt| aabb.intersects(&crate::core::Aabb::new(
+            || self.primed_tnt.values().any(|tnt| tnt.dimension==crate::storage::DimensionKey::Overworld && aabb.intersects(&crate::core::Aabb::new(
                 tnt.pos.0-0.49, tnt.pos.1, tnt.pos.2-0.49, tnt.pos.0+0.49, tnt.pos.1+0.98, tnt.pos.2+0.49)))
             || self.end_crystals.values().any(|crystal| aabb.intersects(&crystal.bounds())) { return false; }
         let id = self.take_entity_id();
@@ -1757,7 +1757,7 @@ self.end_crystals_dirty = true;
             || self.dropped_items.values().any(|item| bounds.intersects(&item_entity_aabb(item.pos)))
             || self.projectiles.values().any(|arrow| bounds.intersects(&arrow_aabb((arrow.x, arrow.y, arrow.z))))
             || self.xp_orbs.values().any(|orb| bounds.intersects(&xp_orb_aabb((orb.x, orb.y, orb.z))))
-            || self.primed_tnt.values().any(|tnt| bounds.intersects(&crate::core::Aabb::new(
+            || self.primed_tnt.values().any(|tnt| tnt.dimension==crate::storage::DimensionKey::Overworld && bounds.intersects(&crate::core::Aabb::new(
                 tnt.pos.0 - 0.49, tnt.pos.1, tnt.pos.2 - 0.49,
                 tnt.pos.0 + 0.49, tnt.pos.1 + 0.98, tnt.pos.2 + 0.49)))
             || self.end_crystals.values().any(|crystal| bounds.intersects(&crystal.bounds()))
@@ -2038,22 +2038,27 @@ self.end_crystals_dirty = true;
     }
 
     fn spawn_primed_tnt(&mut self, pos: Pos, owner: Option<u32>, fuse: i32, play_sound: bool) -> bool {
+        self.spawn_primed_tnt_in_dimension(pos,owner,fuse,play_sound,crate::storage::DimensionKey::Overworld)
+    }
+
+    pub(crate) fn spawn_primed_tnt_in_dimension(&mut self, pos: Pos, owner: Option<u32>, fuse: i32, play_sound: bool,
+        dimension: crate::storage::DimensionKey) -> bool {
         if matches!(self.game_rules.get("minecraft:tnt_explodes"),
             Ok(Some(crate::game_rules_saved_data::RuleValue::Bool(false)))) || !(1..=80).contains(&fuse) { return false; }
         let angle = self.next_item_random() * std::f64::consts::TAU;
         let id = self.take_entity_id();
         let entity = crate::primed_tnt::PrimedTnt {
             id, pos: (pos.0 as f64 + 0.5, pos.1 as f64, pos.2 as f64 + 0.5),
-            velocity: (-angle.sin() * 0.02, 0.2, -angle.cos() * 0.02), fuse, owner,
+            velocity: (-angle.sin() * 0.02, 0.2, -angle.cos() * 0.02), fuse, owner, dimension,
         };
         if !entity.validate() { return false; }
-        self.broadcast_entity(crate::game_packets_data::CB_ADD_ENTITY, entity.add_packet(), entity.pos, 160.0);
-        self.broadcast_entity(crate::game_packets_data::CB_SET_ENTITY_DATA, entity.fuse_packet(), entity.pos, 160.0);
+        self.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_ADD_ENTITY, entity.add_packet(), entity.pos, 160.0,None,dimension);
+        self.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_SET_ENTITY_DATA, entity.fuse_packet(), entity.pos, 160.0,None,dimension);
         if play_sound {
             if let Some(sound) = crate::sound_particle::sound_holder_wire_id("entity.tnt.primed") {
                 let seed = self.sound_seed_generator.next_long();
                 let packet = crate::game_packets_extra::encode_sound(sound, 4, entity.pos, 1.0, 1.0, seed);
-                self.broadcast_entity(crate::game_packets_data::CB_SOUND, packet, entity.pos, 16.0);
+                self.broadcast_entity_except_in_dimension(crate::game_packets_data::CB_SOUND, packet, entity.pos, 16.0,None,dimension);
             }
         }
         self.primed_tnt.insert(id, entity);
@@ -11446,7 +11451,7 @@ for mut crystal in crate::storage::WorldStorage::load_end_crystals(storage.root(
             count += self.dropped_items.values().filter(|item| overlaps(item.pos, 0.25, 0.25)).count();
             count += self.projectiles.values().filter(|arrow| overlaps((arrow.x, arrow.y, arrow.z), 0.5, 0.5)).count();
             count += self.minecarts.values().filter(|cart| overlaps(cart.pos(), 0.98, 0.7)).count();
-            count += self.primed_tnt.values().filter(|tnt| overlaps(tnt.pos, 0.98, 0.98)).count();
+            count += self.primed_tnt.values().filter(|tnt| tnt.dimension==crate::storage::DimensionKey::Overworld && overlaps(tnt.pos, 0.98, 0.98)).count();
             count += self.xp_orbs.values().filter(|orb| overlaps((orb.x, orb.y, orb.z), 0.5, 0.5)).count();
         }
         match name {

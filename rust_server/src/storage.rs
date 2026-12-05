@@ -233,10 +233,13 @@ fn select_overworld_region_root(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Dimension keys supported by the Native dimension-region storage seam.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum DimensionKey {
+    #[serde(rename = "minecraft:overworld")]
     Overworld,
+    #[serde(rename = "minecraft:the_nether")]
     TheNether,
+    #[serde(rename = "minecraft:the_end")]
     TheEnd,
 }
 

@@ -9,6 +9,9 @@ pub struct PrimedTnt {
     pub pos: (f64, f64, f64),
     pub velocity: (f64, f64, f64),
     pub fuse: i32,
+    /// Absent from older project sidecars, where every TNT belonged to Overworld.
+    #[serde(default)]
+    pub dimension: crate::storage::DimensionKey,
     // Session entity ids are not stable across a restart.
     #[serde(skip)]
     pub owner: Option<u32>,
