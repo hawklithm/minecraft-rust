@@ -7813,8 +7813,10 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
         if held.item == item_id_of("map").map(|id| id as u32) {
             let Some(&(x, y, z)) = self.players.get(&key) else { return false };
             let dimension = self.player_dimension(key).as_resource_location().to_string();
+            // createFresh aligns scale-zero maps to the 128-block grid.
+            let center = |coordinate: f64| ((coordinate.floor() as i32 + 64).div_euclid(128)) * 128;
             let map_id = self.map_registry.create(
-                &dimension, x.floor() as i32, z.floor() as i32, 0, true, false);
+                &dimension, center(x), center(z), 0, true, false);
             let mut map = crate::inventory::Stack::of(
                 item_id_of("filled_map").map(|id| id as u32)
                     .unwrap_or_else(|| held.item.unwrap_or(0)), 1);
@@ -7823,10 +7825,11 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
                 component_core::Value::Int(map_id as i32));
             map = crate::inventory::Stack::with_patch(map.item.unwrap_or(0), 1, patch);
             self.award_item_used(key, &held);
+            let infinite = self.player_has_infinite_materials(key);
             let inv = self.join_inventory(key);
             let slot = if hand == 0 { inv.selected() } else { crate::inventory::SLOT_OFFHAND };
             let mut remaining = held.clone();
-            remaining.count = remaining.count.saturating_sub(1);
+            if !infinite { remaining.count = remaining.count.saturating_sub(1); }
             if remaining.count == 0 { remaining = crate::inventory::Stack::EMPTY; }
             if remaining.is_empty() {
                 inv.set_slot(slot, map);
@@ -31023,8 +31026,8 @@ mod player_shift_input_tests {
         let data = world.map_registry.get(map_id).expect("the id is resolvable");
         assert_eq!(data.scale, 0);
         assert_eq!(data.dimension, "minecraft:overworld");
-        assert_eq!(data.center_x, 8, "the map centres on the player's block column");
-        assert_eq!(data.center_z, 8);
+        assert_eq!(data.center_x, 0, "the map aligns to the native grid");
+        assert_eq!(data.center_z, 0);
         assert!(!data.locked);
 
         // The cartography table now reads the real scale, not a hardcoded 0.
@@ -31107,6 +31110,23 @@ mod player_shift_input_tests {
             "minecraft:overworld", 0, 0, 0, true, false), 1);
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_map_creation_aligns_negative_grid_and_preserves_creative_input() {
+        let mut world = BlockWorld::new(5203);
+        let key = 563;
+        world.players.insert(key, (-64.5, 70.0, 64.0));
+        world.player_dimensions.insert(key, crate::storage::DimensionKey::TheEnd);
+        world.vitals.insert(key, crate::vitals::Vitals::default());
+        world.set_player_game_mode(key, crate::vitals::GameMode::Creative);
+        world.join_inventory(key).set_slot(0, crate::inventory::Stack::of(ect_item("map"), 1));
+        assert!(world.start_using_item(key, 0));
+        assert_eq!(world.inventories[&key].slot(0).item, Some(ect_item("map")));
+        assert_eq!(world.inventories[&key].slot(0).count, 1);
+        let data = world.map_registry.get(0).unwrap();
+        assert_eq!((data.dimension.as_str(), data.center_x, data.center_z), ("minecraft:the_end", -128, 128));
+        assert_eq!(world.inventories[&key].total_items(), 2);
     }
 
     #[test]
