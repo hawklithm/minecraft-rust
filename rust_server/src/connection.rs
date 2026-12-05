@@ -8867,15 +8867,26 @@ fn try_dimension_block_placement(
     let stack = inv.slot(slot);
     if stack.count == 0 { return false; }
     let Some(item) = stack.item.and_then(|id| crate::items::item_registry().by_id(id as usize)) else { return false; };
-    let Some(block_name) = item.block_name.filter(|name| supported_dimension_cube(name)) else { return false; };
+    let Some(block_name) = item.block_name else { return false; };
+    let is_slab = block_name.ends_with("_slab");
+    if !is_slab && !supported_dimension_cube(block_name) { return false; }
     let Some(block_id) = crate::worldgen::block_id(block_name) else { return false; };
     let clicked = match dimension { DimensionKey::TheNether => worlds.nether_block(hit.pos),
         DimensionKey::TheEnd => worlds.end_block(hit.pos), DimensionKey::Overworld => None };
     let Some(clicked) = clicked else { return false; };
     // Do not override the use behavior of unsupported interactive blocks.
+    let clicked_name = crate::worldgen::block_name(clicked);
     if clicked != crate::worldgen::AIR && !crate::worldgen::is_fluid(clicked)
-        && !supported_dimension_cube(&crate::worldgen::block_name(clicked)) { return false; }
-    let target = if clicked == crate::worldgen::AIR || crate::worldgen::is_fluid(clicked) { hit.pos } else {
+        && !supported_dimension_cube(&clicked_name) && !clicked_name.ends_with("_slab") { return false; }
+    let clicked_state = dimension_block_correction(worlds, player_key, hit.pos).flatten();
+    let merge_clicked = if is_slab && clicked == block_id {
+        match clicked_state.and_then(|state| crate::state_props::state_value(state, "type")) {
+            Some("bottom") => hit.direction == 1 || (hit.direction >= 2 && hit.click.1 > 0.5),
+            Some("top") => hit.direction == 0 || (hit.direction >= 2 && hit.click.1 <= 0.5),
+            _ => false,
+        }
+    } else { false };
+    let target = if merge_clicked || clicked == crate::worldgen::AIR || crate::worldgen::is_fluid(clicked) { hit.pos } else {
         let (dx,dy,dz) = match hit.direction { 0 => (0,-1,0), 1 => (0,1,0), 2 => (0,0,-1),
             3 => (0,0,1), 4 => (-1,0,0), 5 => (1,0,0), _ => return false };
         let (Some(x), Some(y), Some(z)) = (hit.pos.0.checked_add(dx), hit.pos.1.checked_add(dy), hit.pos.2.checked_add(dz)) else { return false; };
@@ -8883,16 +8894,30 @@ fn try_dimension_block_placement(
     };
     let existing = match dimension { DimensionKey::TheNether => worlds.nether_block(target),
         DimensionKey::TheEnd => worlds.end_block(target), DimensionKey::Overworld => None };
-    if !existing.is_some_and(|id| id == crate::worldgen::AIR || crate::worldgen::is_fluid(id)) { return false; }
-    // Full-cube placement cannot intersect a player in this level.
-    if worlds.players.iter().any(|(key, &(x,y,z))| worlds.player_dimension(*key) == dimension
-        && x + 0.3 > target.0 as f64 && x - 0.3 < target.0 as f64 + 1.0
-        && y + 1.8 > target.1 as f64 && y < target.1 as f64 + 1.0
-        && z + 0.3 > target.2 as f64 && z - 0.3 < target.2 as f64 + 1.0) { return false; }
-    let props = crate::block_interaction::placement_props(block_name, hit.direction);
-    let state = if props.is_empty() { crate::block_states::state_of(block_id) }
-        else { let Some(state) = crate::state_props::state_id(block_id, &props) else { return false; }; state };
+    let Some(existing) = existing else { return false; };
     let before = dimension_block_correction(worlds, player_key, target).flatten();
+    let same_slab = is_slab && existing == block_id && before
+        .and_then(|state| crate::state_props::state_value(state, "type"))
+        .is_some_and(|kind| kind == "top" || kind == "bottom") && (target != hit.pos || merge_clicked);
+    if !same_slab && existing != crate::worldgen::AIR && !crate::worldgen::is_fluid(existing) { return false; }
+    let (state, min_y, max_y) = if is_slab {
+        let kind = if same_slab { "double" } else if hit.direction == 0 || (hit.direction != 1 && hit.click.1 > 0.5) { "top" } else { "bottom" };
+        let wet = !same_slab && existing == crate::worldgen::WATER;
+        let Some(state) = crate::state_props::state_id(block_id, &[("type", kind), ("waterlogged", if wet { "true" } else { "false" })]) else { return false; };
+        let (low, high) = match kind { "top" => (0.5, 1.0), "bottom" => (0.0, 0.5), _ => (0.0, 1.0) };
+        (state, low, high)
+    } else {
+        let props = crate::block_interaction::placement_props(block_name, hit.direction);
+        let state = if props.is_empty() { crate::block_states::state_of(block_id) }
+            else { let Some(state) = crate::state_props::state_id(block_id, &props) else { return false; }; state };
+        (state, 0.0, 1.0)
+    };
+    // Check the resulting collision shape against players in this dimension.
+    if worlds.players.iter().any(|(key, &(x,y,z))| worlds.player_dimension(*key) == dimension
+        && worlds.player_vitals(*key).is_none_or(|v| v.game_mode != crate::vitals::GameMode::Spectator)
+        && x + 0.3 > target.0 as f64 && x - 0.3 < target.0 as f64 + 1.0
+        && y + 1.8 > target.1 as f64 + min_y && y < target.1 as f64 + max_y
+        && z + 0.3 > target.2 as f64 && z - 0.3 < target.2 as f64 + 1.0) { return false; }
     let lights = snapshot_dimension_light(worlds, dimension, [(target.0 >> 4, target.2 >> 4)]);
     let result = worlds.set_dimension_states_batch(dimension, &[(target, state)]);
     let after = dimension_block_correction(worlds, player_key, target).flatten();
@@ -9101,6 +9126,49 @@ fn queue_player_hands_equipment_update(
 #[cfg(test)]
 mod player_action_drop_dispatch_tests {
     use super::*;
+
+    #[test]
+    fn dimension_slab_placement_merges_and_preserves_water_state() {
+        use crate::storage::DimensionKey::{TheEnd,TheNether};
+        use crate::world_set::{EndChunkRequest,NetherChunkRequest,WorldSet};
+        let root = std::env::temp_dir().join(format!("minecraft_dimension_slab_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut worlds = WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42, &root));
+        let EndChunkRequest::Generate(job) = worlds.request_end_chunk(0,0).unwrap() else { panic!("fresh End"); };
+        worlds.publish_end_chunk_if_missing(job.generate()).unwrap();
+        let NetherChunkRequest::Generate(job) = worlds.request_nether_chunk(0,0).unwrap() else { panic!("fresh Nether"); };
+        worlds.publish_nether_chunk_if_missing(job.generate()).unwrap();
+        let slab = crate::worldgen::block_id("oak_slab").unwrap();
+        let slab_item = crate::items::item_registry().id_of("oak_slab").unwrap() as u32;
+        let base = (8,100,8); let target = (9,100,8);
+        for (key,dimension) in [(1,TheEnd),(2,TheNether)] {
+            worlds.test_set_player_dimension(key,dimension); worlds.set_player_pos(key,(7.5,100.0,6.5));
+            worlds.join_vitals(key); worlds.join_inventory(key).set_slot(0,crate::inventory::Stack::of(slab_item,8));
+            match dimension { TheEnd => { worlds.set_end_block(base,crate::worldgen::STONE).unwrap(); worlds.set_end_block(target,crate::worldgen::AIR).unwrap(); },
+                TheNether => { worlds.set_nether_block(base,crate::worldgen::STONE).unwrap(); worlds.set_nether_block(target,crate::worldgen::AIR).unwrap(); }, _=>unreachable!() }
+            let hit = crate::block_interaction::BlockHit { hand:0,pos:base,direction:5,click:(1.0,0.25,0.5),inside:false,world_border_hit:false,sequence:1 };
+            assert!(try_dimension_block_placement(&mut worlds,key,hit));
+            assert_eq!(dimension_block_correction(&worlds,key,target).flatten(), crate::state_props::state_id(slab,&[("type","bottom"),("waterlogged","false")]));
+            let merge = crate::block_interaction::BlockHit { pos:target,direction:1,click:(0.5,0.5,0.5),..hit };
+            assert!(try_dimension_block_placement(&mut worlds,key,merge));
+            assert_eq!(dimension_block_correction(&worlds,key,target).flatten(), crate::state_props::state_id(slab,&[("type","double"),("waterlogged","false")]));
+            assert_eq!(worlds.inventories[&key].slot(0).count,6);
+        }
+        worlds.set_end_block(target,crate::worldgen::WATER).unwrap();
+        let wet_hit = crate::block_interaction::BlockHit { hand:0,pos:target,direction:0,click:(0.5,1.0,0.5),inside:false,world_border_hit:false,sequence:3 };
+        assert!(try_dimension_block_placement(&mut worlds,1,wet_hit));
+        let wet_state = crate::state_props::state_id(slab,&[("type","top"),("waterlogged","true")]).unwrap();
+        let double_state = crate::state_props::state_id(slab,&[("type","double"),("waterlogged","false")]).unwrap();
+        assert_eq!(worlds.end_state(target), Some(wet_state));
+        worlds.save_world().unwrap();
+        drop(worlds);
+        let mut cold = WorldSet::from_legacy_overworld(crate::block_interaction::BlockWorld::with_storage(42, &root));
+        assert!(matches!(cold.request_end_chunk(0,0).unwrap(), EndChunkRequest::Ready));
+        assert!(matches!(cold.request_nether_chunk(0,0).unwrap(), NetherChunkRequest::Ready));
+        assert_eq!(cold.end_state(target), Some(wet_state));
+        assert_eq!(cold.nether_state(target), Some(double_state));
+        drop(cold); let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn dimension_plain_placement_consumes_correct_hand_and_isolates_watchers() {
