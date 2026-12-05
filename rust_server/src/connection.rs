@@ -10822,6 +10822,61 @@ mod dispatch_player_command_tests {
     }
 
     #[test]
+    fn datapack_command_lists_reloads_and_toggles_packs() {
+        let dir = std::env::temp_dir().join(format!(
+            "re_minecraft_datapack_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(dir.join("datapacks/alpha")).unwrap();
+        std::fs::write(
+            dir.join("datapacks/alpha/pack.mcmeta"),
+            r#"{"pack":{"description":"alpha","pack_format":1}}"#,
+        )
+        .unwrap();
+        let properties =
+            std::collections::BTreeMap::from([("level-seed".to_string(), "42".to_string())]);
+        let state = ServerState::try_new_with_properties_path_at_world(
+            properties,
+            dir.join("server.properties"),
+            dir.clone(),
+        )
+        .expect("build server state against the datapack test root");
+
+        let response = run_command(&state, "datapack list");
+        assert!(response.contains("alpha"), "got {response:?}");
+        assert!(response.contains("vanilla"), "got {response:?}");
+
+        // The vanilla pack is required and cannot be disabled.
+        assert!(run_command(&state, "datapack disable vanilla").contains("Could not"));
+        assert!(run_command(&state, "datapack disable alpha").contains("Disabled"));
+        assert!(run_command(&state, "datapack enable alpha").contains("Enabled"));
+        // Enabling an unknown pack fails.
+        assert!(run_command(&state, "datapack enable missing").contains("Could not"));
+
+        // Reload picks up a pack added to disk.
+        std::fs::create_dir_all(dir.join("datapacks/beta")).unwrap();
+        std::fs::write(
+            dir.join("datapacks/beta/pack.mcmeta"),
+            r#"{"pack":{"description":"beta","pack_format":1}}"#,
+        )
+        .unwrap();
+        let response = run_command(&state, "datapack reload");
+        assert!(response.contains("Reloaded"), "got {response:?}");
+        let response = run_command(&state, "datapack list");
+        assert!(response.contains("beta"), "got {response:?}");
+
+        // Bad usage is rejected.
+        assert!(run_command(&state, "datapack").contains("Usage"));
+        assert!(run_command(&state, "datapack bogus").contains("Usage"));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn at_e_sees_mobs_without_confusing_their_ids_for_player_keys() {
         let (state, dir) = state_with_ops();
         {
@@ -11770,6 +11825,77 @@ fn run_command_unchecked(state: &Arc<ServerState>, cmd: &str) -> String {
                 format!("Summoned {kind} at {x}, {y}, {z}")
             } else {
                 format!("Could not summon {kind} at {x}, {y}, {z}")
+            }
+        }
+        // `PackRepository` lifecycle: `/datapack list|reload|enable|disable`.
+        // Vanilla's `DataPackCommand` is GAMEMASTERS (`ROOT_COMMANDS` level
+        // 2), which `dispatch_command` already gates before this arm runs.
+        "datapack" => {
+            let action = parts.get(1).copied().unwrap_or("");
+            match action {
+                "list" => {
+                    let repository =
+                        state.pack_repository.read().unwrap_or_else(|e| e.into_inner());
+                    let available = repository.available_ids();
+                    let selected = repository.selected_ids();
+                    if available.is_empty() {
+                        "No packs available".into()
+                    } else {
+                        format!(
+                            "Available packs ({}): {}\nSelected packs ({}): {}",
+                            available.len(),
+                            available.join(", "),
+                            selected.len(),
+                            selected.join(", ")
+                        )
+                    }
+                }
+                "reload" => {
+                    let mut repository =
+                        state.pack_repository.write().unwrap_or_else(|e| e.into_inner());
+                    match repository.reload() {
+                        Ok(()) => {
+                            let selected = repository.selected_ids();
+                            format!(
+                                "Reloaded packs; {} selected: {}",
+                                selected.len(),
+                                selected.join(", ")
+                            )
+                        }
+                        Err(error) => format!("Pack reload failed: {error}"),
+                    }
+                }
+                "enable" => {
+                    let Some(id) = parts.get(2).copied() else {
+                        return "Usage: datapack enable <pack>".into();
+                    };
+                    if parts.len() > 3 {
+                        return "Usage: datapack enable <pack>".into();
+                    }
+                    let mut repository =
+                        state.pack_repository.write().unwrap_or_else(|e| e.into_inner());
+                    if repository.enable(id) {
+                        format!("Enabled pack {id}")
+                    } else {
+                        format!("Could not enable pack {id}")
+                    }
+                }
+                "disable" => {
+                    let Some(id) = parts.get(2).copied() else {
+                        return "Usage: datapack disable <pack>".into();
+                    };
+                    if parts.len() > 3 {
+                        return "Usage: datapack disable <pack>".into();
+                    }
+                    let mut repository =
+                        state.pack_repository.write().unwrap_or_else(|e| e.into_inner());
+                    if repository.disable(id) {
+                        format!("Disabled pack {id}")
+                    } else {
+                        format!("Could not disable pack {id}")
+                    }
+                }
+                _ => "Usage: datapack <list|reload|enable|disable>".into(),
             }
         }
         "op" | "deop" => {
@@ -15226,6 +15352,7 @@ mod r07_chunk_generation_tests {
             stop_requested: std::sync::atomic::AtomicBool::new(false),
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: 0, world: Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
+            pack_repository: std::sync::RwLock::new(crate::packs::PackRepository::vanilla_only(&std::path::PathBuf::from("datapacks"))),
             _world_lock: None,
         })
     }
@@ -16983,6 +17110,7 @@ mod shutdown_socket_tests {
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: 0,
             world: std::sync::Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
+            pack_repository: std::sync::RwLock::new(crate::packs::PackRepository::vanilla_only(&std::path::PathBuf::from("datapacks"))),
             registry_snapshot: Ok(snapshot),
             _world_lock: None,
         })

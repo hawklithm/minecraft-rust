@@ -10,6 +10,7 @@
 //! the configuration stage (SelectKnownPacks, config id 0x0F).
 
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -70,6 +71,18 @@ impl PackMetadata {
         match self.pack_format {
             Some(f) => f == format,
             None => true,
+        }
+    }
+
+    /// The built-in vanilla pack metadata (`ServerPacksSource` uses a
+    /// `PackMetadataSection` with the vanilla description and the current
+    /// server-data pack-format range). No explicit format means "compatible
+    /// with anything", matching `is_compatible`.
+    pub fn vanilla() -> Self {
+        PackMetadata {
+            description: Value::String("Minecraft vanilla data pack".to_string()),
+            pack_format: None,
+            supported_formats: None,
         }
     }
 }
@@ -250,6 +263,204 @@ impl PackSet {
     }
 }
 
+/// `net.minecraft.server.packs.repository.PackRepository` (server-26.3.jar).
+///
+/// Owns the pack **discovery / priority / reload / registry** lifecycle that
+/// the parsing helpers above were missing. Vanilla's model
+/// (`PackRepository.java`, `ServerPacksSource.java`, `FolderRepositorySource.java`):
+///
+/// * the built-in `vanilla` pack is always present and `required`, sitting at
+///   the **bottom** of the selection (`PackSelectionConfig(false,
+///   Position.BOTTOM, false)`), i.e. the **lowest** priority;
+/// * `FolderRepositorySource.loadPacks` scans a directory for zip packs and
+///   folder packs, ignoring entries without a `pack.mcmeta`;
+/// * `PackRepository.reload()` re-discovers the available map and rebuilds the
+///   selection from the previously selected ids — a pack that was never
+///   selected stays available but unselected;
+/// * server data packs live under `<world>/datapacks`
+///   (`LevelResource.DATAPACK_DIR`).
+///
+/// `PackSet::read` consults packs in reverse, so a later pack in `selected`
+/// shadows an earlier one — the `selected` order is the priority order.
+
+/// The built-in vanilla pack id (`PackLocationInfo("vanilla", ...)`).
+pub const VANILLA_PACK_ID: &str = "vanilla";
+
+/// `net.minecraft.world.level.storage.LevelResource.DATAPACK_DIR`.
+pub const DATAPACK_DIR: &str = "datapacks";
+
+/// A pack registry: the available packs plus the ordered selection.
+#[derive(Debug, Clone)]
+pub struct PackRepository {
+    datapack_dir: PathBuf,
+    available: BTreeMap<String, Pack>,
+    selected: Vec<Pack>,
+}
+
+impl PackRepository {
+    /// Discover every pack under `datapack_dir` plus the built-in vanilla
+    /// pack. The vanilla pack is selected first; discovered packs follow in
+    /// name order (the `available` map is a `BTreeMap`).
+    pub fn discover(datapack_dir: &Path) -> Result<PackRepository, String> {
+        let mut available: BTreeMap<String, Pack> = BTreeMap::new();
+        available.insert(VANILLA_PACK_ID.to_string(), vanilla_pack());
+        discover_folder_packs(datapack_dir, &mut available)?;
+        // The vanilla pack is required and sits at the bottom of the selection
+        // (lowest priority); discovered packs follow in name order.
+        let mut selected: Vec<Pack> = Vec::with_capacity(available.len());
+        if let Some(vanilla) = available.get(VANILLA_PACK_ID) {
+            selected.push(vanilla.clone());
+        }
+        for pack in available.values() {
+            if pack.name != VANILLA_PACK_ID {
+                selected.push(pack.clone());
+            }
+        }
+        Ok(PackRepository {
+            datapack_dir: datapack_dir.to_path_buf(),
+            available,
+            selected,
+        })
+    }
+
+    /// A registry with only the vanilla pack selected, used when discovery
+    /// cannot proceed.
+    pub fn vanilla_only(datapack_dir: &Path) -> PackRepository {
+        let vanilla = vanilla_pack();
+        let mut available = BTreeMap::new();
+        available.insert(VANILLA_PACK_ID.to_string(), vanilla.clone());
+        PackRepository {
+            datapack_dir: datapack_dir.to_path_buf(),
+            available,
+            selected: vec![vanilla],
+        }
+    }
+
+    /// `PackRepository.reload`: re-discover from the recorded datapack
+    /// directory and rebuild the selection, preserving the previously selected
+    /// ids (and their order) that still exist.
+    pub fn reload(&mut self) -> Result<(), String> {
+        let previous = self.selected_ids();
+        let rebuilt = PackRepository::discover(&self.datapack_dir)?;
+        let mut selected: Vec<Pack> = Vec::new();
+        // The vanilla pack is required and always re-inserted at the bottom.
+        if let Some(vanilla) = rebuilt.get(VANILLA_PACK_ID) {
+            selected.push(vanilla.clone());
+        }
+        for id in &previous {
+            if id == VANILLA_PACK_ID {
+                continue;
+            }
+            if let Some(pack) = rebuilt.get(id) {
+                if !selected.iter().any(|p| p.name == *id) {
+                    selected.push(pack.clone());
+                }
+            }
+        }
+        self.available = rebuilt.available;
+        self.selected = selected;
+        Ok(())
+    }
+
+    /// The selected packs in priority order (vanilla first).
+    pub fn selected(&self) -> &[Pack] {
+        &self.selected
+    }
+
+    /// Every available pack id, sorted.
+    pub fn available_ids(&self) -> Vec<String> {
+        self.available.keys().cloned().collect()
+    }
+
+    /// The selected pack ids in priority order.
+    pub fn selected_ids(&self) -> Vec<String> {
+        self.selected.iter().map(|p| p.name.clone()).collect()
+    }
+
+    /// Look up an available pack by id.
+    pub fn get(&self, id: &str) -> Option<&Pack> {
+        self.available.get(id)
+    }
+
+    /// Whether a pack id is available.
+    pub fn is_available(&self, id: &str) -> bool {
+        self.available.contains_key(id)
+    }
+
+    /// `PackRepository.addPack`: select an available pack that is not already
+    /// selected, appending it at the end (highest priority).
+    pub fn enable(&mut self, id: &str) -> bool {
+        let Some(pack) = self.available.get(id).cloned() else { return false };
+        if self.selected.iter().any(|p| p.name == id) {
+            return false;
+        }
+        self.selected.push(pack);
+        true
+    }
+
+    /// `PackRepository.removePack`: drop a selected pack. The vanilla pack is
+    /// required and cannot be disabled.
+    pub fn disable(&mut self, id: &str) -> bool {
+        if id == VANILLA_PACK_ID {
+            return false;
+        }
+        let Some(index) = self.selected.iter().position(|p| p.name == id) else {
+            return false;
+        };
+        self.selected.remove(index);
+        true
+    }
+
+    /// The selection as a `PackSet` for resource reads. Later packs win, so
+    /// the order here is the priority order.
+    pub fn pack_set(&self) -> PackSet {
+        let mut set = PackSet::new();
+        for pack in &self.selected {
+            set.add(pack.clone());
+        }
+        set
+    }
+}
+
+/// The built-in vanilla pack (`ServerPacksSource.VANILLA_PACK_INFO`).
+fn vanilla_pack() -> Pack {
+    Pack {
+        source: PackSource::Vanilla,
+        name: VANILLA_PACK_ID.to_string(),
+        metadata: Some(PackMetadata::vanilla()),
+        is_data: true,
+    }
+}
+
+/// `FolderRepositorySource.loadPacks` — scan one directory for zip packs and
+/// folder packs, ignoring entries without a `pack.mcmeta`.
+fn discover_folder_packs(
+    dir: &Path,
+    available: &mut BTreeMap<String, Pack>,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A missing datapack directory is an empty selection, not an error.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("list {}: {error}", dir.display())),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let pack = if name.ends_with(".zip") {
+            Pack::new_zip(&path).ok()
+        } else if path.is_dir() {
+            Pack::new_folder(&path).ok()
+        } else {
+            None
+        };
+        if let Some(pack) = pack {
+            available.insert(pack.name.clone(), pack);
+        }
+    }
+    Ok(())
+}
+
 /// Parse a datapack function file (line-based, `#` comments) — used later by the
 /// command system (L4-407). Kept here because it is a pure text utility.
 pub fn parse_function_lines(src: &str) -> Vec<String> {
@@ -331,5 +542,149 @@ mod tests {
     fn function_line_parsing() {
         let lines = parse_function_lines("# comment\nsay a\n  say b  \n\n#end");
         assert_eq!(lines, vec!["say a".to_string(), "say b".to_string()]);
+    }
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "re_minecraft_packrepo_{}_{}_{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ))
+    }
+
+    fn write_zip_pack(path: &std::path::Path, name: &str, resource: &str, content: &[u8]) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = || {
+            zip::write::FileOptions::<zip::write::ExtendedFileOptions>::default()
+                .compression_method(zip::CompressionMethod::Stored)
+        };
+        zip.start_file("pack.mcmeta", options()).unwrap();
+        zip.write_all(
+            format!(r#"{{"pack":{{"description":"{name}","pack_format":1}}}}"#).as_bytes(),
+        )
+        .unwrap();
+        zip.start_file(resource, options()).unwrap();
+        zip.write_all(content).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn discover_finds_vanilla_and_datapacks_in_priority_order() {
+        let dir = temp_dir("discover");
+        let datapacks = dir.join("datapacks");
+        std::fs::create_dir_all(datapacks.join("alpha")).unwrap();
+        std::fs::write(
+            datapacks.join("alpha/pack.mcmeta"),
+            r#"{"pack":{"description":"alpha","pack_format":1}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(datapacks.join("alpha/data/minecraft/loot_table")).unwrap();
+        std::fs::write(
+            datapacks.join("alpha/data/minecraft/loot_table/test.json"),
+            b"alpha",
+        )
+        .unwrap();
+        write_zip_pack(
+            &datapacks.join("beta.zip"),
+            "beta",
+            "data/minecraft/loot_table/test.json",
+            b"beta",
+        );
+        // A non-pack entry is ignored, like `FolderRepositorySource`.
+        std::fs::write(datapacks.join("notes.txt"), b"hello").unwrap();
+
+        let repository = PackRepository::discover(&datapacks).unwrap();
+        assert_eq!(
+            repository.available_ids(),
+            vec!["alpha".to_string(), "beta".to_string(), "vanilla".to_string()]
+        );
+        // Vanilla is selected first: the lowest priority.
+        assert_eq!(
+            repository.selected_ids(),
+            vec![
+                "vanilla".to_string(),
+                "alpha".to_string(),
+                "beta".to_string()
+            ]
+        );
+        let vanilla = repository.get("vanilla").unwrap();
+        assert!(matches!(vanilla.source, PackSource::Vanilla));
+        assert!(vanilla.is_data);
+
+        // A later pack in the selection shadows an earlier one.
+        let set = repository.pack_set();
+        assert_eq!(
+            set.read("data/minecraft/loot_table/test.json").unwrap(),
+            b"beta"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_preserves_selection_and_exposes_new_packs() {
+        let dir = temp_dir("reload");
+        let datapacks = dir.join("datapacks");
+        std::fs::create_dir_all(datapacks.join("alpha")).unwrap();
+        std::fs::write(
+            datapacks.join("alpha/pack.mcmeta"),
+            r#"{"pack":{"description":"alpha","pack_format":1}}"#,
+        )
+        .unwrap();
+
+        let mut repository = PackRepository::discover(&datapacks).unwrap();
+        assert_eq!(
+            repository.selected_ids(),
+            vec!["vanilla".to_string(), "alpha".to_string()]
+        );
+        assert!(repository.disable("alpha"));
+        assert_eq!(repository.selected_ids(), vec!["vanilla".to_string()]);
+
+        // A new pack appears on disk.
+        std::fs::create_dir_all(datapacks.join("beta")).unwrap();
+        std::fs::write(
+            datapacks.join("beta/pack.mcmeta"),
+            r#"{"pack":{"description":"beta","pack_format":1}}"#,
+        )
+        .unwrap();
+        repository.reload().unwrap();
+
+        // The disabled pack stays disabled; the new pack is available but
+        // not selected (vanilla's `rebuildSelected` only re-adds requested ids).
+        assert_eq!(
+            repository.available_ids(),
+            vec![
+                "alpha".to_string(),
+                "beta".to_string(),
+                "vanilla".to_string()
+            ]
+        );
+        assert_eq!(repository.selected_ids(), vec!["vanilla".to_string()]);
+
+        assert!(repository.enable("beta"));
+        assert_eq!(
+            repository.selected_ids(),
+            vec!["vanilla".to_string(), "beta".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enable_disable_follow_the_native_rules() {
+        let mut repository = PackRepository::vanilla_only(std::path::Path::new("datapacks"));
+        assert_eq!(repository.selected_ids(), vec!["vanilla".to_string()]);
+        // The vanilla pack is required and cannot be disabled.
+        assert!(!repository.disable("vanilla"));
+        // Enabling an unknown pack fails.
+        assert!(!repository.enable("missing"));
+        // Disabling an unselected pack fails.
+        assert!(!repository.disable("missing"));
     }
 }

@@ -80,6 +80,10 @@ pub struct ServerState {
     /// dereference to its one legacy Overworld; Native Nether chunk storage is
     /// accessed only through explicit dimension-keyed methods.
     pub world: Mutex<crate::world_set::WorldSet>,
+    /// Live data-pack registry: discovery / priority / reload lifecycle
+    /// (`net.minecraft.server.packs.repository.PackRepository`). Shared by the
+    /// console loop, the network listeners and the `/datapack` command.
+    pub(crate) pack_repository: std::sync::RwLock<crate::packs::PackRepository>,
     pub registry_snapshot: Result<Arc<crate::registry_snapshot::RegistrySnapshot>,String>,
     /// Keeps the canonical world directory's OS lock alive for every task that
     /// retains this shared server state.
@@ -273,6 +277,22 @@ impl ServerState {
                 .seed_fresh_level_difficulty_checked(&difficulty_name)?;
             world.persist_default_game_mode_checked(default_game_mode)?;
         }
+        // Data-pack discovery (`PackRepository`). Vanilla's
+        // `createPackRepository(levelSourceAccess)` resolves
+        // `LevelResource.DATAPACK_DIR` under the world root. A discovery
+        // failure must not abort startup: vanilla logs it and continues with
+        // the vanilla pack only.
+        let datapack_dir = world_dir.join(crate::packs::DATAPACK_DIR);
+        let pack_repository = match crate::packs::PackRepository::discover(&datapack_dir) {
+            Ok(repository) => repository,
+            Err(error) => {
+                eprintln!(
+                    "Failed to discover data packs under {}: {error}; using the vanilla pack only",
+                    datapack_dir.display()
+                );
+                crate::packs::PackRepository::vanilla_only(&datapack_dir)
+            }
+        };
         Ok(Arc::new(Self {
             registry_snapshot,
             properties,
@@ -291,6 +311,7 @@ impl ServerState {
             chat_message_index: std::sync::atomic::AtomicU32::new(0),
             status_heartbeat_interval: heartbeat,
             world: Mutex::new(crate::world_set::WorldSet::from_legacy_overworld(world)),
+            pack_repository: std::sync::RwLock::new(pack_repository),
             _world_lock: world_lock.map(Arc::new),
         }))
     }
