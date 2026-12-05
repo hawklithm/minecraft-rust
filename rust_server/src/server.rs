@@ -596,13 +596,8 @@ impl ServerState {
                 access.operator_bypasses_limit(&lease.uuid),
             )
             .map_err(PlayerActivationError::Admission)?;
-        let dimension = lease.prepared_dimension()
+        lease.prepared_dimension()
             .ok_or(PlayerActivationError::Admission(crate::session::AdmissionFailure::DimensionNotPrepared))?;
-        if dimension != crate::storage::DimensionKey::Overworld {
-            return Err(PlayerActivationError::Admission(
-                crate::session::AdmissionFailure::UnsupportedPlayerDimension,
-            ));
-        }
         let mut world = self.world.lock().unwrap_or_else(|error| error.into_inner());
         let committed = commit_world(&mut world).map_err(PlayerActivationError::World)?;
         admission
@@ -669,13 +664,6 @@ impl ServerState {
             ));
         }
         for session in &sessions {
-            if session.dimension != crate::storage::DimensionKey::Overworld {
-                return Err(format!(
-                    "cannot recover player {} in unsupported dimension {}",
-                    crate::server::uuid_hex(&session.uuid),
-                    session.dimension.as_resource_location(),
-                ));
-            }
             let profiles = online.iter().filter(|profile| profile.uuid == session.uuid).count();
             if profiles != 1 {
                 return Err(format!(
@@ -705,6 +693,9 @@ impl ServerState {
                 ));
             }
             for session in &sessions {
+                if overworld.player_dimension(session.runtime_key) != session.dimension {
+                    return Err(format!("World dimension does not match draining session {}", session.runtime_key));
+                }
                 if overworld.player_uuids.get(&session.runtime_key) != Some(&session.uuid) {
                     return Err(format!(
                         "World UUID does not match draining owner for runtime key {}",
@@ -1220,7 +1211,58 @@ mod tests {
     }
 
     #[test]
-    fn final_player_activation_rejects_unprepared_or_non_overworld_dimension_before_commit() {
+    fn non_overworld_player_session_restores_saves_and_cold_reopens() {
+        use crate::storage::DimensionKey::{TheEnd, TheNether};
+        for (index, dimension) in [TheNether, TheEnd].into_iter().enumerate() {
+            let root = worldset_test_dir("session_restore_dimension");
+            let state = player_session_test_state(&root);
+            let uuid = [0xC0 + index as u8; 16]; let key = 100 + index as u64;
+            let profile = GameProfile { uuid, name: format!("DimensionRestore{index}") };
+            let pos = (8.5, 90.0, 8.5);
+            {
+                let mut worlds = state.world.lock().unwrap();
+                let mut stored = crate::storage::StoredPlayer::default();
+                stored.dimension = dimension; stored.pos = Some(pos); stored.rotation = Some((42.0, 10.0));
+                worlds.storage.as_mut().unwrap().save_player_uuid(&uuid, &stored).unwrap();
+            }
+            let mut lease = state.new_player_session(uuid, key);
+            let prepared = state.world.lock().unwrap().prepare_player_session_state(uuid, &profile.name).unwrap();
+            assert_eq!(prepared.dimension, dimension);
+            lease.bind_prepared_dimension(dimension).unwrap();
+            let name = profile.name.clone(); let token = lease.token;
+            state.activate_player_session(&lease, &profile, "127.0.0.1:25565".parse().unwrap(),
+                move |world| world.commit_player_session_state(key, token, &name, uuid, prepared)).unwrap();
+            assert_eq!(state.player_session_dimension(&lease), Some(dimension));
+            {
+                let mut worlds = state.world.lock().unwrap();
+                assert_eq!(worlds.player_dimension(key), dimension);
+                assert_eq!(worlds.take_restored_pose(key), Some((pos,(42.0,10.0))));
+            }
+            if dimension == TheEnd {
+                state.begin_draining();
+                state.recover_draining_player_sessions_after_join().unwrap();
+                assert_eq!(state.player_count(), 0);
+            } else {
+                let cleanup = state.finish_player_session(&lease, |world, active| {
+                    assert!(active); world.leave_player_session(key, token, true)
+                }).unwrap().unwrap();
+                assert!(cleanup.save_error.is_none());
+            }
+            drop(state);
+            let mut cold = crate::storage::WorldStorage::open(&root);
+            let restored = cold.load_player_uuid_checked(&uuid).unwrap().unwrap();
+            assert_eq!(restored.dimension, dimension); assert_eq!(restored.pos, Some(pos));
+            drop(cold);
+            let resolved = std::fs::canonicalize(&root).unwrap();
+            assert!(resolved.starts_with(std::fs::canonicalize(std::env::temp_dir()).unwrap()));
+            let name = resolved.file_name().unwrap().to_string_lossy();
+            let _ = std::fs::remove_file(resolved.parent().unwrap().join(format!(".{name}.rust-local-server.lock")));
+            std::fs::remove_dir_all(resolved).unwrap();
+        }
+    }
+
+    #[test]
+    fn final_player_activation_rejects_unprepared_dimension_before_commit() {
         let root = worldset_test_dir("session_dimension_final_gate");
         let state = player_session_test_state(&root);
         let uuid = [0xA8; 16];
@@ -1235,12 +1277,6 @@ mod tests {
         }), Err(PlayerActivationError::Admission(crate::session::AdmissionFailure::DimensionNotPrepared)));
         assert!(!invoked);
 
-        unprepared.bind_prepared_dimension(crate::storage::DimensionKey::TheNether).unwrap();
-        assert_eq!(state.activate_player_session(&unprepared, &profile, peer, |_| {
-            invoked = true;
-            Ok(())
-        }), Err(PlayerActivationError::Admission(crate::session::AdmissionFailure::UnsupportedPlayerDimension)));
-        assert!(!invoked, "unsupported dimensions must fail before World commit");
         assert_eq!(state.player_count(), 0);
         assert_eq!(state.player_session_dimension(&unprepared), None);
         drop(state);

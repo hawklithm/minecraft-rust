@@ -726,7 +726,7 @@ pub fn level_data_from_nbt(root: &Compound) -> LevelData {
 /// added in E73 (health / food / experience / game mode / abilities).
 #[derive(Debug, Clone, Default)]
 pub struct StoredPlayer {
-    /// Root `ServerPlayer.Dimension`; login currently admits only Overworld.
+    /// Root `ServerPlayer.Dimension`; restored sessions retain this level.
     pub dimension: DimensionKey,
     pub inventory: crate::inventory::PlayerInventory,
     pub vitals: Vitals,

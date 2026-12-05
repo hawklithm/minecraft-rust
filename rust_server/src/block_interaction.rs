@@ -995,6 +995,10 @@ pub(crate) struct PreparedPlayerState {
     recipe_unlock_advancement_progress: std::collections::BTreeMap<String, i64>,
 }
 
+impl PreparedPlayerState {
+    pub(crate) fn position(&self) -> Option<(f64, f64, f64)> { self.stored.pos }
+}
+
 /// One `EnchantmentMenu` row: the cost it displays and the enchantment clue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EnchantingOffer {
@@ -2620,10 +2624,12 @@ end_crystals: std::collections::BTreeMap::new(),
         if self.pending_uuid_player_saves.contains_key(&uuid) {
             return Err("UUID detached player save must drain before session commit".into());
         }
-        if prepared.dimension != crate::storage::DimensionKey::Overworld
-            || prepared.stored.dimension != prepared.dimension
-        {
-            return Err("player dimension is not supported by the active Overworld session".to_string());
+        if prepared.stored.dimension != prepared.dimension {
+            return Err("prepared player dimension differs from stored player dimension".to_string());
+        }
+        if prepared.dimension != crate::storage::DimensionKey::Overworld && prepared.stored.pos.is_none_or(|pos|
+            !pos.0.is_finite() || !pos.1.is_finite() || !pos.2.is_finite()) {
+            return Err("non-Overworld player requires a valid stored position".to_string());
         }
         if self.player_session_tokens.contains_key(&key)
             || self.inventories.contains_key(&key)
@@ -31866,7 +31872,7 @@ mod player_session_admission_tests {
     }
 
     #[test]
-    fn nether_player_dimension_is_rejected_before_session_maps_are_published() {
+    fn nether_player_without_position_is_rejected_before_session_maps_are_published() {
         let dir = std::env::temp_dir().join(format!(
             "re_minecraft_player_dimension_gate_{}_{}",
             std::process::id(),
@@ -31881,7 +31887,7 @@ mod player_session_admission_tests {
         let prepared = world.prepare_player_session_state(uuid, "NetherPlayer").unwrap();
         assert_eq!(prepared.dimension, crate::storage::DimensionKey::TheNether);
         let err = world.commit_player_session_state(301, 99, "NetherPlayer", uuid, prepared).unwrap_err();
-        assert!(err.contains("not supported"));
+        assert!(err.contains("valid stored position"));
         assert!(!world.inventories.contains_key(&301));
         assert!(!world.vitals.contains_key(&301));
         assert!(!world.player_uuids.contains_key(&301));

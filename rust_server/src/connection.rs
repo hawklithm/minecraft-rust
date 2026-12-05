@@ -626,12 +626,14 @@ mod player_dimension_configuration_preflight_tests {
     use super::*;
 
     #[test]
-    fn configuration_admits_only_supported_overworld_player_dimension() {
-        assert!(player_dimension_configuration_preflight(crate::storage::DimensionKey::Overworld).is_ok());
-        let error = player_dimension_configuration_preflight(crate::storage::DimensionKey::TheNether).unwrap_err();
-        assert!(error.contains("minecraft:the_nether"));
-        let end_error = player_dimension_configuration_preflight(crate::storage::DimensionKey::TheEnd).unwrap_err();
-        assert!(end_error.contains("minecraft:the_end"));
+    fn configuration_requires_a_valid_position_for_non_overworld_players() {
+        use crate::storage::DimensionKey::{Overworld, TheNether, TheEnd};
+        assert!(player_dimension_configuration_preflight(Overworld, None).is_ok());
+        for dimension in [TheNether, TheEnd] {
+            assert!(player_dimension_configuration_preflight(dimension, Some((8.5, 80.0, 8.5))).is_ok());
+            assert!(player_dimension_configuration_preflight(dimension, None).is_err());
+            assert!(player_dimension_configuration_preflight(dimension, Some((f64::NAN, 80.0, 8.5))).is_err());
+        }
     }
 
     #[test]
@@ -659,7 +661,7 @@ mod player_dimension_configuration_preflight_tests {
         let mut world = crate::block_interaction::BlockWorld::with_storage(42, &dir);
         let prepared = world.prepare_player_session_state(uuid, "NetherPlayer").unwrap();
         assert_eq!(prepared.dimension, crate::storage::DimensionKey::TheNether);
-        assert!(player_dimension_configuration_preflight(prepared.dimension).is_err());
+        assert!(player_dimension_configuration_preflight(prepared.dimension, prepared.position()).is_err());
         assert!(!world.player_uuids.values().any(|saved_uuid| saved_uuid == &uuid));
         assert_eq!(std::fs::read(&path).unwrap(), dat_before);
         assert_eq!(std::fs::read(&backup).unwrap(), backup_before);
@@ -2619,7 +2621,7 @@ async fn configuration_stage(
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
         }
     };
-    if let Err(error) = player_dimension_configuration_preflight(prepared.dimension) {
+    if let Err(error) = player_dimension_configuration_preflight(prepared.dimension, prepared.position()) {
         let payload = crate::game_packets_extra::encode_disconnect(&error);
         conn.write_packet_plain(CONFIG_CB_DISCONNECT, &payload).await?;
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
@@ -5798,12 +5800,14 @@ async fn configuration_stage(
     Ok(())
 }
 
-fn player_dimension_configuration_preflight(dimension: crate::storage::DimensionKey) -> Result<(), String> {
-    if dimension == crate::storage::DimensionKey::Overworld {
-        Ok(())
-    } else {
-        Err(format!("Player dimension {} is not supported by this server session yet.", dimension.as_resource_location()))
+fn player_dimension_configuration_preflight(
+    dimension: crate::storage::DimensionKey, pos: Option<(f64, f64, f64)>,
+) -> Result<(), String> {
+    if dimension != crate::storage::DimensionKey::Overworld && pos.is_none_or(|p|
+        !p.0.is_finite() || !p.1.is_finite() || !p.2.is_finite()) {
+        return Err(format!("Player dimension {} requires a valid stored position.", dimension.as_resource_location()));
     }
+    Ok(())
 }
 
 /// L6 minimal playable chain: generate one chunk with a fixed seed/position,
@@ -18404,6 +18408,70 @@ mod shutdown_socket_tests {
         assert!(state.world.lock().unwrap().player_entity_ids.is_empty(),
             "shutdown cleanup must remove the admitted player");
         let _ = std::fs::remove_dir_all(storage_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reconnect_in_saved_end_streams_end_login_and_chunks() {
+        use crate::storage::DimensionKey;
+        let root = std::env::temp_dir().join(format!("minecraft_end_reconnect_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = offline_pipeline_state(&root);
+        let snapshot = Arc::new(crate::registry_snapshot::RegistrySnapshot::embedded_26_3().unwrap());
+        Arc::get_mut(&mut state).unwrap().registry_snapshot = Ok(snapshot.clone());
+        let name = "EndReconnect";
+        let uuid = crate::crypt::offline_player_uuid(name);
+        {
+            let mut worlds = state.world.lock().unwrap();
+            worlds.component_context = snapshot.context.clone();
+            let mut player = crate::storage::StoredPlayer::default();
+            player.dimension = DimensionKey::TheEnd; player.pos = Some((8.5,100.0,8.5));
+            player.rotation = Some((30.0,10.0));
+            worlds.storage.as_mut().unwrap().save_player_uuid(&uuid,&player).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let state_for_server = state.clone();
+        let server = tokio::spawn(async move {
+            let (stream,_) = listener.accept().await.unwrap();
+            let conn = GameConnection::new_with_shutdown(stream,0,shutdown_rx.clone());
+            handle_connection_with_shutdown(conn,state_for_server,shutdown_rx).await
+        });
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let mut handshake=Vec::new(); p::write_varint(&mut handshake,PROTOCOL_VERSION as u32);
+        p::write_string(&mut handshake,"localhost"); handshake.extend_from_slice(&25565u16.to_be_bytes()); p::write_varint(&mut handshake,2);
+        peer.write_all(&client_frame(false,-1,0,&handshake)).await.unwrap();
+        let mut hello=Vec::new(); p::write_string(&mut hello,name); hello.extend_from_slice(&uuid);
+        peer.write_all(&client_frame(false,-1,0,&hello)).await.unwrap();
+        let (id,payload)=read_client_frame(&mut peer,false,-1).await; assert_eq!(id,3);
+        let mut off=0; let threshold=p::read_varint(&payload,&mut off) as i32;
+        assert_eq!(read_client_frame(&mut peer,true,threshold).await.0,2);
+        peer.write_all(&client_frame(true,threshold,3,&[])).await.unwrap();
+        loop { let (id,_)=tokio::time::timeout(std::time::Duration::from_secs(60),read_client_frame(&mut peer,true,threshold)).await.unwrap(); if id==3 { break; } }
+        peer.write_all(&client_frame(true,threshold,3,&[])).await.unwrap();
+        let mut saw_login=false; let mut chunks=std::collections::BTreeSet::new();
+        loop {
+            let (id,payload)=tokio::time::timeout(std::time::Duration::from_secs(120),read_client_frame(&mut peer,true,threshold)).await.unwrap();
+            if id==CB_LOGIN {
+                let mut off=5; assert_eq!(p::read_varint(&payload,&mut off),3);
+                for _ in 0..3 { p::read_string(&payload,&mut off); }
+                for _ in 0..3 { p::read_varint(&payload,&mut off); }
+                off+=3; assert_eq!(p::read_varint(&payload,&mut off),2);
+                assert_eq!(p::read_string(&payload,&mut off),"minecraft:the_end"); saw_login=true;
+            } else if id==crate::game_packets_data::CB_LEVEL_CHUNK_WITH_LIGHT {
+                chunks.insert((i32::from_be_bytes(payload[0..4].try_into().unwrap()),i32::from_be_bytes(payload[4..8].try_into().unwrap())));
+            } else if id==crate::game_packets_data::CB_CHUNK_BATCH_FINISHED && chunks.len()==25 { break; }
+        }
+        assert!(saw_login); assert_eq!(chunks,crate::chunk_streaming::view_for((0,0),crate::chunk_streaming::VIEW_RADIUS));
+        let worlds = state.world.lock().unwrap();
+        let key = *worlds.player_entity_ids.keys().next().unwrap();
+        assert_eq!(worlds.player_dimension(key),DimensionKey::TheEnd);
+        assert_eq!(worlds.players[&key],(8.5,100.0,8.5));
+        assert!(worlds.chunks.is_empty(),"reconnect must not generate an Overworld chunk");
+        drop(worlds); shutdown_tx.send_replace(true); drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(15),server).await.unwrap().unwrap().unwrap();
+        drop(state); let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
