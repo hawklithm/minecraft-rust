@@ -1278,7 +1278,7 @@ mod tests {
         assert_eq!(worlds.map_registry.get(ids[2]), Some(&missing));
         assert!(worlds.take_broadcast(1).iter().any(|(id, _)| *id == crate::game_packets_data::CB_MAP_ITEM_DATA));
         assert!(worlds.take_broadcast(2).iter().any(|(id, _)| *id == crate::game_packets_data::CB_MAP_ITEM_DATA));
-        assert!(worlds.take_broadcast(3).iter().all(|(id, _)| *id != crate::game_packets_data::CB_MAP_ITEM_DATA));
+        assert!(worlds.take_broadcast(3).iter().any(|(id, _)| *id == crate::game_packets_data::CB_MAP_ITEM_DATA), "an unavailable chunk still receives the saved initial map");
         worlds.save_world().unwrap();
         drop(worlds);
         let cold = WorldSet::from_legacy_overworld(BlockWorld::with_storage(42, &root));

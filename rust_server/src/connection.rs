@@ -20151,6 +20151,98 @@ mod shutdown_socket_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn end_locked_map_first_sync_over_loopback() {
+        use crate::storage::DimensionKey;
+        let root = std::env::temp_dir().join(format!("minecraft_end_locked_map_socket_{}_{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = offline_pipeline_state(&root);
+        let snapshot = Arc::new(crate::registry_snapshot::RegistrySnapshot::embedded_26_3().unwrap());
+        Arc::get_mut(&mut state).unwrap().registry_snapshot = Ok(snapshot.clone());
+        let name = "EndMapSocket";
+        let uuid = crate::crypt::offline_player_uuid(name);
+        let pos = (8, 100, 8);
+        let anchor = crate::worldgen::block_id("cartography_table").unwrap();
+        {
+            let mut worlds = state.world.lock().unwrap();
+            worlds.component_context = snapshot.context.clone();
+            let mut player = crate::storage::StoredPlayer::default();
+            player.dimension = DimensionKey::TheEnd;
+            player.pos = Some((8.5, 100.0, 6.5));
+            let id = worlds.map_registry.create("minecraft:the_end", 0, 0, 0, true, false);
+            let map = worlds.map_registry.get_mut(id).unwrap(); map.lock(); map.colors[0] = 42;
+            let mut patch = component_core::Patch::default();
+            patch.set(component_core::component_ids::MAP_ID, component_core::Value::Int(id as i32));
+            let filled = crate::items::item_registry().id_of("filled_map").unwrap() as u32;
+            player.inventory.set_slot(10, crate::inventory::Stack::with_patch(filled, 1, patch));
+            worlds.storage.as_mut().unwrap().save_player_uuid(&uuid, &player).unwrap();
+            let job = worlds.request_dimension_chunk(DimensionKey::TheEnd, 0, 0).unwrap().unwrap();
+            worlds.publish_dimension_chunk(DimensionKey::TheEnd, 0, 0, job.generate()).unwrap();
+            worlds.set_end_block(pos, anchor).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server_state = state.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let conn = GameConnection::new_with_shutdown(stream, 0, shutdown_rx.clone());
+            handle_connection_with_shutdown(conn, server_state, shutdown_rx).await
+        });
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        let mut handshake = Vec::new(); p::write_varint(&mut handshake, PROTOCOL_VERSION as u32);
+        p::write_string(&mut handshake, "localhost"); handshake.extend_from_slice(&25565u16.to_be_bytes()); p::write_varint(&mut handshake, 2);
+        peer.write_all(&client_frame(false, -1, 0, &handshake)).await.unwrap();
+        let mut hello = Vec::new(); p::write_string(&mut hello, name); hello.extend_from_slice(&uuid);
+        peer.write_all(&client_frame(false, -1, 0, &hello)).await.unwrap();
+        let (id, payload) = read_client_frame(&mut peer, false, -1).await; assert_eq!(id, 3);
+        let mut off = 0; let threshold = p::read_varint(&payload, &mut off) as i32;
+        assert_eq!(read_client_frame(&mut peer, true, threshold).await.0, 2);
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+        loop { if tokio::time::timeout(std::time::Duration::from_secs(90), read_client_frame(&mut peer, true, threshold)).await.unwrap().0 == 3 { break; } }
+        peer.write_all(&client_frame(true, threshold, 3, &[])).await.unwrap();
+        let mut early_map = None;
+        loop {
+            let (id, payload) = tokio::time::timeout(std::time::Duration::from_secs(120), read_client_frame(&mut peer, true, threshold)).await.unwrap();
+            if id == crate::game_packets_data::CB_MAP_ITEM_DATA { early_map = Some(payload.clone()); }
+            if id == CB_KEEP_ALIVE { peer.write_all(&client_frame(true, threshold, SB_KEEP_ALIVE, &payload)).await.unwrap(); }
+            if id == CB_PLAYER_POSITION {
+                let mut at = 0; let teleport = p::read_varint(&payload, &mut at);
+                let mut ack = Vec::new(); p::write_varint(&mut ack, teleport);
+                peer.write_all(&client_frame(true, threshold, SB_ACCEPT_TELEPORTATION, &ack)).await.unwrap();
+                break;
+            }
+        }
+        peer.write_all(&client_frame(true, threshold, SB_PLAYER_LOADED, &[])).await.unwrap();
+        {
+            let worlds = state.world.lock().unwrap();
+            let key = *worlds.player_entity_ids.keys().next().expect("player entity");
+            assert!(worlds.map_registry.get(0).is_some(), "map data remains in world");
+            assert_eq!(crate::block_interaction::map_id_of(&worlds.inventories[&key].slot(10)), Some(0), "saved map loaded into inventory");
+        }
+        let ticker = tokio::spawn(run_world_ticker(state.clone(), shutdown_tx.subscribe()));
+        let payload = if let Some(payload) = early_map { payload } else {
+            tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                loop {
+                    let (id, payload) = read_client_frame(&mut peer, true, threshold).await;
+                    if id == CB_KEEP_ALIVE { peer.write_all(&client_frame(true, threshold, SB_KEEP_ALIVE, &payload)).await.unwrap(); }
+                    if id == crate::game_packets_data::CB_MAP_ITEM_DATA { break payload; }
+                }
+            }).await.expect("locked map initial packet")
+        };
+        let mut at = 0;
+        assert_eq!(p::read_varint(&payload, &mut at), 0);
+        assert_eq!(&payload[at..at + 7], &[0, 1, 0, 128, 128, 0, 0]);
+        at += 7;
+        assert_eq!(p::read_varint(&payload, &mut at), 128 * 128);
+        assert_eq!(payload[at], 42);
+        shutdown_tx.send_replace(true); drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(30),server).await.unwrap().unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30),ticker).await.unwrap().unwrap();
+        drop(state); let _=std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn end_survival_mining_over_loopback() {
         use crate::storage::DimensionKey;
         let root = std::env::temp_dir().join(format!("minecraft_end_mining_socket_{}_{}", std::process::id(),

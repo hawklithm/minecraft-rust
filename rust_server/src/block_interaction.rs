@@ -1451,6 +1451,8 @@ pub(crate) end_crystals: std::collections::BTreeMap<u32, crate::end_crystal::End
     pub pending_dimension_travel: std::collections::BTreeMap<u64, crate::dimension_travel::PendingTravel>,
     /// `MapIndex` + `MapItemSavedData` registry (`ServerLevel.setMapData`).
     pub map_registry: crate::maps::MapRegistry,
+    /// Per-connection map image last queued to each inventory holder.
+    map_sent: std::collections::BTreeMap<(u64, u32), crate::maps::MapData>,
     /// Last offers computed for this player's open enchantment menu.
     pub enchanting_offers: std::collections::BTreeMap<u64, EnchantingOffers>,
     /// `Player.enchantmentSeed` (`XpSeed`), retained while no menu is open.
@@ -2253,6 +2255,7 @@ end_crystals: std::collections::BTreeMap::new(),
             dimension_water_samples: std::collections::BTreeMap::new(),
             pending_dimension_travel: std::collections::BTreeMap::new(),
             map_registry: crate::maps::MapRegistry::new(),
+            map_sent: std::collections::BTreeMap::new(),
             enchanting_offers: std::collections::BTreeMap::new(),
             enchantment_seeds: std::collections::BTreeMap::new(),
             villager_professions: std::collections::BTreeMap::new(),
@@ -8446,25 +8449,33 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
     pub(crate) fn tick_all_maps(&mut self) { self.tick_maps_with_dimension_view(None); }
 
     fn tick_maps_with_dimension_view(&mut self, view: Option<&dyn DimensionItemAccess>) {
-        if self.player_entity_ids.is_empty() { return; }
-        let keys: Vec<u64> = self.player_entity_ids.keys().copied().collect();
-        for key in keys {
-            let Some(&pos) = self.players.get(&key) else { continue };
-            let held = {
-                let Some(inv) = self.inventories.get(&key) else { continue };
-                inv.slot(inv.selected())
-            };
-            let Some(map_id) = map_id_of(&held) else { continue; };
+        use std::collections::BTreeSet;
+        let mut holders = BTreeSet::new();
+        let mut sampling = Vec::new();
+        for key in self.player_entity_ids.keys().copied() {
+            let Some(inv) = self.inventories.get(&key) else { continue };
+            for slot in 0..crate::inventory::SLOT_COUNT {
+                if let Some(id) = map_id_of(&inv.slot(slot)) {
+                    if self.map_registry.get(id).is_some() { holders.insert((key, id)); }
+                }
+            }
+            if let Some(&pos) = self.players.get(&key) {
+                let mut hands = BTreeSet::new();
+                for slot in [inv.selected(), crate::inventory::SLOT_OFFHAND] {
+                    if let Some(id) = map_id_of(&inv.slot(slot)) { hands.insert(id); }
+                }
+                for id in hands { sampling.push((key, id, pos)); }
+            }
+        }
+        // A lost map or disconnected player no longer owns a synchronization cursor.
+        self.map_sent.retain(|holder, _| holders.contains(holder));
+        for (key, map_id, pos) in sampling {
             let dimension = self.player_dimension(key);
-            let dimension_name = dimension.as_resource_location().to_string();
-            // `MapItem.update` returns in the wrong dimension or for a map the
-            // server no longer has stored.
+            let dimension_name = dimension.as_resource_location();
             let Some(mut data) = self.map_registry.get(map_id).cloned() else { continue };
             if data.dimension != dimension_name || data.locked { continue; }
-            // The sample closures borrow `self` immutably while the map data is
-            // cloned out, so the registry is written back after sampling.
             let sample = crate::maps::MapSample {
-                dimension: &dimension_name,
+                dimension: dimension_name,
                 surface_height: &|x, z| match dimension {
                     crate::storage::DimensionKey::Overworld => self.chunks.get(&(x >> 4, z >> 4))
                         .map(|chunk| chunk.height_surface((x & 15) as usize, (z & 15) as usize)),
@@ -8478,14 +8489,39 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
                 min_y: if dimension == crate::storage::DimensionKey::Overworld { self.min_y() } else { 0 },
                 has_ceiling: dimension == crate::storage::DimensionKey::TheNether,
             };
-            let Some(patch) = crate::maps::update_map_data(
-                &mut data, crate::maps::MapColors::pinned(), &sample, pos) else { continue };
-            self.map_registry.set(map_id, data);
+            if crate::maps::update_map_data(&mut data, crate::maps::MapColors::pinned(), &sample, pos).is_some() {
+                self.map_registry.set(map_id, data);
+            }
+        }
+        // Compare each holder independently after all sampling. This also sends
+        // the full saved image on first acquisition, including locked maps and
+        // maps held in a different dimension or in a non-selected slot.
+        for (key, map_id) in holders {
+            if !self.broadcast_cursors.contains_key(&key) { continue; }
+            let Some(data) = self.map_registry.get(map_id).cloned() else { continue };
+            let previous = self.map_sent.get(&(key, map_id));
+            let full = previous.is_none_or(|old| old.scale != data.scale || old.locked != data.locked
+                || old.colors.len() != data.colors.len());
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (128usize, 128usize, 0usize, 0usize);
+            if full { (min_x, min_y, max_x, max_y) = (0, 0, 127, 127); }
+            else if let Some(old) = previous {
+                for (index, (before, after)) in old.colors.iter().zip(&data.colors).enumerate() {
+                    if before != after {
+                        let (x, y) = (index % 128, index / 128);
+                        min_x = min_x.min(x); min_y = min_y.min(y);
+                        max_x = max_x.max(x); max_y = max_y.max(y);
+                    }
+                }
+            }
+            if min_x == 128 { continue; }
+            let patch = crate::maps::MapPatch { start_x: min_x as u8, start_y: min_y as u8,
+                width: (max_x - min_x + 1) as u8, height: (max_y - min_y + 1) as u8,
+                scale: data.scale, locked: data.locked };
             let colors = self.map_registry.patch_colors(map_id, &patch);
-            let payload = crate::game_packets_extra::encode_map_item_data(
-                map_id, patch.scale, patch.locked,
+            let payload = crate::game_packets_extra::encode_map_item_data(map_id, data.scale, data.locked,
                 Some((patch.width, patch.height, patch.start_x, patch.start_y, &colors)));
             self.send_to(key, crate::game_packets_data::CB_MAP_ITEM_DATA, payload);
+            if self.broadcast_cursors.contains_key(&key) { self.map_sent.insert((key, map_id), data); }
         }
     }
 
@@ -8783,6 +8819,7 @@ if let Some(crystal) = self.end_crystals.get(&target_id) {
     }
 
     pub fn leave_inventory(&mut self, key: u64) {
+        self.map_sent.retain(|(owner, _), _| *owner != key);
         self.inventories.remove(&key);
         self.vitals.remove(&key);
         self.player_stats.remove(&key);
@@ -31084,15 +31121,19 @@ mod player_shift_input_tests {
         world.map_registry.set(map_id, locked.clone());
         world.tick_all_maps();
         assert_eq!(world.map_registry.get(map_id), Some(&locked));
+        assert!(world.take_broadcast(key).iter().any(|(id, _)|
+            *id == crate::game_packets_data::CB_MAP_ITEM_DATA), "lock state is synchronized");
+        world.tick_all_maps();
         assert!(world.take_broadcast(key).iter().all(|(id, _)|
             *id != crate::game_packets_data::CB_MAP_ITEM_DATA));
 
-        // The map's own dimension differs from the player's: no update.
+        // The map's own dimension differs from the player's: no terrain update.
         world.map_registry.set(map_id, crate::maps::MapData::new("minecraft:the_nether", 8, 8, 0));
         world.tick_all_maps();
-        let remaining = world.take_broadcast(key);
-        assert!(remaining.iter().all(|(id, _)| *id != crate::game_packets_data::CB_MAP_ITEM_DATA),
-            "a map from another dimension is not updated");
+        let remaining = world.map_registry.get(map_id).unwrap();
+        assert!(remaining.colors.iter().all(|color| *color == 0),
+            "a map from another dimension is not sampled");
+        world.take_broadcast(key);
 
         // Save and reopen: the registry, the index and the pixels all survive.
         let map_id_before = map_id;
@@ -31121,6 +31162,49 @@ mod player_shift_input_tests {
             "minecraft:overworld", 0, 0, 0, true, false), 1);
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_sync_sends_full_locked_maps_and_independent_shared_updates() {
+        use crate::storage::DimensionKey::{Overworld, TheEnd};
+        let mut world = BlockWorld::new(5205);
+        let id = world.map_registry.create("minecraft:overworld", 0, 0, 0, true, false);
+        let data = world.map_registry.get_mut(id).unwrap();
+        data.lock(); data.colors[7 + 9 * 128] = 42;
+        let mut patch = component_core::Patch::default();
+        patch.set(component_core::component_ids::MAP_ID, component_core::Value::Int(id as i32));
+        let map = crate::inventory::Stack::with_patch(ect_item("filled_map"), 1, patch);
+        for (key, dimension, slot) in [(1, Overworld, 0), (2, TheEnd, 10), (3, Overworld, crate::inventory::SLOT_OFFHAND)] {
+            world.player_entity_ids.insert(key, key as u32);
+            world.players.insert(key, (0.5, 64.0, 0.5));
+            world.player_dimensions.insert(key, dimension);
+            world.register_broadcast_listener(key);
+            world.join_inventory(key).set_slot(slot, map.clone());
+        }
+        let map_packets = |world: &mut BlockWorld, key| world.take_broadcast(key).into_iter()
+            .filter(|(kind, _)| *kind == crate::game_packets_data::CB_MAP_ITEM_DATA)
+            .map(|(_, payload)| payload).collect::<Vec<_>>();
+        world.tick_all_maps();
+        for key in 1..=3 {
+            let packets = map_packets(&mut world, key);
+            assert_eq!(packets.len(), 1);
+            assert_eq!(&packets[0][0..8], &[0, 0, 1, 0, 128, 128, 0, 0]);
+        }
+        world.tick_all_maps();
+        for key in 1..=3 { assert!(map_packets(&mut world, key).is_empty()); }
+        world.map_registry.get_mut(id).unwrap().colors[7 + 9 * 128] = 43;
+        world.tick_all_maps();
+        for key in 1..=3 {
+            let packets = map_packets(&mut world, key);
+            assert_eq!(packets.len(), 1);
+            assert_eq!(&packets[0][0..10], &[0, 0, 1, 0, 1, 1, 7, 9, 1, 43]);
+        }
+        world.join_inventory(2).set_slot(10, crate::inventory::Stack::EMPTY);
+        world.tick_all_maps();
+        assert!(map_packets(&mut world, 2).is_empty());
+        world.join_inventory(2).set_slot(10, map);
+        world.tick_all_maps();
+        assert_eq!(&map_packets(&mut world, 2)[0][4..6], &[128, 128]);
     }
 
     #[test]
