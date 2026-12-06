@@ -20232,8 +20232,11 @@ mod shutdown_socket_tests {
         };
         let mut at = 0;
         assert_eq!(p::read_varint(&payload, &mut at), 0);
-        assert_eq!(&payload[at..at + 7], &[0, 1, 0, 128, 128, 0, 0]);
-        at += 7;
+        assert_eq!(&payload[at..at + 3], &[0, 1, 1]); at += 3;
+        assert_eq!(p::read_varint(&payload, &mut at), 1);
+        assert_eq!(p::read_varint(&payload, &mut at), 0);
+        assert_eq!(&payload[at..at + 4], &[17, 13, 0, 0]); at += 4;
+        assert_eq!(&payload[at..at + 4], &[128, 128, 0, 0]); at += 4;
         assert_eq!(p::read_varint(&payload, &mut at), 128 * 128);
         assert_eq!(payload[at], 42);
         shutdown_tx.send_replace(true); drop(peer);

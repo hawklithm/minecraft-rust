@@ -178,6 +178,38 @@ impl MapData {
     }
 }
 
+/// Registry-backed player marker on a map (26.3 built-in registration order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapDecoration {
+    pub kind: u32,
+    pub x: i8,
+    pub y: i8,
+    pub rotation: u8,
+}
+
+impl MapData {
+    pub fn player_decoration(&self, x: f64, z: f64, yaw: f32, game_time: i64) -> Option<MapDecoration> {
+        if !self.tracking_position { return None; }
+        let factor = (1u32 << self.scale) as f32;
+        let dx = (x - f64::from(self.center_x)) as f32 / factor;
+        let dz = (z - f64::from(self.center_z)) as f32 / factor;
+        if !dx.is_finite() || !dz.is_finite() || !yaw.is_finite() { return None; }
+        let kind = if (-63.0..=63.0).contains(&dx) && (-63.0..=63.0).contains(&dz) { 0 }
+            else if dx.abs() < 320.0 && dz.abs() < 320.0 { 6 }
+            else if self.unlimited_tracking { 7 } else { return None };
+        let coordinate = |delta: f32| if delta <= -63.0 { -128 } else if delta >= 63.0 { 127 }
+            else { (f64::from(delta * 2.0) + 0.5) as i8 };
+        let rotation = if self.dimension == "minecraft:the_nether" {
+            let s = (game_time / 10) as i32;
+            ((s.wrapping_mul(s).wrapping_mul(34187121).wrapping_add(s.wrapping_mul(121)) >> 15) & 15) as u8
+        } else {
+            let adjusted = if yaw < 0.0 { f64::from(yaw) - 8.0 } else { f64::from(yaw) + 8.0 };
+            (((adjusted * 16.0 / 360.0) as i32) & 15) as u8
+        };
+        Some(MapDecoration { kind, x: coordinate(dx), y: coordinate(dz), rotation })
+    }
+}
+
 /// The world surface a map pixel samples, as seen through a heightmap query
 /// and a block-at query.
 pub struct MapSample<'a> {
@@ -530,6 +562,22 @@ mod tests {
         assert_eq!(MapColors::packed(12, BRIGHTNESS_NORMAL), (12 << 2) | 1);
         assert_eq!(MapColors::packed(1, BRIGHTNESS_HIGH), (1 << 2) | 2);
         assert_eq!(MapColors::packed(31, BRIGHTNESS_LOWEST), (31 << 2) | 3);
+    }
+
+    #[test]
+    fn player_marker_follows_native_bounds_rotation_and_tracking() {
+        let mut data = MapData::new("minecraft:overworld", 0, 0, 0);
+        assert_eq!(data.player_decoration(2.0, -2.0, 90.0, 0),
+            Some(MapDecoration { kind: 0, x: 4, y: -3, rotation: 4 }));
+        assert_eq!(data.player_decoration(63.0, -63.0, 0.0, 0).unwrap().x, 127);
+        assert_eq!(data.player_decoration(64.0, 0.0, 0.0, 0).unwrap().kind, 6);
+        assert!(data.player_decoration(320.0, 0.0, 0.0, 0).is_none());
+        data.unlimited_tracking = true;
+        assert_eq!(data.player_decoration(320.0, 0.0, 0.0, 0).unwrap().kind, 7);
+        data.tracking_position = false;
+        assert!(data.player_decoration(0.0, 0.0, 0.0, 0).is_none());
+        data.tracking_position = true; data.dimension = "minecraft:the_nether".into();
+        assert_eq!(data.player_decoration(0.0, 0.0, 90.0, 10).unwrap().rotation, 3);
     }
 
     #[test]

@@ -838,11 +838,26 @@ pub fn encode_map_item_data(
     locked: bool,
     patch: Option<(u8, u8, u8, u8, &[u8])>, // (width, height, startX, startY, colors)
 ) -> Vec<u8> {
+    encode_map_item_data_with_decorations(map_id, scale, locked, None, patch)
+}
+
+/// Encodes optional replacement decorations and an independent pixel patch.
+pub fn encode_map_item_data_with_decorations(
+    map_id: u32, scale: u8, locked: bool, decorations: Option<&[crate::maps::MapDecoration]>,
+    patch: Option<(u8, u8, u8, u8, &[u8])>,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(8);
     p::write_varint(&mut out, map_id);
     out.push(scale);
     out.push(if locked { 1 } else { 0 });
-    out.push(0); // decorations = empty optional
+    if let Some(decorations) = decorations {
+        out.push(1);
+        p::write_varint(&mut out, decorations.len() as u32);
+        for marker in decorations {
+            p::write_varint(&mut out, marker.kind);
+            out.extend_from_slice(&[marker.x as u8, marker.y as u8, marker.rotation & 15, 0]);
+        }
+    } else { out.push(0); }
     match patch {
         Some((width, height, start_x, start_y, colors)) => {
             out.push(width);
