@@ -18,6 +18,7 @@ pub mod client;
 pub mod chat;
 pub mod game;
 pub mod statistics;
+pub mod maps;
 pub mod packet_ids;
 pub mod inventory;
 pub(crate) mod native_block_states;

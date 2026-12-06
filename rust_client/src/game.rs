@@ -458,6 +458,7 @@ pub struct NetState {
     block_interaction_range: crate::physics::AttributeValue,
     scale: crate::physics::AttributeValue,
     statistics: crate::statistics::StatisticsCounter,
+    maps: crate::maps::MapState,
     audio_commands: std::collections::VecDeque<crate::audio::SoundCommand>,
     local_player_entity_id: Option<i32>,
     level_load: crate::level_loading::LevelLoadTracker,
@@ -571,6 +572,7 @@ impl Default for NetState {
             block_interaction_range: crate::physics::AttributeValue { base: 4.5, effective: 4.5 },
             scale: crate::physics::AttributeValue { base: 1.0, effective: 1.0 },
             statistics: Default::default(),
+            maps: Default::default(),
             audio_commands: std::collections::VecDeque::new(),
             local_player_entity_id: None,
             level_load: Default::default(),
@@ -591,6 +593,7 @@ impl NetState {
         self.level_load.reset(generation);
         self.last_death_location = None;
         self.statistics = Default::default();
+        self.maps.clear();
         self.audio_commands.clear();
         self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
         self.experience = None;
@@ -691,6 +694,7 @@ impl NetState {
             self.level_load.disconnect(generation);
             self.last_death_location = None;
             self.statistics = Default::default();
+        self.maps.clear();
             self.audio_commands.clear();
             self.audio_commands.push_back(crate::audio::SoundCommand::Stop { category: None, event: None });
             self.experience = None;
@@ -765,6 +769,11 @@ impl NetState {
     }
     fn update_statistics(&mut self, generation: u64, payload: &[u8]) {
         if self.connection_generation == Some(generation) { self.statistics.apply_packet(payload); }
+    }
+
+    pub fn map(&self, id: u32) -> Option<&crate::maps::ClientMap> { self.maps.get(id) }
+    fn update_map(&mut self, generation: u64, payload: &[u8]) {
+        if self.connection_generation == Some(generation) { let _ = self.maps.apply_packet(payload); }
     }
 
     pub fn survival_status(&self) -> SurvivalStatusState { self.survival_status }
@@ -1492,6 +1501,31 @@ impl GameSession {
 }
 
 #[cfg(test)]
+mod map_connection_tests {
+    use super::*;
+    #[test]
+    fn map_updates_are_scoped_to_the_active_connection() {
+        let mut net = NetState::default();
+        net.begin_connection_generation(10);
+        // Server wire form: map 4, locked scale 1, one off-map marker and one pixel.
+        let payload = [4, 1, 1, 1, 1, 6, 127, 253, 4, 0, 1, 1, 8, 9, 1, 42];
+        net.update_map(9, &payload);
+        assert!(net.map(4).is_none());
+        net.update_map(10, &payload);
+        let map = net.map(4).unwrap();
+        assert_eq!(map.colors[9 * 128 + 8], 42);
+        assert_eq!((map.decorations[0].kind, map.decorations[0].y), (6, -3));
+        net.begin_connection_generation(11);
+        assert!(net.map(4).is_none());
+        net.update_map(10, &payload);
+        assert!(net.map(4).is_none());
+        net.update_map(11, &payload);
+        net.clear_connection_generation(11);
+        assert!(net.map(4).is_none());
+    }
+}
+
+#[cfg(test)]
 mod interaction_range_tests {
     use super::*;
     fn packet(base: f64, modifiers: &[(f64, u32)]) -> Vec<u8> {
@@ -2151,6 +2185,7 @@ fn spawn_net_thread_inner(
                                 }
                             }
                             CB_AWARD_STATS => net.lock().unwrap().update_statistics(generation, &payload),
+                            CB_MAP_ITEM_DATA => net.lock().unwrap().update_map(generation, &payload),
                             CB_SET_HEALTH => net.lock().unwrap().update_health_packet(generation, &payload),
                             CB_SET_ENTITY_DATA => {
                                 if let Some(entity_id) = local_player_entity_id {
